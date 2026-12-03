@@ -588,9 +588,10 @@ private:
         size_t n = 0;
         const AddrMacros::Def* d = AddrMacros::All(n);
         for (size_t i = 0; i < n; ++i) {
+            const std::wstring name = AddrMacros::DisplayName(d[i].id);
             const int idx = static_cast<int>(
                 SendMessageW(cb, CB_ADDSTRING, 0,
-                             reinterpret_cast<LPARAM>(d[i].name)));
+                             reinterpret_cast<LPARAM>(name.c_str())));
             SendMessageW(cb, CB_SETITEMDATA, static_cast<WPARAM>(idx),
                          static_cast<LPARAM>(static_cast<uint8_t>(d[i].id)));
         }

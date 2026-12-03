@@ -50,6 +50,11 @@ Windows Sandbox adapters.
   FirewallXNdisFilter traffic or events without this data.
 - Port ranges and dynamic address groups: DNS servers, gateways, the local
   network, the computer's addresses, broadcast addresses, and multicast addresses.
+  Every address macro has `_IPV4` and `_IPV6` variants.
+- `LOCAL_ADDRESSES` covers all local ranges (private/ULA, CGNAT, loopback,
+  link-local and site-local), not just the connected subnets.
+  `GLOBAL_ADDRESSES` covers publicly routable ranges. Both exclude multicast
+  and also have separate IPv4 and IPv6 variants.
 - Configurable inheritance of parent application rules by child processes.
 - Preset rule sets. Suitable sets are suggested based on the application,
   service, and event. **Rules → Generate rules from templates** creates rules

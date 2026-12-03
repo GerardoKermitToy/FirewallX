@@ -51,6 +51,10 @@ std::atomic<unsigned> enumerationCalls{0};
 std::atomic<unsigned> enumerations{0};
 std::atomic<unsigned> registrations{0};
 std::atomic<ULONGLONG> macroTick{100000};
+// Счётчик разборов постоянных адресов за весь процесс, не за отдельный fixture.
+std::atomic<unsigned> macroAddressParses{0};
+std::atomic<unsigned> macroPrefixChecks{0};
+std::atomic<unsigned> macroPrefixNormalizations{0};
 
 void ResetFixture() {
     std::lock_guard<std::mutex> lock(fixtureMutex);
@@ -335,6 +339,18 @@ void NotifyRegistry(std::wstring_view path) {
 }
 
 ULONGLONG TestMacroTick() { return macroTick.load(); }
+bool TestMacroParseIpAddr(const std::wstring& text, IpAddr& address) {
+    ++macroAddressParses;
+    return ParseIpAddr(text, address);
+}
+bool TestMacroIpMatchesPrefix(const IpAddr& address, const IpAddr& base, int prefix) {
+    ++macroPrefixChecks;
+    return IpMatchesPrefix(address, base, prefix);
+}
+void TestMacroApplyPrefix(IpAddr& address, int prefix, bool fillOnes) {
+    ++macroPrefixNormalizations;
+    ApplyPrefix(address, prefix, fillOnes);
+}
 } // namespace
 
 #define GetAdaptersAddresses TestGetAdaptersAddresses
@@ -356,7 +372,13 @@ ULONGLONG TestMacroTick() { return macroTick.load(); }
 #undef RegCloseKey
 
 #define GetTickCount64 TestMacroTick
+#define ParseIpAddr TestMacroParseIpAddr
+#define IpMatchesPrefix TestMacroIpMatchesPrefix
+#define ApplyPrefix TestMacroApplyPrefix
 #include "../MacroAddr.cpp"
+#undef ApplyPrefix
+#undef IpMatchesPrefix
+#undef ParseIpAddr
 #undef GetTickCount64
 
 namespace {
@@ -1079,6 +1101,7 @@ void TestSynchronousRuleRecovery() {
 }
 } // namespace
 
+#include "macro_address_tests.h"
 #include "interface_filter_tests.h"
 #include "app_interface_preference_tests.h"
 
@@ -1092,6 +1115,12 @@ int main() {
         TestNotificationsAndRaces();
         TestLifecycleAndCoalescing();
         TestMacros();
+        TestMacroConstantsBuiltOnce();
+        TestMacroPrefixIndex();
+        TestMacroLargeIndex();
+        TestMacroAddressFamilies();
+        TestMacroAddressRanges();
+        TestMacroAddressPersistenceAndTranslations();
         TestInterfaceRuleGroups();
         TestDuplicateInterfaceRuleLookup();
         TestFrozenInterfaceQueries();

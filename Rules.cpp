@@ -294,7 +294,7 @@ bool AddrItem::Matches(const IpAddr& a) const {
 }
 
 std::wstring AddrItem::Text() const {
-    if (isMacro()) return AddrMacros::Name(macro);
+    if (isMacro()) return AddrMacros::DisplayName(macro);
     std::wstring s = IpToPlainString(addr);
     if (prefix >= 0) s += L"/" + std::to_wstring(prefix);
     return s;
