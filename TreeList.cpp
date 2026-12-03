@@ -523,14 +523,14 @@ bool TreeList::RowSelected(int index) const {
     return paintSel_;
 }
 
-// Базовый цвет текста строки — БЕЗ учёта колонки: цвета отдельных колонок
-// (скорость, состояние) задаются на уровне подэлементов.
+// Цвет текста строки либо её отдельного элемента. Приглушение сохраняет
+// исходный оттенок домена, скорости и действия правила.
 //
 // Полоса выделения бывает двух видов, и от этого зависит цвет текста: тема
 // Explorer заливает её светлым, поэтому текст остаётся тёмным; стандартная
 // тема и классическая (тема отключена в системе) заливают её сплошным цветом,
 // и текст обязан стать светлым.
-COLORREF TreeList::RowTextColor(const Row& r, bool selected) const {
+COLORREF TreeList::RowTextColor(const Row& r, bool selected, COLORREF normalColor) const {
     const SkinStyle& s = St(skin_);
     if (selected) {
         const bool solidBand = !s.explorerTheme || !paintThemed_;
@@ -541,9 +541,9 @@ COLORREF TreeList::RowTextColor(const Row& r, bool selected) const {
     // Завершённое соединение приглушается в ЛЮБОМ оформлении: это не
     // украшение, а признак «строки скоро не будет». Поэтому приглушение НЕ
     // вынесено в SkinStyle — оформление не вправе его отменить.
-    if (r.finished) return dimText_;
-    (void)s;
-    return GetSysColor(COLOR_WINDOWTEXT);
+    if (normalColor == CLR_DEFAULT)
+        return r.finished ? dimText_ : GetSysColor(COLOR_WINDOWTEXT);
+    return r.finished ? Blend(normalColor, GetSysColor(COLOR_WINDOW), 42) : normalColor;
 }
 
 // ---------------------------------------------------------------------------
@@ -2074,8 +2074,7 @@ void TreeList::PaintFirstColumn(LPNMLVCUSTOMDRAW cd) {
                     domain.cx, domainRect.right - openingRect.right - closing.cx);
                 RECT namePart{ openingRect.right, domainRect.top,
                                openingRect.right + nameWidth, domainRect.bottom };
-                // Выделенная и завершённая строки сохраняют системный цвет.
-                if (!row.finished && !selected) SetTextColor(hdc, domainText_);
+                SetTextColor(hdc, RowTextColor(row, selected, domainText_));
                 DrawTextW(hdc, name, nameLength, &namePart, flags);
                 SetTextColor(hdc, textColor);
 
@@ -2086,7 +2085,7 @@ void TreeList::PaintFirstColumn(LPNMLVCUSTOMDRAW cd) {
                 DrawTextW(hdc, label.c_str(), -1, &domainRect, flags);
             }
         } else {
-            if (!row.finished && !selected) SetTextColor(hdc, domainText_);
+            SetTextColor(hdc, RowTextColor(row, selected, domainText_));
             DrawTextW(hdc, label.c_str(), -1, &domainRect, flags);
             SetTextColor(hdc, textColor);
         }
@@ -2286,32 +2285,20 @@ bool TreeList::OnNotify(LPNMHDR hdr, LRESULT& result) {
 
                 COLORREF fg = RowTextColor(r, false);
 
-                // -------------------------------------------------------
-                // Завершённая строка приглушается ЦЕЛИКОМ.
-                //
-                // Особые цвета колонок к ней не применяются: акцент скорости,
-                // палитра действия правила и красное имя блокирующего правила
-                // в «Причине». Иначе строка была бы бледной, а «Причина» —
-                // яркой, то есть самая заметная колонка противоречила бы
-                // признаку «соединения уже нет».
-                //
-                // Что именно завершилось, сообщает текст: поставщик строк
-                // дописывает в «Причину» «соединение завершено» либо
-                // «процесс завершён».
-                // -------------------------------------------------------
-                if (!r.finished) {
-                    if (s.accentSpeed && cd->iSubItem == ColSpeed && r.speedActive)
-                        fg = accent_;
-                    else if (s.actionColors && cd->iSubItem == ColReason &&
-                             r.ruleAction >= 0)
-                        fg = ActionColor(r.ruleAction);
-                    else if (s.blockRed && cd->iSubItem == ColReason &&
-                             r.ruleAction == kActionBlock)
-                        fg = kBlockText;
-                    else if (s.dimText && (cd->iSubItem == ColPid ||
-                                           cd->iSubItem == ColDir))
-                        fg = dimText_;
-                }
+                // Сначала выбирается смысловой цвет элемента, затем он
+                // приглушается для завершённой строки без потери оттенка.
+                // PID и направление уже используют приглушённый цвет.
+                if (s.accentSpeed && cd->iSubItem == ColSpeed && r.speedActive)
+                    fg = RowTextColor(r, false, accent_);
+                else if (s.actionColors && cd->iSubItem == ColReason &&
+                         r.ruleAction >= 0)
+                    fg = RowTextColor(r, false, ActionColor(r.ruleAction));
+                else if (s.blockRed && cd->iSubItem == ColReason &&
+                         (r.ruleAction == kActionBlock || r.ruleAction == kActionDrop))
+                    fg = RowTextColor(r, false, kBlockText);
+                else if (s.dimText && (cd->iSubItem == ColPid ||
+                                      cd->iSubItem == ColDir))
+                    fg = dimText_;
                 cd->clrText = fg;
             }
 

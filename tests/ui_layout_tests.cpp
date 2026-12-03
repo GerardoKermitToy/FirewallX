@@ -501,6 +501,161 @@ std::vector<uint32_t> CaptureListRow(HWND window, const RECT& row) {
     return pixels;
 }
 
+void TestFinishedRowColors(UiLang language, ListSkin skin) {
+    SetUiLang(language);
+    HINSTANCE instance = GetModuleHandleW(nullptr);
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = HostProc;
+    wc.hInstance = instance;
+    wc.lpszClassName = L"FirewallXFinishedRowColorTests";
+    RegisterClassW(&wc);
+    TreeList list;
+    HWND window = CreateWindowExW(Ui::LayoutStyle(), wc.lpszClassName, L"", WS_OVERLAPPEDWINDOW,
+        100, 100, 1400, 500, nullptr, nullptr, instance, &list);
+    struct Cleanup {
+        TreeList& list;
+        HWND window;
+        HDC dc = nullptr;
+        HBITMAP bitmap = nullptr;
+        HGDIOBJ previous = nullptr;
+        ~Cleanup() {
+            if (dc && previous) SelectObject(dc, previous);
+            if (bitmap) DeleteObject(bitmap);
+            if (dc) DeleteDC(dc);
+            list.Destroy();
+            if (window) DestroyWindow(window);
+        }
+    } cleanup{list, window};
+    Check(window && list.Create(window, instance, 1), "could not create finished row color test list");
+    list.SetSkin(skin);
+    MoveWindow(list.hwnd(), 0, 0, 1350, 420, TRUE);
+    std::vector<TreeList::Row> rows(9);
+    rows[0].isGroup = rows[0].expanded = true;
+    rows[0].key.group = 123;
+    rows[0].col[ColProcess] = L"process.exe";
+    for (size_t i = 1; i < rows.size(); ++i) {
+        rows[i].groupRow = 0;
+        rows[i].key.group = 123;
+        rows[i].key.generation = i;
+        rows[i].ruleAction = static_cast<int>((i - 1) / 2) - 1;
+        rows[i].finished = i % 2 == 0;
+        rows[i].speedActive = true;
+        rows[i].col[ColDir] = L"IN";
+        rows[i].col[ColLocal] = L"192.0.2.1:1234";
+        rows[i].col[ColRemote] = L"198.51.100.2:8519";
+        rows[i].col[ColReason] = rows[i].ruleAction >= 1
+            ? L"BLOCK INBOUND TCP" : L"ALLOW INBOUND TCP";
+    }
+    list.SetRows(std::move(rows));
+
+    constexpr int width = 1400, height = 480;
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    void* bits = nullptr;
+    cleanup.dc = CreateCompatibleDC(nullptr);
+    Check(cleanup.dc != nullptr, "could not create color test DC");
+    cleanup.bitmap = CreateDIBSection(cleanup.dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    Check(cleanup.bitmap && bits, "could not create color test bitmap");
+    cleanup.previous = SelectObject(cleanup.dc, cleanup.bitmap);
+    const auto draw = [&](int row, int col, DWORD stage) {
+        NMLVCUSTOMDRAW cd{};
+        cd.nmcd.hdr = {list.hwnd(), 1, NM_CUSTOMDRAW};
+        cd.nmcd.hdc = cleanup.dc;
+        cd.nmcd.dwItemSpec = static_cast<DWORD_PTR>(row);
+        cd.iSubItem = col;
+        cd.clrText = RGB(1, 2, 3);
+        LRESULT result = 0;
+        for (DWORD step : {DWORD(CDDS_PREPAINT), DWORD(CDDS_ITEMPREPAINT), stage}) {
+            cd.nmcd.dwDrawStage = step;
+            Check(list.OnNotify(&cd.nmcd.hdr, result), "color test custom draw was not handled");
+        }
+        return cd.clrText;
+    };
+    const COLORREF background = GetSysColor(COLOR_WINDOW);
+    const COLORREF text = GetSysColor(COLOR_WINDOWTEXT);
+    const auto dim = [background](COLORREF color) {
+        return RGB((GetRValue(color) * 58 + GetRValue(background) * 42) / 100,
+                   (GetGValue(color) * 58 + GetGValue(background) * 42) / 100,
+                   (GetBValue(color) * 58 + GetBValue(background) * 42) / 100);
+    };
+    for (int row = 1; row < 9; ++row) {
+        const auto& item = list.rows()[row];
+        for (int col = ColRemote; col < ColumnCount; ++col) {
+            COLORREF expected = text;
+            if (col == ColReason && item.ruleAction >= 0) {
+                if (skin == ListSkin::Modern) {
+                    const COLORREF actions[] = {RGB(0x0F, 0x7B, 0x0F), RGB(0xC4, 0x2B, 0x1C),
+                                                RGB(0xA8, 0x62, 0x00)};
+                    expected = actions[item.ruleAction];
+                } else if (item.ruleAction == 1 || item.ruleAction == 2)
+                    expected = RGB(0xCC, 0, 0);
+            } else if (col == ColSpeed && skin == ListSkin::Modern) {
+                const COLORREF hot = GetSysColor(COLOR_HOTLIGHT);
+                expected = RGB((GetRValue(hot) * 85 + GetRValue(text) * 15) / 100,
+                               (GetGValue(hot) * 85 + GetGValue(text) * 15) / 100,
+                               (GetBValue(hot) * 85 + GetBValue(text) * 15) / 100);
+            }
+            if (item.finished) expected = dim(expected);
+            Check(draw(row, col, CDDS_ITEMPREPAINT | CDDS_SUBITEM) == expected,
+                  "column lost its original color or was dimmed twice");
+        }
+    }
+
+    const int luminance = (GetRValue(background) * 299 + GetGValue(background) * 587 +
+                           GetBValue(background) * 114) / 1000;
+    const COLORREF domain = luminance < 128 ? RGB(0xD2, 0x9A, 0x66) : RGB(0x8B, 0x45, 0x13);
+    const auto containsColor = [&](COLORREF color) {
+        GdiFlush();
+        const uint32_t pixel = (GetRValue(color) << 16) | (GetGValue(color) << 8) | GetBValue(color);
+        const auto* pixels = static_cast<const uint32_t*>(bits);
+        return std::any_of(pixels, pixels + width * height,
+                          [pixel](uint32_t value) { return (value & 0x00ffffff) == pixel; });
+    };
+    // Проверяем не только clrText, но и настоящий текст «Причины» в ListView.
+    const RECT canvas{0, 0, width, height};
+    FillRect(cleanup.dc, &canvas, GetSysColorBrush(COLOR_WINDOW));
+    SendMessageW(list.hwnd(), WM_PRINTCLIENT, reinterpret_cast<WPARAM>(cleanup.dc), PRF_CLIENT);
+    GdiFlush();
+    for (int row : {5, 6, 7, 8}) {
+        RECT bounds{};
+        Check(ListView_GetItemRect(list.hwnd(), row, &bounds, LVIR_BOUNDS),
+              "could not locate rendered blocking row");
+        const COLORREF color = draw(row, ColReason, CDDS_ITEMPREPAINT | CDDS_SUBITEM);
+        const uint32_t expected = (GetRValue(color) << 16) | (GetGValue(color) << 8) | GetBValue(color);
+        const auto* pixels = static_cast<const uint32_t*>(bits);
+        const auto* first = pixels + std::clamp<int>(bounds.top, 0, height) * width;
+        const auto* last = pixels + std::clamp<int>(bounds.bottom, 0, height) * width;
+        Check(std::any_of(first, last, [expected](uint32_t value) {
+                  return (value & 0x00ffffff) == expected;
+              }), "rendered blocking reason lost its color");
+    }
+    const auto paintDomain = [&](int row) {
+        FillRect(cleanup.dc, &canvas, GetSysColorBrush(COLOR_WINDOW));
+        draw(row, ColProcess, CDDS_ITEMPOSTPAINT);
+    };
+    // Проверяем обе ветки отрисовки домена и штатный цвет выделения.
+    for (const wchar_t* label : {L"[WWWW.example.test]", L"WWWW.example.test"}) {
+        auto incoming = list.rows();
+        for (auto& row : incoming) row.tlsDomainLabel = std::make_shared<const std::wstring>(label);
+        list.SetRows(std::move(incoming));
+        ListView_SetItemState(list.hwnd(), -1, 0, LVIS_SELECTED);
+        paintDomain(1);
+        Check(containsColor(domain), "active domain lost its original color");
+        paintDomain(2);
+        Check(containsColor(dim(domain)), "finished domain lost its dimmed brown color");
+        list.Select(2);
+        Check(draw(2, ColReason, CDDS_ITEMPREPAINT | CDDS_SUBITEM) == RGB(1, 2, 3),
+              "selected reason overrode the native selection color");
+        paintDomain(2);
+        Check(!containsColor(domain) && !containsColor(dim(domain)),
+              "selected domain overrode the native selection color");
+    }
+}
+
 void TestRowInvalidation(UiLang language, ListSkin skin) {
     SetUiLang(language);
     HINSTANCE instance = GetModuleHandleW(nullptr);
@@ -1900,8 +2055,10 @@ int wmain(int argc, wchar_t** argv) {
             TestConnectionFontSetting();
             TestRowStorageRelease();
             for (UiLang lang : {UiLang::English, UiLang::Arabic})
-                for (ListSkin skin : {ListSkin::Modern, ListSkin::Classic})
+                for (ListSkin skin : {ListSkin::Modern, ListSkin::Classic}) {
+                    TestFinishedRowColors(lang, skin);
                     TestRowInvalidation(lang, skin);
+                }
             TestColumnOrderSetting();
             TestSystemDpiScaling();
             TestSubMenuOwnership();

@@ -100,8 +100,8 @@ public:
         bool         bold      = false;
         // Соединение ЗАВЕРШЕНО: строка показывается приглушённым цветом
         // остаток окна kFinishedGraceMs, после чего поставщик строк её
-        // снимает. Приглушение действует в ОБОИХ оформлениях и перекрывает
-        // особые цвета отдельных колонок — в том числе «Причины».
+        // снимает. Приглушение действует в ОБОИХ оформлениях и сохраняет
+        // оттенки отдельных элементов — в том числе домена и «Причины».
         bool         finished   = false;
         bool         lastChild = false;   // направляющая линия / разметка фильтра
         bool         speedActive = false; // акцентный цвет скорости (только Modern)
@@ -275,7 +275,7 @@ private:
     void EnsureBrushes();
     void ReleaseBrushes();
     bool RowSelected(int index) const;
-    COLORREF RowTextColor(const Row& r, bool selected) const;
+    COLORREF RowTextColor(const Row& r, bool selected, COLORREF normalColor = CLR_DEFAULT) const;
     // Фон строки. OnNotify явно задаёт его каждому невыделенному подэлементу,
     // чтобы значение не перешло от предыдущей строки. Фон выделения оставляем
     // штатной отрисовке контрола.
