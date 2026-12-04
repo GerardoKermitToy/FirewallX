@@ -958,7 +958,8 @@ namespace {
 
 DWORD SendDriverControlCommand(pmkext::CommandType type, bool optional) {
     DWORD status = optional ? ERROR_SUCCESS : ERROR_NOT_READY;
-    const byte command = static_cast<byte>(type);
+    const byte commands[] = { static_cast<byte>(type),
+        static_cast<byte>(pmkext::CommandType::GetLogs) };
     uint64_t endedSession = 0;
     bool wakeProxy = false;
     bool wakeDriver = false;
@@ -969,11 +970,16 @@ DWORD SendDriverControlCommand(pmkext::CommandType type, bool optional) {
     const VerdictTransport transport = g_verdictTransport;
     if (driver && g_verdictSession.active()) {
         if (transport == VerdictTransport::Pipe && pipe) {
-            // Ровно один байт штатной команды драйвера, без расширения pipe-ABI.
-            status = pipe->SendRaw(&command, sizeof(command));
+            // Штатные команды драйвера, без расширения pipe-ABI.
+            const unsigned long size = type == pmkext::CommandType::PrintMemoryStats
+                ? sizeof(commands) : sizeof(commands[0]);
+            status = pipe->SendRaw(commands, size);
         } else if (transport == VerdictTransport::Direct && !pipe) {
             const bool sent = type == pmkext::CommandType::GetBandwidthStats
-                ? driver->sendGetBandwidthStats() : driver->sendClearCache();
+                ? driver->sendGetBandwidthStats()
+                : type == pmkext::CommandType::PrintMemoryStats
+                    ? driver->sendPrintMemoryStats() && driver->sendGetLogs()
+                    : driver->sendClearCache();
             status = sent ? ERROR_SUCCESS : driver->lastError();
             if (!sent && status == ERROR_SUCCESS) status = ERROR_WRITE_FAULT;
         } else {
@@ -1065,6 +1071,11 @@ DWORD portmaster_abort_udp_flow(const IpAddr& local, uint16_t localPort,
 bool portmaster_request_bandwidth_stats() {
     return SendDriverControlCommand(
         pmkext::CommandType::GetBandwidthStats, false) == ERROR_SUCCESS;
+}
+
+bool portmaster_request_memory_stats() {
+    return SendDriverControlCommand(
+        pmkext::CommandType::PrintMemoryStats, false) == ERROR_SUCCESS;
 }
 
 bool portmaster_set_app_interface(const std::wstring& path, uint64_t luid) {
@@ -1191,7 +1202,8 @@ void portmaster_prepare_desktop_exit(bool serviceInstalled) {
     ReleaseSRWLockExclusive(&g_driverLock);
 }
 
-void portmaster_start(HWND failureWindow, UINT failureMessage) {
+void portmaster_start(HWND failureWindow, UINT failureMessage,
+                      pmkext::KextClient::LogLineCallback onLogLine) {
     firewallxndisfilter_start();
     AcquireSRWLockShared(&g_driverLock);
     const bool alreadyStarted = g_driver != nullptr;
@@ -1209,6 +1221,7 @@ void portmaster_start(HWND failureWindow, UINT failureMessage) {
     }
 
     // Обработчики назначаются ДО startReadLoop (требование клиента).
+    driver->onLogLine = onLogLine;
     driver->onConnectionV4 = [](
         const pmkext::ConnectionFixedV4* connection,
         const uint8_t* payload,

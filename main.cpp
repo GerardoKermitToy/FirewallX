@@ -777,7 +777,7 @@ private:
 void App::OpenDebug() {
     debug_.Show(hwnd_, inst_, [this](DebugCounters::Snapshot& out) {
         ReadDebugCounters(out);
-    });
+    }, {}, [] { portmaster_request_memory_stats(); });
 }
 
 void App::ReadDebugCounters(DebugCounters::Snapshot& out) {
@@ -1380,7 +1380,7 @@ LRESULT App::WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         Layout();
         Tick();
         SetTimer(h, kTimerId, kInterval, nullptr);
-        portmaster_start(h, kMsgDriverStartFailed);
+        portmaster_start(h, kMsgDriverStartFailed, &DebugWindow::OnLogLine);
         return 0;
     }
     case WM_DROPFILES: {
@@ -2067,7 +2067,7 @@ void App::DoServiceRemove() {
     std::wstring err;
     portmaster_stop();
     const bool removed = FirewallX::ServiceRemove(err);
-    portmaster_start();
+    portmaster_start(nullptr, 0, &DebugWindow::OnLogLine);
     // Остановка transport закрыла поколение и сбросила данные прежнего маршрута.
     // Обновление снимка запрашивается до показа результата операции, чтобы
     // Monitor мог перечитать активные соединения и во время модального сообщения.
@@ -2090,7 +2090,7 @@ void App::DoServiceRun(bool start) {
     const bool ok = start ? FirewallX::ServiceStart(err) : FirewallX::ServiceStop(err);
     // Даже при ошибке SCM восстанавливаем прежний маршрут: иначе одна
     // неудачная команда меню оставляет оконный процесс без мониторинга.
-    portmaster_start();
+    portmaster_start(nullptr, 0, &DebugWindow::OnLogLine);
     Tick();
     if (!ok) {
         const std::wstring head = LoadStringRes(start ? IDS_SVC_START_ERROR

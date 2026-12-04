@@ -8,7 +8,9 @@
 #include <algorithm>
 #include <cstring>
 #include <iterator>
+#include <mutex>
 #include <new>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -17,7 +19,14 @@ constexpr wchar_t kClass[] = L"FirewallXDebugWindow";
 constexpr UINT_PTR kTimer = 1;
 constexpr UINT_PTR kDriverMemoryTimer = 2;
 constexpr int kListId = 100;
+constexpr int kTabsId = 101;
+constexpr int kWfpLogId = 102;
+constexpr UINT kWfpLogMessage = WM_APP + 1;
 constexpr int kDriverMemoryRows = 2;
+
+// Указатель и буфер защищены и от reader-потока, и от закрытия окна.
+std::mutex g_wfpLogMutex;
+DebugWindow* g_wfpLogWindow = nullptr;
 
 // Все строки окна намеренно английские и хранятся здесь, без ресурсов перевода.
 constexpr const wchar_t* kLabels[] = {
@@ -128,7 +137,8 @@ DebugWindow::DriverMemory ReadDriverMemory() {
 
 bool DebugWindow::Show(HWND owner, HINSTANCE inst,
                        std::function<void(DebugCounters::Snapshot&)> read,
-                       std::function<DriverMemory()> readDriverMemory) {
+                       std::function<DriverMemory()> readDriverMemory,
+                       std::function<void()> requestWfpStats) {
     if (hwnd_) {
         ShowWindow(hwnd_, IsIconic(hwnd_) ? SW_RESTORE : SW_SHOW);
         SetForegroundWindow(hwnd_);
@@ -153,6 +163,7 @@ bool DebugWindow::Show(HWND owner, HINSTANCE inst,
     colors_ = Ui::DialogPalette();
     read_ = std::move(read);
     readDriverMemory_ = std::move(readDriverMemory);
+    requestWfpStats_ = std::move(requestWfpStats);
     const DWORD style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
     const DWORD exStyle = WS_EX_CONTROLPARENT | WS_EX_NOINHERITLAYOUT;
     RECT frame{ 0, 0, Sc(720), Sc(590) };
@@ -172,6 +183,7 @@ bool DebugWindow::Show(HWND owner, HINSTANCE inst,
     if (!h) {
         read_ = {};
         readDriverMemory_ = {};
+        requestWfpStats_ = {};
         return false;
     }
     ShowWindow(h, SW_SHOW);
@@ -185,16 +197,32 @@ void DebugWindow::Close() {
 
 bool DebugWindow::Build(HINSTANCE inst) {
     Ui::KeepLeftToRight(hwnd_);
+    tabs_ = CreateWindowExW(0, WC_TABCONTROLW, L"",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | TCS_TABS | TCS_SINGLELINE,
+        0, 0, 0, 0, hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kTabsId)), inst, nullptr);
+    if (!tabs_) return false;
+    const wchar_t* tabLabels[] = { L"Common", L"WFP" };
+    for (int i = 0; i < static_cast<int>(std::size(tabLabels)); ++i) {
+        TCITEMW item{};
+        item.mask = TCIF_TEXT;
+        item.pszText = const_cast<wchar_t*>(tabLabels[i]);
+        if (TabCtrl_InsertItem(tabs_, i, &item) < 0) return false;
+    }
     note_ = CreateWindowExW(0, L"STATIC", L"Process collections: 1 s. Driver pool (system-wide): 1 min.\n"
         L"Busy means a collection is locked; diagnostics never waits for it.",
         WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, hwnd_, nullptr, inst, nullptr);
     list_ = CreateWindowExW(0, WC_LISTVIEWW, L"",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_NOSORTHEADER,
         0, 0, 0, 0, hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kListId)), inst, nullptr);
+    wfpLog_ = CreateWindowExW(0, L"EDIT", L"",
+        WS_CHILD | WS_TABSTOP | WS_VSCROLL | WS_HSCROLL |
+        ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_AUTOHSCROLL,
+        0, 0, 0, 0, hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kWfpLogId)), inst, nullptr);
     close_ = CreateWindowExW(0, L"BUTTON", L"Close",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
         0, 0, 0, 0, hwnd_, reinterpret_cast<HMENU>(IDCANCEL), inst, nullptr);
-    if (!note_ || !list_ || !close_) return false;
+    if (!note_ || !list_ || !wfpLog_ || !close_) return false;
+    SendMessageW(wfpLog_, EM_SETLIMITTEXT, 0, 0);
     ListView_SetExtendedListViewStyle(list_, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
     SetWindowTheme(list_, L"Explorer", nullptr);
     ListView_SetBkColor(list_, colors_.surface);
@@ -239,10 +267,20 @@ void DebugWindow::Layout() {
     GetClientRect(hwnd_, &rc);
     const int margin = Sc(11), gap = Sc(7), buttonW = Sc(100), buttonH = Sc(26);
     const int width = std::max(0, static_cast<int>(rc.right) - 2 * margin);
-    const int top = margin + Sc(40) + gap;
     const int bottom = static_cast<int>(rc.bottom) - margin - buttonH;
-    MoveWindow(note_, margin, margin, width, Sc(40), TRUE);
-    MoveWindow(list_, margin, top, width, std::max(0, bottom - gap - top), TRUE);
+    const int tabHeight = std::max(0, bottom - gap - margin);
+    MoveWindow(tabs_, margin, margin, width, tabHeight, TRUE);
+    RECT content{ 0, 0, width, tabHeight };
+    TabCtrl_AdjustRect(tabs_, FALSE, &content);
+    MapWindowPoints(tabs_, hwnd_, reinterpret_cast<POINT*>(&content), 2);
+    InflateRect(&content, -gap, -gap);
+    const int contentWidth = std::max(0L, content.right - content.left);
+    const int top = content.top + Sc(40) + gap;
+    MoveWindow(note_, content.left, content.top, contentWidth, Sc(40), TRUE);
+    MoveWindow(list_, content.left, top, contentWidth,
+               std::max(0, static_cast<int>(content.bottom) - top), TRUE);
+    MoveWindow(wfpLog_, content.left, content.top, contentWidth,
+               std::max(0L, content.bottom - content.top), TRUE);
     MoveWindow(close_, std::max(margin, static_cast<int>(rc.right) - margin - buttonW),
                bottom, buttonW, buttonH, TRUE);
     RECT listRc{};
@@ -252,11 +290,59 @@ void DebugWindow::Layout() {
     InvalidateRect(hwnd_, nullptr, TRUE);
 }
 
+void DebugWindow::SwitchTab() {
+    const bool wfp = TabCtrl_GetCurSel(tabs_) == 1;
+    const HWND focus = GetFocus();
+    if ((wfp && focus == list_) || (!wfp && focus == wfpLog_)) SetFocus(tabs_);
+    ShowWindow(note_, wfp ? SW_HIDE : SW_SHOW);
+    ShowWindow(list_, wfp ? SW_HIDE : SW_SHOW);
+    ShowWindow(wfpLog_, wfp ? SW_SHOW : SW_HIDE);
+    InvalidateRect(hwnd_, nullptr, TRUE);
+}
+
+void DebugWindow::OnLogLine(uint8_t, const char* line, uint32_t length) noexcept {
+    std::lock_guard lock(g_wfpLogMutex);
+    DebugWindow* const window = g_wfpLogWindow;
+    if (!window || !line) return;
+    try {
+        const bool notify = window->pendingWfpLog_.empty();
+        const std::string_view text(line, length);
+        if (text.find(" Packet cache: ") != std::string_view::npos) {
+            window->pendingWfpLog_.clear();
+            window->clearWfpLog_ = true;
+        }
+        window->pendingWfpLog_.reserve(window->pendingWfpLog_.size() + text.size() + 2);
+        window->pendingWfpLog_.append(text);
+        window->pendingWfpLog_ += "\r\n";
+        // В очередь сообщений кладётся только уведомление, не владеющий указатель.
+        if (notify && !PostMessageW(window->hwnd_, kWfpLogMessage, 0, 0)) {
+            window->pendingWfpLog_.clear();
+            window->clearWfpLog_ = false;
+        }
+    } catch (const std::bad_alloc&) {
+        // Ошибка диагностики не должна останавливать reader драйвера.
+    }
+}
+
+void DebugWindow::FlushWfpLog() {
+    std::string pending;
+    bool clear = false;
+    {
+        std::lock_guard lock(g_wfpLogMutex);
+        pending.swap(pendingWfpLog_);
+        clear = std::exchange(clearWfpLog_, false);
+    }
+    if (clear) SetWindowTextW(wfpLog_, L"");
+    const std::wstring text = Utf8ToWide(pending);
+    SendMessageW(wfpLog_, EM_SETSEL, static_cast<WPARAM>(-1), -1);
+    SendMessageW(wfpLog_, EM_REPLACESEL, FALSE, reinterpret_cast<LPARAM>(text.c_str()));
+}
+
 void DebugWindow::UpdateFonts() {
     HFONT regular = Ui::CreateDialogFont(dpi_);
     HFONT bold = Ui::CreateDialogFont(dpi_, 9, FW_SEMIBOLD);
     HFONT body = regular ? regular : Ui::MessageFont(dpi_);
-    for (HWND control : { note_, list_, close_ })
+    for (HWND control : { tabs_, note_, list_, wfpLog_, close_ })
         SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(body), TRUE);
     SendMessageW(ListView_GetHeader(list_), WM_SETFONT,
                  reinterpret_cast<WPARAM>(bold ? bold : body), TRUE);
@@ -272,7 +358,7 @@ void DebugWindow::Paint(HDC dc) {
     FillRect(dc, &client, GetSysColorBrush(COLOR_BTNFACE));
     HBRUSH border = CreateSolidBrush(colors_.border);
     RECT list{};
-    GetWindowRect(list_, &list);
+    GetWindowRect(TabCtrl_GetCurSel(tabs_) == 1 ? wfpLog_ : list_, &list);
     MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&list), 2);
     InflateRect(&list, 1, 1);
     FrameRect(dc, &list, border);
@@ -324,6 +410,14 @@ LRESULT DebugWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             KillTimer(h, kTimer);
             return -1;
         }
+        {
+            std::lock_guard lock(g_wfpLogMutex);
+            g_wfpLogWindow = this;
+        }
+        if (requestWfpStats_) requestWfpStats_();
+        return 0;
+    case kWfpLogMessage:
+        FlushWfpLog();
         return 0;
     case WM_ERASEBKGND:
         Paint(reinterpret_cast<HDC>(wp));
@@ -337,20 +431,32 @@ LRESULT DebugWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_CTLCOLORSTATIC: {
         HDC dc = reinterpret_cast<HDC>(wp);
+        if (reinterpret_cast<HWND>(lp) == wfpLog_) {
+            SetBkColor(dc, colors_.surface);
+            SetTextColor(dc, colors_.text);
+            return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_WINDOW));
+        }
         SetBkColor(dc, colors_.page);
         SetTextColor(dc, colors_.secondary);
         return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_BTNFACE));
     }
     case WM_NOTIFY: {
         auto* hdr = reinterpret_cast<NMHDR*>(lp);
-        if (!hdr || hdr->code != NM_CUSTOMDRAW) break;
+        if (!hdr) break;
+        if (hdr->hwndFrom == tabs_ && hdr->code == TCN_SELCHANGE) {
+            SwitchTab();
+            return 0;
+        }
+        if (hdr->code != NM_CUSTOMDRAW) break;
         if (hdr->hwndFrom == list_)
             return Ui::DrawDialogList(*reinterpret_cast<NMLVCUSTOMDRAW*>(hdr), colors_);
         break;
     }
     case WM_TIMER:
-        if (wp == kTimer) Refresh();
-        else if (wp == kDriverMemoryTimer) RefreshDriverMemory();
+        if (wp == kTimer) {
+            Refresh();
+            if (requestWfpStats_) requestWfpStats_();
+        } else if (wp == kDriverMemoryTimer) RefreshDriverMemory();
         return 0;
     case WM_SIZE:
         if (wp != SIZE_MINIMIZED) Layout();
@@ -377,6 +483,12 @@ LRESULT DebugWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         Close();
         return 0;
     case WM_DESTROY:
+        {
+            std::lock_guard lock(g_wfpLogMutex);
+            if (g_wfpLogWindow == this) g_wfpLogWindow = nullptr;
+            std::string{}.swap(pendingWfpLog_);
+            clearWfpLog_ = false;
+        }
         KillTimer(h, kTimer);
         KillTimer(h, kDriverMemoryTimer);
         return 0;
@@ -384,9 +496,10 @@ LRESULT DebugWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (font_) DeleteObject(font_);
         if (semibold_) DeleteObject(semibold_);
         font_ = semibold_ = nullptr;
-        hwnd_ = list_ = note_ = close_ = nullptr;
+        hwnd_ = tabs_ = list_ = note_ = wfpLog_ = close_ = nullptr;
         read_ = {};
         readDriverMemory_ = {};
+        requestWfpStats_ = {};
         last_ = {};
         busy_.clear();
         SetWindowLongPtrW(h, GWLP_USERDATA, 0);

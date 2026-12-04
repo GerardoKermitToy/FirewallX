@@ -47,7 +47,8 @@ void on_connection_v6(const pmkext::ConnectionFixedV6* event_, const uint8_t* pa
 // к освобождённой памяти.
 // ---------------------------------------------------------------------------
 // Окно получает сообщение только при ошибке этой попытки запуска.
-void portmaster_start(HWND failureWindow = nullptr, UINT failureMessage = 0);
+void portmaster_start(HWND failureWindow = nullptr, UINT failureMessage = 0,
+                      pmkext::KextClient::LogLineCallback onLogLine = nullptr);
 void portmaster_stop();
 // Перед завершением desktop: при установленной FirewallXSvc сохранить
 // регистрацию драйвера и перевести её в SERVICE_BOOT_START.
@@ -75,6 +76,8 @@ DWORD portmaster_clear_cache();
 // Monitor запрашивает bandwidth в том же цикле, в котором читает таблицы ОС.
 // Через службу проходит штатная однобайтная команда драйвера, без обёртки.
 bool portmaster_request_bandwidth_stats();
+// Статистика памяти и выгрузка логов через текущий direct/raw-pipe маршрут.
+bool portmaster_request_memory_stats();
 // setAppInterface либо та же штатная команда через raw pipe службы.
 bool portmaster_set_app_interface(const std::wstring& path, uint64_t luid);
 bool portmaster_enable_route_policies();
