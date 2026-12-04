@@ -769,6 +769,8 @@ void FlowStore::MarkBlockedLocked(ConnectionRecord& connection,
                                  event.ownerAmbiguous;
 
     DriverDetails& details = EnsureDriverDetails(connection);
+    if (event.tlsDomainLabel) details.tlsDomainLabel = event.tlsDomainLabel;
+    details.blacklistBlocked = event.blacklistBlocked;
     // Поздний вердикт не переопределяет интерфейс уже опубликованной строки.
     if (!details.interfaceName)
         CaptureInterface(details, event.interfaceIndex
@@ -2037,6 +2039,7 @@ void FlowStore::TakeDisplayLocked(DisplayView& out, ULONGLONG now,
             display.ownerAmbiguous = stored.ownerAmbiguous;
             if (details) {
                 display.tlsDomainLabel = details->tlsDomainLabel;
+                display.blacklistBlocked = details->blacklistBlocked;
                 display.conditionFlags = details->conditionFlags;
                 display.pktSent = details->packetSent;
                 display.pktRecv = details->packetRecv;

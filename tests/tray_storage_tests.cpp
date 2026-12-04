@@ -357,6 +357,60 @@ struct AppStorageTestAccess {
                   "full snapshot did not resume the visible list");
     }
 
+    static void TestBlacklistReason(App& app) {
+        const UiLang language = CurrentUiLang();
+        SetUiLang(UiLang::Russian);
+        const uint64_t process = ProcIdentity(GetCurrentProcessId(), false);
+        const bool expanded = app.IsProcessExpanded(process);
+        if (!expanded) app.expansionOverrides_.insert(process);
+        Rule allow;
+        allow.scope = RuleScope::Global;
+        allow.conds = CondNone;
+        allow.action = RuleAction::Allow;
+        allow.name = L"Разрешить HTTPS";
+        const uint64_t ruleId = app.rules_.Add(allow);
+        const auto snapshot = [&](const wchar_t* domain, bool blacklisted) {
+            Snapshot value = FullSnapshot({71});
+            ConnItem& connection = value.conns[0];
+            connection.ruleId = ruleId;
+            connection.ruleGlobal = true;
+            connection.ruleAction = static_cast<int>(RuleAction::Block);
+            connection.blockedAt = 1;
+            connection.blacklistBlocked = blacklisted;
+            connection.tlsDomainLabel = std::make_shared<const std::wstring>(domain);
+            return value;
+        };
+        const auto reason = [&]() -> const std::wstring& {
+            CheckTray(app.list_.rows().size() == 2, "blacklist reason has no visible connection row");
+            return app.list_.rows()[1].col[ColReason];
+        };
+        Apply(app, snapshot(L"[domain.com]", true));
+        CheckTray(reason() == L"Блокировать domain.com",
+                  "blacklist reason retained the allow rule or domain brackets");
+        Apply(app, snapshot(L"[other.domain.com]", true));
+        CheckTray(reason() == L"Блокировать other.domain.com",
+                  "reason cache retained the previous blacklisted domain");
+        const bool enabled = DomainBlacklist::Enabled();
+        CheckTray(DomainBlacklist::SetEnabled(false), "could not disable blacklist for reason test");
+        app.RebuildRows();
+        CheckTray(reason() == L"Блокировать other.domain.com",
+                  "disabling blacklist changed the recorded block reason");
+        CheckTray(DomainBlacklist::SetEnabled(enabled), "could not restore blacklist setting");
+        Snapshot ended = snapshot(L"[other.domain.com]", true);
+        ended.conns[0].blockedAt = 0;
+        ended.conns[0].finished = true;
+        Apply(app, std::move(ended));
+        CheckTray(reason() == L"Блокировать other.domain.com" +
+                      LoadStringRes(IDS_MON_SEPARATOR) + LoadStringRes(IDS_MON_FINISHED),
+                  "END restored the allow rule in the visible reason column");
+        Apply(app, snapshot(L"[other.domain.com]", false));
+        CheckTray(reason().find(allow.name) != std::wstring::npos,
+                  "blacklist reason leaked into a regular rule-based block");
+        CheckTray(app.rules_.Remove(ruleId), "could not remove reason test rule");
+        if (!expanded) app.expansionOverrides_.erase(process);
+        SetUiLang(language);
+    }
+
     static void CheckSelection(const App& app, const TreeList::RowKey& key) {
         const int selected = app.list_.Selected();
         CheckTray(selected >= 0 && selected < static_cast<int>(app.list_.rows().size()) &&
@@ -740,6 +794,7 @@ struct AppStorageTestAccess {
                   "autostart showed the window or kept the display active");
         app.ShowAtStartup(SW_SHOWNOACTIVATE, false);
         CheckTray(app.WindowShown(), "manual startup did not show the window");
+        TestBlacklistReason(app);
 
         // Фильтр, сортировка и ручное раскрытие должны пережить освобождение строк.
         app.filterText_ = L"192.0.2";

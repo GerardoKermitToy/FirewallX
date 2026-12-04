@@ -983,6 +983,68 @@ void TestMonitorPolicyReasons() {
     flows.Reset();
 }
 
+void TestMonitorBlacklistReason(Proto proto) {
+    FlowStore& flows = FlowStore::Instance();
+    flows.Reset();
+    FlowStore::ConnEvent event;
+    event.pid = GetCurrentProcessId();
+    event.dir = Dir::Out;
+    event.blacklistBlocked = true;
+    event.tlsDomainLabel = std::make_shared<const std::wstring>(L"[domain.com]");
+    const FlowKey key = MakeFlowKey(proto, V4(192, 0, 2, 1), V4(198, 51, 100, 2), 41000, 443);
+    flows.NoteBlockedConnection(key, event);
+
+    RuleStore rules;
+    Rule allow = AnyRule(RuleScope::Global, RuleAction::Allow);
+    allow.name = L"Allow HTTPS";
+    rules.Add(allow);
+    Monitor monitor;
+    monitor.SetRuleStore(&rules);
+    std::wstring warnings;
+    monitor.Start(warnings, nullptr, 0);
+    const Snapshot snapshot = NextSnapshot(monitor);
+    const ConnItem* connection = FindConnection(snapshot, key);
+    Check(connection && connection->blacklistBlocked && connection->blockedAt &&
+          connection->ruleId == allow.id &&
+          connection->ruleAction == static_cast<int>(RuleAction::Block),
+          "монитор потерял причину блокировки чёрным списком");
+    const UiLang original = CurrentUiLang();
+    size_t count = 0;
+    const auto* languages = UiLangs(count);
+    for (size_t i = 0; i < count; ++i) {
+        SetUiLang(languages[i].lang);
+        const std::wstring reason = Monitor::ConnectionStatus(*connection, allow.name, GetTickCount64());
+        Check(reason == LoadStringRes(IDS_RULE_ACT_BLOCK) + L" domain.com",
+              "причина чёрного списка сохранила разрешающее правило или скобки домена");
+        if (languages[i].lang == UiLang::Russian)
+            Check(reason == L"Блокировать domain.com", "неверный русский текст причины блокировки");
+    }
+    SetUiLang(original);
+
+    // Драйвер закрывает соединение после Block до следующего снимка монитора.
+    pmkext::ConnectionEndV4 end{};
+    end.process_id = event.pid;
+    end.protocol = ProtoNumber(key.proto);
+    end.direction = 0;
+    end.local_port = key.lport;
+    end.remote_port = key.rport;
+    std::memcpy(end.local_ip, key.local.b, sizeof(end.local_ip));
+    std::memcpy(end.remote_ip, key.remote.b, sizeof(end.remote_ip));
+    on_connection_end_v4(&end);
+    monitor.RequestRefresh();
+    const Snapshot endedSnapshot = NextSnapshot(monitor);
+    const ConnItem* ended = FindConnection(endedSnapshot, key);
+    Check(ended && ended->finished && !ended->blockedAt && ended->blacklistBlocked &&
+          ended->ruleAction == static_cast<int>(RuleAction::Block),
+          "END вернул заблокированному домену действие разрешающего правила");
+    Check(Monitor::ConnectionStatus(*ended, allow.name, GetTickCount64()) ==
+              LoadStringRes(IDS_RULE_ACT_BLOCK) + L" domain.com" +
+              LoadStringRes(IDS_MON_SEPARATOR) + LoadStringRes(IDS_MON_FINISHED),
+          "END заменил причину блокировки домена разрешающим правилом");
+    monitor.Stop();
+    flows.Reset();
+}
+
 void TestMonitorIcmpExceptions() {
     FlowStore& flows = FlowStore::Instance();
     flows.Reset();
@@ -1117,6 +1179,8 @@ int main() {
     TestMonitorServiceName();
     TestMonitorCoordinatedBandwidthPoll();
     TestMonitorPolicyReasons();
+    TestMonitorBlacklistReason(Proto::Tcp);
+    TestMonitorBlacklistReason(Proto::Udp);
     TestMonitorIcmpExceptions();
     std::cout << "Firewall policy tests passed\n";
     return 0;

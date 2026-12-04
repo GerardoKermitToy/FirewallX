@@ -126,6 +126,8 @@ add_executable(FirewallX WIN32
     quic_sni.hpp
     UiKit.cpp
     Settings.cpp
+    DomainBlacklist.cpp
+    DomainBlacklist.h
     StringRes.cpp
     UiLangSetting.cpp
     WfpOptions.cpp
@@ -289,7 +291,7 @@ target_link_libraries(FirewallX PRIVATE
     fwpuclnt
     iphlpapi ws2_32 comctl32 uxtheme gdi32 user32 dwrite
     shell32 shlwapi ole32 oleaut32 taskschd uuid advapi32 comdlg32 ntdll bcrypt wintrust
-    xmllite windowscodecs
+    xmllite windowscodecs normaliz
 )
 
 if(MSVC)
@@ -546,6 +548,7 @@ if(FIREWALLX_BUILD_TESTS)
         RuleDialogs.cpp
         RulePresets.cpp
         Settings.cpp
+        DomainBlacklist.cpp
         TrafficAttributionOptions.cpp
         ProcessProtectionOptions.cpp
         Ingest.cpp
@@ -583,7 +586,7 @@ if(FIREWALLX_BUILD_TESTS)
         winsqlite3 bcrypt
         iphlpapi ws2_32 comctl32 uxtheme gdi32 user32
         shell32 shlwapi ole32 advapi32 comdlg32 ntdll
-        xmllite windowscodecs
+        xmllite windowscodecs normaliz
     )
     if(MSVC)
         target_compile_options(ask_actions_tests PRIVATE

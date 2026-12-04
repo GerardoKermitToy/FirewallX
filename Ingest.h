@@ -441,10 +441,10 @@ private:
     struct TlsVerdictPlan {
         pmkext::Verdict verdict = pmkext::Verdict::PermanentAccept;
         // Для полного ClientHello из одного callback копирование не требуется:
-        // исходный указатель ещё действителен после отправки verdict.
+        // исходный указатель действителен до отправки verdict.
         bool parseCurrentPayload = false;
         // При завершении сборки данные перемещаются сюда до освобождения записи
-        // карты и разбираются только после успешного process_verdict.
+        // карты: SNI и чёрный список проверяются перед process_verdict.
         std::vector<uint8_t> assembledPayload;
     };
 
@@ -476,11 +476,12 @@ private:
     uint64_t NoteFlow(
         const Incoming& in, uint64_t packetBytes,
         const std::shared_ptr<const std::wstring>& tlsDomainLabel = {},
-        bool blocked = false);
+        bool blocked = false, bool blacklistBlocked = false);
     static void PublishFlowVerdict(
         const Flow& flow, pmkext::Verdict verdict,
         const std::shared_ptr<const std::wstring>& tlsDomainLabel,
-        uint64_t generation, bool preferredInterfaceBlocked = false);
+        uint64_t generation, bool outgoingBlocked = false,
+        bool blacklistBlocked = false);
     void Ingress(Incoming in, uint64_t packetBytes);
 
     // Сброс кеша формы, если набор правил изменился. Возвращает признак

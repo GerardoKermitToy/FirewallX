@@ -316,4 +316,16 @@
 #define IDS_APP_INTERFACE_OTHER_BLOCKED              2191
 #define IDS_INTERFACE_REVERSE_TRAFFIC                2192
 
+/* Чёрный список доменов; все переводы в RulePresets.rc. */
+#define IDS_SETTINGS_TAB_BLACKLIST             2340
+#define IDS_BLACKLIST_ENABLE                   2341
+#define IDS_BLACKLIST_NOTE                     2342
+#define IDS_BLACKLIST_FILE_FMT                 2343
+#define IDS_BLACKLIST_SAVE                     2344
+#define IDS_BLACKLIST_RELOAD                   2345
+#define IDS_BLACKLIST_READ_ERROR               2346
+#define IDS_BLACKLIST_SAVE_ERROR               2347
+#define IDS_BLACKLIST_INVALID_LINE             2348
+#define IDS_BLACKLIST_SETTING_ERROR            2349
+
 #endif

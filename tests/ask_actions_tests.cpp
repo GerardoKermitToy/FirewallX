@@ -1,6 +1,7 @@
 #include "AskWindow.h"
 #include "FlowStore.h"
 #include "Ingest.h"
+#include "DomainBlacklist.h"
 #include "RuleEditor.h"
 #include <commctrl.h>
 #include "RulePresetsData.h"
@@ -8523,7 +8524,8 @@ void TestRuleBeforeAskPublication() {
     captureSession = nullptr;
 }
 
-void TestTlsConnectionLabels() {
+void TestTlsConnectionLabels(pmkext::Verdict terminalVerdict = pmkext::Verdict::PermanentAccept,
+                             bool answerOnce = false) {
     // TLS ClientHello с единственным расширением SNI для example.com.
     std::vector<uint8_t> hello{22, 3, 1, 0, 67, 1, 0, 0, 63, 3, 3};
     hello.insert(hello.end(), 32, 0);
@@ -8539,6 +8541,7 @@ void TestTlsConnectionLabels() {
     for (bool ipv6 : {false, true})
     for (bool split : {false, true})
     for (bool ask : {false, true}) {
+        if (answerOnce && (!ask || split)) continue;
         flows.Reset();
         DriverVerdictSession session;
         captureSession = &session;
@@ -8595,8 +8598,11 @@ void TestTlsConnectionLabels() {
             for (const auto& process : view.processes) {
                 if (process.group != TrafficGroupKey::Host(request.pid)) continue;
                 for (const auto& connection : process.connections)
-                    if (connection.key == request.key && connection.tlsDomainLabel)
+                    if (connection.key == request.key && connection.tlsDomainLabel) {
+                        Check(connection.blacklistBlocked == (terminalVerdict == pmkext::Verdict::Block),
+                              "TLS display lost its blacklist verdict reason");
                         return *connection.tlsDomainLabel;
+                    }
             }
             return std::wstring();
         };
@@ -8626,9 +8632,14 @@ void TestTlsConnectionLabels() {
                 ingest->TakePending(pending);
                 Check(pending.size() == 1 && sentVerdicts.size() == before,
                       "TLS packet was not parked for an explicit answer");
-                const uint64_t ruleId = addAllow();
-                ingest->FlushVerdicts();
-                Check(rules.Remove(ruleId), "pending TLS rule cleanup failed");
+                if (answerOnce && expected != pmkext::Verdict::Accept) {
+                    Check(ingest->AnswerOnce(pending.front().id, RuleAction::Allow),
+                          "TLS one-shot answer failed");
+                } else {
+                    const uint64_t ruleId = addAllow();
+                    ingest->FlushVerdicts();
+                    Check(rules.Remove(ruleId), "pending TLS rule cleanup failed");
+                }
             }
             const bool correct = sentVerdicts.size() == before + 1 &&
                 sentVerdicts.back() == std::pair{id, expected};
@@ -8652,10 +8663,15 @@ void TestTlsConnectionLabels() {
             Check(label().empty(), "incomplete ClientHello published a domain");
             receive(packet(1000 + firstBytes, 0x18,
                            {hello.data() + firstBytes, hello.size() - firstBytes}),
-                    pmkext::Verdict::PermanentAccept);
+                    terminalVerdict);
         } else {
-            receive(packet(1000, 0x18, hello), pmkext::Verdict::PermanentAccept);
+            receive(packet(1000, 0x18, hello), terminalVerdict);
         }
+        if (label() != L"[example.com]")
+            std::cerr << "TLS label mismatch: port=" << remotePort << " ipv6=" << ipv6
+                      << " split=" << split << " ask=" << ask
+                      << " verdict=" << static_cast<int>(terminalVerdict)
+                      << " label=" << WideToUtf8(label()) << '\n';
         Check(label() == L"[example.com]", "outgoing TLS connection lost its SNI domain");
         Check(ingest->waiting() == 0 && ingest->calls() == ingest->answered(),
               "TLS display violated driver obligation counters");
@@ -9061,6 +9077,7 @@ void Invalidate() {}
 #include "ingest_optimization_tests.h"
 #include "tls_8443_replay_tests.h"
 #include "wfp_flags_ingest_tests.h"
+#include "domain_blacklist_tests.h"
 
 int main(int argc, char** argv) {
     WSADATA winsock{};
@@ -9116,6 +9133,12 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string(argv[1]) == "--payload-only") {
             TestRuleEditorPayload();
             std::cout << "Rule payload tests passed\n";
+            WSACleanup();
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--blacklist-only") {
+            TestDomainBlacklist();
+            std::cout << "Domain blacklist tests passed\n";
             WSACleanup();
             return 0;
         }
@@ -9274,6 +9297,7 @@ int main(int argc, char** argv) {
         TestExpiryQueues();
         TestQuicSniStateExpiry();
         TestPendingPayload();
+        TestDomainBlacklist();
         TestTlsConnectionLabels();
         TestTls8443PacketSequence();
         TestDnsConnectionLabels();

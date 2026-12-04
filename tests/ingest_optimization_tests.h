@@ -248,7 +248,8 @@ void DnsParsing() {
 }
 
 template <class Fixed>
-void HttpConnectionLabels() {
+void HttpConnectionLabels(pmkext::Verdict terminalVerdict = pmkext::Verdict::PermanentAccept,
+                          std::string_view host = "example.com") {
     FlowStore& flows = FlowStore::Instance();
     const bool wasEnabled = flows.enabled();
     flows.Enable(true);
@@ -281,8 +282,11 @@ void HttpConnectionLabels() {
                 if (process.group != TrafficGroupKey::Host(static_cast<DWORD>(event.process_id)))
                     continue;
                 for (const auto& connection : process.connections)
-                    if (connection.key == key && connection.tlsDomainLabel)
+                    if (connection.key == key && connection.tlsDomainLabel) {
+                        Check(connection.blacklistBlocked == (terminalVerdict == pmkext::Verdict::Block),
+                              "HTTP display lost its blacklist verdict reason");
                         return *connection.tlsDomainLabel;
+                    }
             }
             return std::wstring();
         };
@@ -320,12 +324,12 @@ void HttpConnectionLabels() {
         Check(label().empty(), "HTTP connection published a domain before the request");
         const bool pending = answer != Answer::MatchedRule;
         if (pending) Check(rules.Remove(ruleId), "cannot remove HTTP allow rule");
-        const std::string request = "GET / HTTP/1.1\r\nHost: example.com:" +
+        const std::string request = "GET / HTTP/1.1\r\nHost: " + std::string(host) + ":" +
             std::to_string(port) + "\r\n\r\n";
         const auto* data = reinterpret_cast<const uint8_t*>(request.data());
-        receive(5, 3, false, 0x018, {data, request.size()},
-                pmkext::Verdict::PermanentAccept, pending);
-        Check(label() == L"[example.com]", "HTTP connection lost its Host domain");
+        receive(5, 3, false, 0x018, {data, request.size()}, terminalVerdict, pending);
+        Check(label() == L"[" + Utf8ToWide(std::string(host)) + L"]",
+              "HTTP connection lost its Host domain");
         Check(ingest->waiting() == 0 && ingest->calls() == ingest->answered(),
               "HTTP display violated driver obligation counters");
         ingest->EndDriverSession(session.End());

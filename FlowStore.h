@@ -168,6 +168,7 @@ public:
         IcmpInfo icmpOut, icmpIn;
         uint64_t frozenSent = 0, frozenRecv = 0;
         bool countersActive = false;
+        bool blacklistBlocked = false;
         bool frozenCountersKnown = false;
         bool frozenFromSystem = false;
     };
@@ -265,6 +266,7 @@ public:
         int icmpCode = -1;
         uint64_t bytes = 0;
         std::shared_ptr<const std::wstring> tlsDomainLabel;
+        bool blacklistBlocked = false;
     };
 
     struct SystemTcpConnection {
@@ -322,6 +324,7 @@ public:
         Dir dir = Dir::Unknown;
         BytesSource bytesFrom = BytesNone;
         bool ownerAmbiguous = false;
+        bool blacklistBlocked = false;
         IcmpInfo icmp;
         IcmpInfo icmpOut, icmpIn;
 

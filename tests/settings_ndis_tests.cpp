@@ -2,6 +2,7 @@
 #include "SettingsWindow.h"
 #include "AllRulesWindow.h"
 #include "Settings.h"
+#include "DomainBlacklist.h"
 #include "StringRes.h"
 #include "TreeList.h"
 #include "UiKit.h"
@@ -103,7 +104,7 @@ struct Probe {
             Check(systemBackground && buttonStyle == CDRF_DODEFAULT,
                   "settings close button has custom accent styling");
             HWND tabs = GetDlgItem(settings, 600);
-            Check(TabCtrl_GetItemCount(tabs) == 3, "interface tab missing");
+            Check(TabCtrl_GetItemCount(tabs) == 4, "blacklist or interface tab missing");
             const std::wstring autoText = LoadStringRes(IDS_SETTINGS_AUTO_CREATE_RULES);
             HWND autoLabel = FindWindowExW(settings, nullptr, L"Static", autoText.c_str());
             Check(autoLabel && IsWindowVisible(autoLabel), "automatic rule setting is missing");
@@ -126,9 +127,38 @@ struct Probe {
             SendMessageW(autoCheck, BM_CLICK, 0, 0);
             Check(Settings::GetBool(Settings::Key::kAutoCreatePresetRules, !enabled) == enabled,
                   "automatic rule setting could not be restored");
-            TabCtrl_SetCurSel(tabs, inheritanceOnly ? 1 : 2);
+            TabCtrl_SetCurSel(tabs, 3);
             NMHDR changed{ tabs, 600, TCN_SELCHANGE };
             SendMessageW(settings, WM_NOTIFY, 600, reinterpret_cast<LPARAM>(&changed));
+            HWND blacklistLabel = FindWindowExW(settings, nullptr, L"Static",
+                LoadStringRes(IDS_BLACKLIST_ENABLE).c_str());
+            Check(blacklistLabel && IsWindowVisible(blacklistLabel) &&
+                  !IsWindowVisible(autoLabel) && !IsWindowVisible(GetDlgItem(settings, 603)),
+                  "blacklist tab overlaps the general settings or rules");
+            HWND blacklistCheck = GetDlgItem(settings, GetDlgCtrlID(blacklistLabel) - 1);
+            const bool blacklistEnabled = DomainBlacklist::Enabled();
+            Check((SendMessageW(blacklistCheck, BM_GETCHECK, 0, 0) == BST_CHECKED) == blacklistEnabled,
+                  "blacklist checkbox does not reflect the saved setting");
+            SendMessageW(blacklistCheck, BM_CLICK, 0, 0);
+            Check(DomainBlacklist::Enabled() != blacklistEnabled &&
+                  Settings::GetBool(Settings::Key::kDomainBlacklistEnabled, blacklistEnabled) != blacklistEnabled,
+                  "blacklist checkbox did not apply or save its state");
+            SendMessageW(blacklistCheck, BM_CLICK, 0, 0);
+            Check(DomainBlacklist::Enabled() == blacklistEnabled,
+                  "blacklist checkbox did not restore its state");
+            HWND save = FindWindowExW(settings, nullptr, L"Button", LoadStringRes(IDS_BLACKLIST_SAVE).c_str());
+            HWND reload = FindWindowExW(settings, nullptr, L"Button", LoadStringRes(IDS_BLACKLIST_RELOAD).c_str());
+            Check(save && reload && IsWindowVisible(save) && IsWindowVisible(reload),
+                  "blacklist file editing controls are missing");
+            HWND editor = GetDlgItem(settings, GetDlgCtrlID(save) - 1);
+            Check(editor && IsWindowVisible(editor) &&
+                  (GetWindowLongPtrW(editor, GWL_STYLE) & ES_MULTILINE),
+                  "blacklist editor is missing or single-line");
+            TabCtrl_SetCurSel(tabs, inheritanceOnly ? 1 : 2);
+            SendMessageW(settings, WM_NOTIFY, 600, reinterpret_cast<LPARAM>(&changed));
+            Check(!IsWindowVisible(blacklistLabel) && !IsWindowVisible(blacklistCheck) &&
+                  !IsWindowVisible(editor) && !IsWindowVisible(save) && !IsWindowVisible(reload),
+                  "blacklist controls remained visible on another tab");
             Check(!IsWindowVisible(autoLabel) && !IsWindowVisible(autoCheck),
                   "automatic rule controls remained visible on another tab");
             const int row = SelectGroup();

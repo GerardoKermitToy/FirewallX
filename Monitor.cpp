@@ -235,12 +235,24 @@ std::wstring Monitor::ConnectionStatus(const ConnItem& connection,
                                        ULONGLONG now) {
     const StatusStrings& strings = StatusText();
     const bool ruleFound = connection.ruleId != 0;
-    const bool hasReason = ruleFound || connection.byPolicy ||
-                           connection.autoAllowedIcmp;
     const bool blocked = connection.blockedAt != 0;
+    const bool blacklistBlocked = connection.blacklistBlocked;
+    const bool hasReason = blacklistBlocked || ruleFound || connection.byPolicy ||
+                           connection.autoAllowedIcmp;
     std::wstring status;
 
-    if (ruleFound) {
+    if (blacklistBlocked) {
+        status = StringResRef(IDS_RULE_ACT_BLOCK);
+        if (connection.tlsDomainLabel) {
+            std::wstring_view domain(*connection.tlsDomainLabel);
+            if (domain.size() >= 2 && domain.front() == L'[' && domain.back() == L']') {
+                domain.remove_prefix(1);
+                domain.remove_suffix(1);
+            }
+            status += L" ";
+            status.append(domain);
+        }
+    } else if (ruleFound) {
         if (connection.ruleGlobal) status = strings.globalPrefix;
         status.append(ruleName);
     } else if (connection.autoAllowedIcmp) {
@@ -285,7 +297,7 @@ std::wstring Monitor::ConnectionStatus(const ConnItem& connection,
         }
     }
 
-    if (blocked) AppendPart(status, strings.blocked, strings);
+    if (blocked && !blacklistBlocked) AppendPart(status, strings.blocked, strings);
     if (connection.processExited)
         AppendPart(status, strings.exited, strings);
     else if (connection.finished)
@@ -730,6 +742,7 @@ void Monitor::BuildSnapshot(Snapshot& out, bool buildDisplay) {
             connection.recv = display.recv;
             connection.lastActivity = display.lastActivity;
             connection.blockedAt = display.blockedAt;
+            connection.blacklistBlocked = display.blacklistBlocked;
             connection.pktSent = display.pktSent;
             connection.pktRecv = display.pktRecv;
             connection.driverEvents = display.driverEvents;
@@ -854,8 +867,10 @@ void Monitor::BuildSnapshot(Snapshot& out, bool buildDisplay) {
 
             // Текст причины нужен только раскрытой строке либо фильтру и
             // строится лениво в App::RebuildRows.
-            if (connection.blockedAt &&
-                connection.ruleAction != static_cast<int>(RuleAction::Drop))
+            // END снимает blockedAt, но не отменяет уже отправленный Block домена.
+            if (connection.blacklistBlocked ||
+                (connection.blockedAt &&
+                 connection.ruleAction != static_cast<int>(RuleAction::Drop)))
                 connection.ruleAction = static_cast<int>(RuleAction::Block);
 
             if (connection.bytesKnown()) {

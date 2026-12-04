@@ -1,4 +1,5 @@
 #include "Ingest.h"
+#include "DomainBlacklist.h"
 #include "NdisTransport.h"
 #include "FlowStore.h"
 #include "OwnerLookup.h"
@@ -1576,6 +1577,17 @@ std::shared_ptr<const std::wstring> ReadHttpDomainLabel(const uint8_t* packet,
     return MakeDomainLabel(std::string(host));
 }
 
+// Вызывается только для TLS/HTTP/QUIC, до добавления DNS-подписи.
+bool ApplyDomainBlacklist(pmkext::Verdict& verdict,
+                          const std::shared_ptr<const std::wstring>& domainLabel) {
+    if (verdict != pmkext::Verdict::PermanentAccept || !domainLabel || domainLabel->size() < 3)
+        return false;
+    const std::wstring_view domain(*domainLabel);
+    if (!DomainBlacklist::IsBlocked(domain.substr(1, domain.size() - 2))) return false;
+    verdict = pmkext::Verdict::Block;
+    return true;
+}
+
 bool IsBlockingVerdict(pmkext::Verdict verdict) {
     switch (verdict) {
     case pmkext::Verdict::Block:
@@ -2424,8 +2436,11 @@ size_t Ingest::Fire(std::vector<Answer>& out) {
                     pending.hasTcpPayload, answer.flow.key.proto,
                     answer.flow.dir, answer.flow.key.rport);
 
+            // Одноразовое разрешение остаётся permanent-verdict, но уже
+            // доступный в этом callback домен всё равно проверяется по списку.
+            const bool inspectDomain = !answer.once || DomainBlacklist::Enabled();
             TlsVerdictPlan tlsPlan;
-            if (!answer.once &&
+            if (inspectDomain &&
                 mode_.load(std::memory_order_relaxed) == IngestMode::Desktop &&
                 answer.action == RuleAction::Allow &&
                 IsTlsClientHelloCandidate(
@@ -2438,11 +2453,12 @@ size_t Ingest::Fire(std::vector<Answer>& out) {
                     pending.tlsPayload.empty()
                         ? nullptr : pending.tlsPayload.data(),
                     pending.tlsPayload.size());
-                verdict = tlsPlan.verdict;
+                if (!answer.once) verdict = tlsPlan.verdict;
+                else ForgetTlsAssembly(answer.flow.key);
             }
 
             QuicVerdictPlan quicPlan;
-            if (!answer.once &&
+            if (inspectDomain &&
                 mode_.load(std::memory_order_relaxed) == IngestMode::Desktop &&
                 answer.action == RuleAction::Allow &&
                 IsQuicSniCandidate(
@@ -2452,20 +2468,12 @@ size_t Ingest::Fire(std::vector<Answer>& out) {
                 quicPlan = PrepareAllowedQuic(
                     pending.request.session(), answer.flow.key,
                     pending.quicPayload.data(), pending.quicPayload.size());
-                verdict = quicPlan.verdict;
+                if (!answer.once) verdict = quicPlan.verdict;
+                else ForgetQuicSniState(answer.flow.key);
             }
 
-            const bool verdictSent = SendVerdict(std::move(pending.request), verdict);
-            // Поток был остановлен только ради этого обязательства. Сначала
-            // отправляем verdict в драйвер, затем снимаем удержание; при ошибке
-            // transport-а тоже нельзя оставлять поток остановленным навсегда.
-            if (pending.threadSuspendToken) {
-                ThreadSuspend::Release(pending.threadSuspendToken);
-                pending.threadSuspendToken = 0;
-            }
-            if (!verdictSent) [[unlikely]] continue;
-            std::shared_ptr<const std::wstring> domainLabel = quicPlan.domainLabel
-                ? quicPlan.domainLabel : pending.dnsDomainLabel;
+            std::shared_ptr<const std::wstring> domainLabel = quicPlan.domainLabel;
+            bool blacklistBlocked = false;
             if (mode_.load(std::memory_order_relaxed) == IngestMode::Desktop) {
                 const auto tlsDomainLabel = ParseTlsDomainLabel(
                     tlsPlan,
@@ -2482,9 +2490,21 @@ size_t Ingest::Fire(std::vector<Answer>& out) {
                     domainLabel = ReadHttpDomainLabel(
                         pending.httpPayload.data(), pending.httpPayload.size());
                 }
+                blacklistBlocked = ApplyDomainBlacklist(verdict, domainLabel);
             }
+            const bool verdictSent = SendVerdict(std::move(pending.request), verdict);
+            // Поток был остановлен только ради этого обязательства. Сначала
+            // отправляем verdict в драйвер, затем снимаем удержание; при ошибке
+            // transport-а тоже нельзя оставлять поток остановленным навсегда.
+            if (pending.threadSuspendToken) {
+                ThreadSuspend::Release(pending.threadSuspendToken);
+                pending.threadSuspendToken = 0;
+            }
+            if (!verdictSent) [[unlikely]] continue;
+            if (!domainLabel) domainLabel = pending.dnsDomainLabel;
             PublishFlowVerdict(answer.flow, verdict, domainLabel,
-                               pending.flowGeneration, answer.preferredInterfaceBlocked);
+                               pending.flowGeneration, answer.preferredInterfaceBlocked || blacklistBlocked,
+                               blacklistBlocked);
             if constexpr (kLogDesktopRuleVerdicts) {
                 if (!ruleVerdictLogged &&
                     mode_.load(std::memory_order_relaxed) ==
@@ -2650,12 +2670,12 @@ Ingest::ErasePendingLocked(PendingMap::iterator it) {
 void Ingest::PublishFlowVerdict(
     const Flow& f, pmkext::Verdict verdict,
     const std::shared_ptr<const std::wstring>& tlsDomainLabel,
-    uint64_t generation, bool preferredInterfaceBlocked) {
+    uint64_t generation, bool outgoingBlocked, bool blacklistBlocked) {
     if (!generation) return;
     const bool blocking = IsBlockingVerdict(verdict);
     if (blocking) {
         if (f.dir != Dir::In && f.key.source != TrafficSource::Ndis &&
-            !preferredInterfaceBlocked) return;
+            !outgoingBlocked) return;
     } else if (!IsAllowingVerdict(verdict)) {
         return;
     }
@@ -2670,6 +2690,7 @@ void Ingest::PublishFlowVerdict(
     ev.icmpCode = f.icmpCode;
     ev.conditionFlags = f.conditionFlags;
     ev.tlsDomainLabel = tlsDomainLabel;
+    ev.blacklistBlocked = blacklistBlocked;
 
     if (blocking) FlowStore::Instance().NoteBlocked(f.key, ev, generation);
     else          FlowStore::Instance().NoteAllowed(f.key, ev, generation);
@@ -2678,7 +2699,7 @@ void Ingest::PublishFlowVerdict(
 uint64_t Ingest::NoteFlow(
     const Incoming& in, uint64_t packetBytes,
     const std::shared_ptr<const std::wstring>& tlsDomainLabel,
-    bool blocked) {
+    bool blocked, bool blacklistBlocked) {
     // В службе список соединений никто не читает.
     if (mode_.load(std::memory_order_relaxed) == IngestMode::Service) return 0;
 
@@ -2694,6 +2715,7 @@ uint64_t Ingest::NoteFlow(
     ev.icmpCode = f.icmpCode;
     ev.conditionFlags = f.conditionFlags;
     ev.tlsDomainLabel = tlsDomainLabel;
+    ev.blacklistBlocked = blacklistBlocked;
 
     // -----------------------------------------------------------------------
     // Размер payload события в счётчики TCP и UDP НЕ идёт ни при каких
@@ -3080,9 +3102,8 @@ void Ingest::Ingress(Incoming in, uint64_t packetBytes) {
     if (sessionExpired) [[unlikely]] return;
 
     if (answerNow) {
-        // В Desktop до verdict проверяется полнота накопленного TCP ClientHello
-        // и дешифруется QUIC Initial. QUIC при необходимости сохраняет состояние
-        // до следующего UDP-пакета; TCP SNI и HTTP Host разбираются после ответа.
+        // Полнота и домен TLS/HTTP/QUIC проверяются до verdict: запрещённое
+        // имя не должно получить PermanentAccept даже на первом полном пакете.
         TlsVerdictPlan tlsPlan;
         if (mode_.load(std::memory_order_relaxed) == IngestMode::Desktop &&
             allowActionApplied && IsTlsClientHelloCandidate(
@@ -3105,11 +3126,8 @@ void Ingest::Ingress(Incoming in, uint64_t packetBytes) {
             verdict = quicPlan.verdict;
         }
 
-        // Текущий ответ важнее мониторинга, истории владельца,
-        // диагностического файла и редкой уборки.
-        if (!SendVerdict(std::move(in.request), verdict)) [[unlikely]] return;
-
         std::shared_ptr<const std::wstring> domainLabel = quicPlan.domainLabel;
+        bool blacklistBlocked = false;
         if (mode_.load(std::memory_order_relaxed) == IngestMode::Desktop) {
             const auto tlsDomainLabel = ParseTlsDomainLabel(
                 tlsPlan, in.tcpPayload, in.tcpPayloadLen);
@@ -3120,8 +3138,15 @@ void Ingest::Ingress(Incoming in, uint64_t packetBytes) {
                 domainLabel = ReadHttpDomainLabel(
                     in.packetPayload, in.packetPayloadLen);
             }
-            // Pending разбирает DNS при парковке. Немедленный путь делает это
-            // после verdict; пустой результат не запускает повтор в NoteFlow.
+            blacklistBlocked = ApplyDomainBlacklist(verdict, domainLabel);
+        }
+
+        // История владельца, DNS-подпись, мониторинг и уборка не задерживают verdict.
+        if (!SendVerdict(std::move(in.request), verdict)) [[unlikely]] return;
+
+        if (mode_.load(std::memory_order_relaxed) == IngestMode::Desktop) {
+            // DNS остаётся только подписью: чёрный список к нему не применяется.
+            // Pending разбирает DNS при парковке; здесь — после verdict.
             if (!domainLabel && IsDnsQueryCandidate(
                     in.payloadLayer, in.packetPayloadLen,
                     in.flow.key.proto, in.flow.dir, in.flow.key.rport) &&
@@ -3139,12 +3164,12 @@ void Ingest::Ingress(Incoming in, uint64_t packetBytes) {
         }
         const bool blockImmediately = IsBlockingVerdict(verdict) &&
             (in.flow.dir == Dir::In || in.flow.key.source == TrafficSource::Ndis ||
-             preferredInterfaceBlocked);
+             preferredInterfaceBlocked || blacklistBlocked);
         const uint64_t generation = NoteFlow(
-            in, packetBytes, domainLabel, blockImmediately);
-        // Недоступный предпочтительный интерфейс публикует и исходящие попытки
-        // заблокированными, без ожидания строки в системной таблице соединений.
-        // Обычные исходящие блокировки хоста сохраняют прежний порядок учёта.
+            in, packetBytes, domainLabel, blockImmediately, blacklistBlocked);
+        // Чёрный список и недоступный предпочтительный интерфейс публикуют
+        // исходящие блокировки сразу, без ожидания системной таблицы соединений.
+        // Остальные исходящие блокировки хоста сохраняют прежний порядок учёта.
         if (IsBlockingVerdict(verdict) && !blockImmediately)
             PublishFlowVerdict(in.flow, verdict, {}, generation);
 

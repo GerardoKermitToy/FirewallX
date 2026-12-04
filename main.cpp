@@ -5,6 +5,7 @@
 #include "AskWindow.h"
 #include "Common.h"
 #include "DebugWindow.h"
+#include "DomainBlacklist.h"
 #include "SystemInfo.h"
 #include "FlowStore.h"
 #include "GenerationCache.h"
@@ -680,6 +681,8 @@ private:
         bool autoAllowedIcmp = false;
         FirewallPolicy policy = FirewallPolicy::Learning;
         bool blocked = false;
+        bool blacklistBlocked = false;
+        std::shared_ptr<const std::wstring> blacklistDomain;
         bool processExited = false;
         bool finished = false;
 
@@ -1349,6 +1352,17 @@ LRESULT App::WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         // Единый сетевой снимок готов до приёма соединений. Дальше его
         // обновляют уведомления Windows, а matcher только читает данные.
         addrMacrosVersion_ = AddrMacros::Version(true);
+
+        // Список читается один раз перед приёмом пакетов. Ошибочный файл
+        // остаётся доступен для исправления во вкладке настроек.
+        std::wstring blacklistText;
+        size_t blacklistInvalidLine = 0;
+        const DWORD blacklistStatus = DomainBlacklist::Reload(blacklistText, blacklistInvalidLine);
+        if (blacklistStatus != ERROR_SUCCESS) {
+            warn_ += (blacklistInvalidLine
+                ? LoadStringResFmt(IDS_BLACKLIST_INVALID_LINE, static_cast<unsigned>(blacklistInvalidLine))
+                : LoadStringResFmt(IDS_BLACKLIST_READ_ERROR, static_cast<unsigned>(blacklistStatus))) + L"; ";
+        }
 
         // приём событий из чужого потока: правила уже загружены
         Ingest::Instance().Attach(&rules_, h, IngestMode::Desktop, policy_);
@@ -3122,6 +3136,8 @@ void App::RebuildRows() {
         signature.autoAllowedIcmp = connection.autoAllowedIcmp;
         signature.policy = connection.policy;
         signature.blocked = connection.blockedAt != 0;
+        signature.blacklistBlocked = connection.blacklistBlocked;
+        signature.blacklistDomain = connection.blacklistBlocked ? connection.tlsDomainLabel : nullptr;
         signature.processExited = connection.processExited;
         signature.finished = connection.finished;
 

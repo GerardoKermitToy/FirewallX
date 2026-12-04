@@ -70,6 +70,7 @@ struct ConnItem {
     bool ruleGlobal = false;
     bool byPolicy = false;
     bool autoAllowedIcmp = false;
+    bool blacklistBlocked = false;
     FirewallPolicy policy = FirewallPolicy::Learning;
     int ruleAction = -1;
     std::optional<uint32_t> conditionFlags;

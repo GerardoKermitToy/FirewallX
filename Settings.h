@@ -61,6 +61,7 @@ inline constexpr wchar_t kMuteMessageBeep[] = L"ui.sound.message_beep.muted"; //
 inline constexpr wchar_t kSystemDpiScaling[] = L"ui.dpi.system_scaling"; // Масштабирование Windows при 96 DPI
 inline constexpr wchar_t kDllInjectionProtection[] = L"security.dll_injection_protection"; // CIG и ACG при запуске
 inline constexpr wchar_t kAutoCreatePresetRules[] = L"rules.auto_create_presets"; // Правила для подписанных приложений
+inline constexpr wchar_t kDomainBlacklistEnabled[] = L"firewall.domain_blacklist.enabled"; // Чёрный список доменов
 // Язык интерфейса: код языка Windows (0x0419, 0x0409). Не индекс в массиве —
 // он поехал бы при добавлении языка, и настройка молча указала бы на другой.
 inline constexpr wchar_t kUiLang[]   = L"ui.language";

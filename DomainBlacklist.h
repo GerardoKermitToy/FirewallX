@@ -1,0 +1,37 @@
+#pragma once
+#include "Common.h"
+#include <unordered_set>
+
+namespace DomainBlacklist {
+
+// Индекс содержит только нормализованные ASCII-имена, включая IDN в punycode.
+class Index {
+public:
+    // При ошибке прежний индекс сохраняется; invalidLine — номер строки с единицы.
+    bool Parse(std::wstring_view text, size_t& invalidLine);
+    bool Contains(std::wstring_view domain) const;
+
+private:
+    struct Hash {
+        using is_transparent = void;
+        size_t operator()(std::wstring_view value) const noexcept {
+            return std::hash<std::wstring_view>{}(value);
+        }
+    };
+    using Names = std::unordered_set<std::wstring, Hash, std::equal_to<>>;
+    Names exact_;
+    Names subdomains_;
+};
+
+std::wstring Path();
+bool Enabled();
+bool SetEnabled(bool enabled);
+bool IsBlocked(std::wstring_view domain);
+
+// Файл читается при запуске и по явному действию пользователя, не на пакете.
+// Отсутствующий blacklist.txt равнозначен пустому списку.
+// Ошибка чтения, разбора или записи не заменяет действующий индекс.
+DWORD Reload(std::wstring& text, size_t& invalidLine);
+DWORD Save(std::wstring_view text, size_t& invalidLine);
+
+} // пространство имён DomainBlacklist
