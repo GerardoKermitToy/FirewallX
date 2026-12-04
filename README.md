@@ -32,9 +32,12 @@ Windows Sandbox adapters.
 - Information on whether a connection was allowed or blocked and which rule matched.
 - Search by process, path, domain, address, port, protocol, and PID; sorting and
   display of idle connections.
-- Copy a selected row or all displayed rows, terminate a process, and close
-  eligible IPv4 TCP connections. Closing IPv6 TCP connections and listening
-  sockets is not supported.
+- Copy a selected row (`Ctrl+C`) or all displayed rows.
+- Terminate a process, close eligible IPv4 TCP connections, and interrupt active
+  IPv4/IPv6 UDP flows through the main driver. Closing IPv6 TCP connections and
+  listening sockets is not supported. Interrupting a connection does not create
+  a blocking rule; the application can reconnect.
+- Double-click a connection to open the matching rule's group and select that rule.
 
 ### Flexible access rules
 
@@ -42,6 +45,8 @@ Windows Sandbox adapters.
 - **Global rules** — a general policy for the host's network activity.
 - **Interface rules** — separate rule sets for selected network adapters.
 - **Post-application rules** — additional rules checked last.
+- Three rule actions: **Allow**, **Block**, and **Block without notification**
+  (`Drop`, silent packet dropping).
 - Conditions based on direction, IP protocol, IPv4/IPv6 addresses and subnets,
   local and remote ports, ICMP types, Windows services, and network interface.
   Service names support the `*` wildcard, for example `WpnUserService_*`.
@@ -61,6 +66,8 @@ Windows Sandbox adapters.
   for signed programs and services found on the computer, as well as system IGMP traffic.
 - Edit, copy, enable, and disable rules, change their priority, and clean up
   rules for applications that no longer exist.
+- Drag an `.exe` file onto the main window to open its application rule editor,
+  even when the application is not running.
 
 For host traffic, interface rules are checked first, followed by global rules,
 application rules, and post-application rules. If no rule matches, the selected
@@ -107,12 +114,41 @@ user.
 Signature verification does not guarantee that an application is safe and does
 not perform an online certificate revocation check.
 
+### Domain blacklist
+
+Open the **Blacklist** tab in the settings and select **Enable blacklist** to
+block connections by domain name. The feature is disabled by default. The list
+is stored in `blacklist.txt` next to `FirewallX.exe` and can be edited in that tab.
+
+- One domain per line: `example.com` matches only that name;
+  `*.example.com` matches subdomains at any depth, but not `example.com` itself.
+  Add both entries to block the domain and its subdomains.
+- Comments start with `#`; blank lines are ignored. Matching is case-insensitive,
+  and internationalised domain names (IDNs, including punycode) are supported.
+- Supported file encodings are UTF-8 with or without a BOM and UTF-16 with a BOM.
+  A missing file is treated as an empty list.
+- **Save** applies edits. After changing the file externally, use **Reload file**
+  or restart the program: there is no automatic file monitoring. An invalid list
+  does not replace the currently active list.
+
+Names are checked in outgoing HTTP `Host` headers (TCP ports 80 and 8080),
+TLS SNI (TCP ports 443 and 8443), and QUIC SNI (UDP port 443). A matching name
+blocks the connection even when rules or the selected mode would otherwise
+allow it, including **Allow all**. DNS queries are not blocked by this list,
+and names obtained only from DNS are not used for blacklist decisions.
+Names hidden by encryption or otherwise unavailable in these fields cannot be
+matched.
+
+**The blacklist works only while the graphical interface is running.** When
+only the Windows service is running, the list is not applied.
+
 ### Background operation and interface
 
 - Minimise to the system tray and access pending requests, rules, and firewall
   modes from the tray icon menu. Closing the main window minimises the program
   to the tray; use **Exit** to quit.
-- Start automatically when signing in to Windows.
+- Start automatically in the system tray when signing in to Windows. The
+  `--start-in-tray` option also allows a manual launch without showing the main window.
 - An optional Windows service continues filtering according to saved rules and
   the selected policy when the graphical interface is not running.
 - A settings window for WFP events and auditing, Windows Firewall, more precise
@@ -132,6 +168,17 @@ not perform an online certificate revocation check.
   Norwegian Bokmål, and Finnish. Select the language under **View → Language**.
   Russian is used by default on Russian-language Windows; English is used on
   other Windows installations.
+
+### Diagnostics
+
+Open **Help → Debug** for a diagnostic window with two tabs:
+
+- **Common** — internal collection, queue, and cache counters, plus system-wide
+  WFP and NDIS driver pool memory usage.
+- **WFP** — log messages and memory statistics received from the main driver.
+
+The diagnostic window currently uses English labels regardless of the selected
+interface language.
 
 ## Screenshots
 
@@ -161,7 +208,7 @@ The screenshots show the program's English interface.
 | **Block mode** | Allows only connections explicitly permitted by rules. |
 | **Learning mode** | Applies rules; for new activity without a matching rule, asks for a decision or automatically creates rules if that setting is enabled. Selected by default. |
 | **Allow mode** | Allows connections unless prohibited by rules. |
-| **Allow all** | Allows connections regardless of rules, except for blocks associated with the application's preferred interface. |
+| **Allow all** | Allows connections regardless of rules, except for blocks associated with the application's preferred interface or the enabled domain blacklist. |
 
 Change the mode using the **Firewall policy** menu. In learning mode, certain
 service ICMP/ICMPv6 messages are allowed automatically when no rule matches.
@@ -215,6 +262,11 @@ disabled only on the selected adapter; the same packet can still be filtered
 on another connected adapter. Rules for host applications continue to apply.
 Changing the network configuration can briefly interrupt connectivity.
 
+The same editor provides **Reverse traffic direction** for the selected adapter.
+It swaps incoming/outgoing direction and local/remote addresses and ports for
+transit traffic, affecting both rule matching and display, but not host
+application traffic.
+
 > [!IMPORTANT]
 > Packets with a local host address, packets to multicast or broadcast addresses,
 > and certain DHCP replies are not subject to FirewallXNdisFilter transit rules
@@ -255,10 +307,11 @@ and [FirewallXNdisFilter](https://github.com/GerardoKermitToy/FirewallXNdisFilte
    automatically with Windows. Minimising to the tray does not require the service.
 
 The program's rules and settings are stored in `settings.db` next to the
-executable. Keep this file when moving or backing up the program. Some settings,
-including automatic startup, WFP auditing and events, Windows Firewall, and
-routing policies, are stored or applied in Windows itself and are not transferred
-by copying the database alone.
+executable. Keep this file when moving or backing up the program, along with
+`blacklist.txt` if you use the domain blacklist. The blacklist contents are not
+stored in the database. Some settings, including automatic startup, WFP auditing
+and events, Windows Firewall, and routing policies, are stored or applied in
+Windows itself and are not transferred by copying the database alone.
 
 ### Testing in a virtual machine
 
