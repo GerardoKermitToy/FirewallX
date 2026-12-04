@@ -28,7 +28,7 @@ bool Enabled();
 bool SetEnabled(bool enabled);
 bool IsBlocked(std::wstring_view domain);
 
-// Файл читается при запуске и по явному действию пользователя, не на пакете.
+// Файл и флажок читаются при запуске, отключении GUI и явном действии, не на пакете.
 // Отсутствующий blacklist.txt равнозначен пустому списку.
 // Ошибка чтения, разбора или записи не заменяет действующий индекс.
 DWORD Reload(std::wstring& text, size_t& invalidLine);

@@ -29,11 +29,11 @@ struct ProcessPathInfo;
 bool process_verdict(DriverVerdictRequest request, pmkext::Verdict verdict);
 
 // Точки входа; вызываются из отдельного потока.
-// event_ и payload живут только на время вызова. В Desktop TCP payload
-// незавершённого исходящего ClientHello сохраняется после разрешающего правила
-// по TCP tuple до следующих вызовов, чтобы собрать TLS record и извлечь SNI через
-// GetTlsClientHelloDomain. В Desktop полные UDP-пакеты QUIC сохраняются на
-// время ожидания правила, а состояние сборки ClientHello — отдельно по UDP
+// event_ и payload живут только на время вызова. Для мониторинга либо включённого
+// чёрного списка TCP payload незавершённого исходящего ClientHello сохраняется
+// после разрешающего правила по TCP tuple до следующих вызовов, чтобы собрать TLS
+// record и извлечь SNI через GetTlsClientHelloDomain. Полные UDP-пакеты QUIC
+// сохраняются на время ожидания правила, а состояние сборки ClientHello — по UDP
 // tuple. Части связываются по tuple; значение external_connection_id на это не
 // влияет.
 void on_connection_v4(const pmkext::ConnectionFixedV4* event_, const uint8_t* payload, size_t payload_len);
@@ -168,8 +168,9 @@ public:
     // обоих источников; адресный ответ выбирает экземпляр по AskRequestId::source.
     static Ingest& ForSource(TrafficSource source);
 
-    // Перечитать правила и политику в том же объекте службы: указатель не меняется,
-    // поэтому обработчики соединений не пересекаются с удалением хранилища.
+    // Правила, политика и чёрный список перечитываются до возобновления локальной
+    // обработки службой. Объект RuleStore не меняется, поэтому обработчики
+    // соединений не пересекаются с удалением хранилища.
     // Снимок SCM сбрасывается и при наличии CondService готовится заново до
     // подтверждения перехода к локальной обработке.
     bool ReloadServiceRules(const std::wstring& path);
@@ -194,8 +195,8 @@ public:
     // tuple. По нему удаляются незавершённые состояния SNI этого соединения.
     void ForgetTlsAssembly(const FlowKey& key);
     void ForgetQuicSniState(const FlowKey& key);
-    // Desktop вызывает раз в секунду: срок сборки соблюдается даже когда после
-    // неполного ClientHello больше не приходит ни одного сетевого callback.
+    // Desktop и транспорт службы вызывают раз в секунду: срок сборки соблюдается
+    // даже когда после неполного ClientHello больше нет сетевых callback.
     void ExpireSniAssemblies();
 
     UINT Message() const { return msg_.load(std::memory_order_relaxed); }
@@ -465,6 +466,8 @@ private:
                       const FlowKey& key, const IcmpInfo& icmp,
                       bool ownerAmbiguous, Incoming& out);
 
+    // В desktop домены нужны мониторингу, в службе — включённому чёрному списку.
+    bool InspectDomains() const;
     TlsVerdictPlan PrepareAllowedTls(
         uint64_t driverSession, const FlowKey& key,
         uint32_t tcpSequence, const uint8_t* tcpPayload,

@@ -688,6 +688,7 @@ void RunServiceLoop(pmkext::KextClient* driver, ServiceProxyContext& proxy) {
         }
         if (waitStatus != WAIT_TIMEOUT) [[unlikely]] break;
 
+        Ingest::Instance().ExpireSniAssemblies();
         FlowStore::Instance().Maintain();
         pmkext::ProcessTable::Instance().maintain();
         if ((++ticks % 60) == 0) [[unlikely]] driver->sendCleanEndedConnections();
@@ -878,7 +879,7 @@ void ForgetSniOnConnectionEnd(const End* connection) {
         connection->local_port, connection->remote_port);
     if (proto == Proto::Udp) {
         ingest.ForgetQuicSniState(key);
-    } else if (ingest.mode() == IngestMode::Desktop) {
+    } else {
         ingest.ForgetTlsAssembly(key);
     }
 }
@@ -2000,6 +2001,11 @@ bool Ingest::ReloadServiceRules(const std::wstring& path) {
         if (!rules_ || mode_.load(std::memory_order_relaxed) != IngestMode::Service)
             return false;
     }
+    // GUI мог изменить файл и флажок, пока служба только пересылала пакеты.
+    // Перечитываем их до подтверждения перехода к локальной обработке.
+    std::wstring blacklistText;
+    size_t blacklistInvalidLine = 0;
+    DomainBlacklist::Reload(blacklistText, blacklistInvalidLine);
     const FirewallPolicy policy = FirewallPolicySetting::Load();
     if (source_ == TrafficSource::Ndis) net::SharedNetworkInterfaces().Refresh();
 #ifdef FIREWALLX_TEST_VERDICTS
@@ -2079,8 +2085,16 @@ bool Ingest::ReloadServiceRules(const std::wstring& path) {
 
 void Ingest::Attach(RuleStore* rules, HWND ui, IngestMode mode,
                     FirewallPolicy policy) {
-    if (source_ == TrafficSource::Host)
+    if (source_ == TrafficSource::Host) {
+        if (mode == IngestMode::Service) {
+            // Служба стартует без App::Init и должна сама загрузить список до
+            // первого события обоих драйверов. Ошибка сохраняет прежний индекс.
+            std::wstring text;
+            size_t invalidLine = 0;
+            DomainBlacklist::Reload(text, invalidLine);
+        }
         ForSource(TrafficSource::Ndis).Attach(rules, ui, mode, policy);
+    }
     const UINT msg = RegisterWindowMessageW(L"FirewallX.Ingest.Pending");
     const UINT sourceMsg = RegisterWindowMessageW(L"FirewallX.Ingest.SourceChanged");
 
@@ -2096,8 +2110,8 @@ void Ingest::Attach(RuleStore* rules, HWND ui, IngestMode mode,
     if (msg) msg_.store(msg, std::memory_order_relaxed);
     if (sourceMsg) sourceMsg_.store(sourceMsg, std::memory_order_relaxed);
     if (mode == IngestMode::Service) {
-        // В службе SNI нигде не публикуется; незавершённые desktop-сборки ей
-        // не нужны и не должны удерживать память после переключения маршрута.
+        // Новое подключение не наследует сборки прежнего маршрута. Служба
+        // создаст собственные состояния при включённом чёрном списке.
         tlsAssemblies_ = decltype(tlsAssemblies_){};
         tlsAssemblyExpiry_.clear();
         for (auto& state : quicSniStates_)
@@ -2309,9 +2323,12 @@ void Ingest::ForgetQuicSniState(const FlowKey& key) {
     quicSniStates_.erase(state);
 }
 
+bool Ingest::InspectDomains() const {
+    return mode() == IngestMode::Desktop || DomainBlacklist::Enabled();
+}
+
 void Ingest::ExpireSniAssemblies() {
     if (source_ == TrafficSource::Host) ForSource(TrafficSource::Ndis).ExpireSniAssemblies();
-    if (mode_.load(std::memory_order_relaxed) != IngestMode::Desktop) return;
     std::lock_guard<std::mutex> lock(mtx_);
     const ULONGLONG now = GetTickCount64();
     ExpireTlsAssembliesLocked(now);
@@ -2326,8 +2343,7 @@ Ingest::TlsVerdictPlan Ingest::PrepareAllowedTls(
     size_t tcpPayloadLen) {
     TlsVerdictPlan plan;
     std::lock_guard<std::mutex> lock(mtx_);
-    if (driverSession_ != driverSession ||
-        mode_.load(std::memory_order_relaxed) != IngestMode::Desktop)
+    if (driverSession_ != driverSession || !InspectDomains())
         return plan;
 
     const ULONGLONG now = GetTickCount64();
@@ -2392,8 +2408,7 @@ Ingest::QuicVerdictPlan Ingest::PrepareAllowedQuic(
     }
 
     std::lock_guard<std::mutex> lock(mtx_);
-    if (driverSession_ != driverSession ||
-        mode_.load(std::memory_order_relaxed) != IngestMode::Desktop) {
+    if (driverSession_ != driverSession || !InspectDomains()) {
         return plan;
     }
 
@@ -2412,8 +2427,7 @@ Ingest::QuicVerdictPlan Ingest::PrepareAllowedQuic(
         return plan;
     }
 
-    if (result.status == quic_sni::QuicSniStatus::SniFound &&
-        mode_.load(std::memory_order_relaxed) == IngestMode::Desktop) {
+    if (result.status == quic_sni::QuicSniStatus::SniFound) {
         plan.domainLabel = MakeDomainLabel(result.sni);
     }
     // Терминальный результат уже освободил внутреннее состояние. Удаляем
@@ -2451,10 +2465,10 @@ size_t Ingest::Fire(std::vector<Answer>& out) {
 
             // Одноразовое разрешение остаётся permanent-verdict, но уже
             // доступный в этом callback домен всё равно проверяется по списку.
-            const bool inspectDomain = !answer.once || DomainBlacklist::Enabled();
+            const bool inspectDomain = InspectDomains() &&
+                (!answer.once || DomainBlacklist::Enabled());
             TlsVerdictPlan tlsPlan;
             if (inspectDomain &&
-                mode_.load(std::memory_order_relaxed) == IngestMode::Desktop &&
                 answer.action == RuleAction::Allow &&
                 IsTlsClientHelloCandidate(
                     pending.payloadLayer, pending.tcpFlags,
@@ -2472,7 +2486,6 @@ size_t Ingest::Fire(std::vector<Answer>& out) {
 
             QuicVerdictPlan quicPlan;
             if (inspectDomain &&
-                mode_.load(std::memory_order_relaxed) == IngestMode::Desktop &&
                 answer.action == RuleAction::Allow &&
                 IsQuicSniCandidate(
                     pending.payloadLayer, pending.quicPayload.size(),
@@ -2487,7 +2500,7 @@ size_t Ingest::Fire(std::vector<Answer>& out) {
 
             std::shared_ptr<const std::wstring> domainLabel = quicPlan.domainLabel;
             bool blacklistBlocked = false;
-            if (mode_.load(std::memory_order_relaxed) == IngestMode::Desktop) {
+            if (InspectDomains()) {
                 const auto tlsDomainLabel = ParseTlsDomainLabel(
                     tlsPlan,
                     pending.tlsPayload.empty()
@@ -2899,7 +2912,7 @@ void Ingest::Ingress(Incoming in, uint64_t packetBytes) {
                 in.packetPayload, in.packetPayloadLen);
             pending.dnsDomainLabel = dnsDomainLabel;
         }
-        if (mode_.load(std::memory_order_relaxed) == IngestMode::Desktop &&
+        if (InspectDomains() &&
             IsTlsClientHelloCandidate(
                 in.payloadLayer, in.tcpFlags, in.hasTcpPayload,
                 in.flow.key.proto, in.flow.dir, in.flow.key.rport) &&
@@ -2907,7 +2920,7 @@ void Ingest::Ingress(Incoming in, uint64_t packetBytes) {
             pending.tlsPayload.assign(
                 in.tcpPayload, in.tcpPayload + in.tcpPayloadLen);
         }
-        if (mode_.load(std::memory_order_relaxed) == IngestMode::Desktop &&
+        if (InspectDomains() &&
             IsHttpHostCandidate(
                 in.payloadLayer, in.tcpFlags, in.hasTcpPayload,
                 in.flow.key.proto, in.flow.dir, in.flow.key.rport) &&
@@ -3118,7 +3131,7 @@ void Ingest::Ingress(Incoming in, uint64_t packetBytes) {
         // Полнота и домен TLS/HTTP/QUIC проверяются до verdict: запрещённое
         // имя не должно получить PermanentAccept даже на первом полном пакете.
         TlsVerdictPlan tlsPlan;
-        if (mode_.load(std::memory_order_relaxed) == IngestMode::Desktop &&
+        if (InspectDomains() &&
             allowActionApplied && IsTlsClientHelloCandidate(
                 in.payloadLayer, in.tcpFlags, in.hasTcpPayload,
                 in.flow.key.proto, in.flow.dir, in.flow.key.rport)) {
@@ -3129,7 +3142,7 @@ void Ingest::Ingress(Incoming in, uint64_t packetBytes) {
         }
 
         QuicVerdictPlan quicPlan;
-        if (mode_.load(std::memory_order_relaxed) == IngestMode::Desktop &&
+        if (InspectDomains() &&
             allowActionApplied && IsQuicSniCandidate(
                 in.payloadLayer, in.packetPayloadLen, in.flow.key.proto,
                 in.flow.dir, in.flow.key.rport)) {
@@ -3141,7 +3154,7 @@ void Ingest::Ingress(Incoming in, uint64_t packetBytes) {
 
         std::shared_ptr<const std::wstring> domainLabel = quicPlan.domainLabel;
         bool blacklistBlocked = false;
-        if (mode_.load(std::memory_order_relaxed) == IngestMode::Desktop) {
+        if (InspectDomains()) {
             const auto tlsDomainLabel = ParseTlsDomainLabel(
                 tlsPlan, in.tcpPayload, in.tcpPayloadLen);
             if (tlsDomainLabel) domainLabel = tlsDomainLabel;
@@ -3233,7 +3246,7 @@ void Ingest::HandleFixed(const Fixed& e, const uint8_t* payload, size_t len) {
     // Новый TCP SYN к remote 443/8443 начинает новое поколение tuple. Это защищает
     // от наследования незавершённого ClientHello при переиспользовании портов,
     // даже если ConnectionEnd прежнего соединения не был доставлен.
-    if (mode_.load(std::memory_order_relaxed) == IngestMode::Desktop &&
+    if (InspectDomains() &&
         proto == Proto::Tcp && (key.rport == 443 || key.rport == 8443) &&
         (pf.tcpFlags & 0x002u) != 0) {
         ForgetTlsAssembly(key);
@@ -3291,7 +3304,7 @@ void Ingest::HandleNdisFixed(const Fixed& e, const uint8_t* payload, size_t len)
     key.interfaceIndex = e.interface_index;
     Dir dir = DirFromDriver(e.direction);
     if (reverse) dir = dir == Dir::In ? Dir::Out : Dir::In;
-    if (mode() == IngestMode::Desktop && key.proto == Proto::Tcp &&
+    if (InspectDomains() && key.proto == Proto::Tcp &&
         (key.rport == 443 || key.rport == 8443) &&
         (facts.tcpFlags & 0x002u) != 0) ForgetTlsAssembly(key);
     Incoming incoming(std::move(request), e.payload_layer, facts.tcpFlags,

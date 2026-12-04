@@ -229,6 +229,10 @@ bool IsBlocked(std::wstring_view domain) {
 }
 
 DWORD Reload(std::wstring& text, size_t& invalidLine) {
+    auto& state = State();
+    // В службе флажок мог измениться в другом процессе, пока был подключён GUI.
+    state.enabled.store(Settings::GetBool(Settings::Key::kDomainBlacklistEnabled, false),
+                        std::memory_order_relaxed);
     invalidLine = 0;
     std::wstring loaded;
     Encoding encoding;
@@ -238,7 +242,6 @@ DWORD Reload(std::wstring& text, size_t& invalidLine) {
     // Даже ошибочный список нужен редактору, чтобы пользователь мог его исправить.
     text = std::move(loaded);
     const bool valid = next.Parse(text, invalidLine);
-    auto& state = State();
     std::unique_lock lock(state.mutex);
     state.encoding = encoding;
     if (valid) state.index = std::move(next);

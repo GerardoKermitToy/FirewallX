@@ -249,13 +249,15 @@ void DnsParsing() {
 
 template <class Fixed>
 void HttpConnectionLabels(pmkext::Verdict terminalVerdict = pmkext::Verdict::PermanentAccept,
-                          std::string_view host = "example.com") {
+                          std::string_view host = "example.com",
+                          IngestMode mode = IngestMode::Desktop) {
     FlowStore& flows = FlowStore::Instance();
     const bool wasEnabled = flows.enabled();
     flows.Enable(true);
     enum class Answer { MatchedRule, Once, NewRule };
     for (const uint16_t port : {uint16_t{80}, uint16_t{8080}})
     for (const Answer answer : {Answer::MatchedRule, Answer::Once, Answer::NewRule}) {
+        if (mode == IngestMode::Service && answer != Answer::MatchedRule) continue;
         flows.Reset();
         DriverVerdictSession session;
         captureSession = &session;
@@ -267,7 +269,7 @@ void HttpConnectionLabels(pmkext::Verdict terminalVerdict = pmkext::Verdict::Per
         allow.action = RuleAction::Allow;
         const uint64_t ruleId = rules.Add(allow);
         auto ingest = IngestTestAccess::Create();
-        ingest->Attach(&rules, nullptr);
+        ingest->Attach(&rules, nullptr, mode);
         ingest->BeginDriverSession(session.Begin());
 
         auto event = Event<Fixed>(port);
@@ -328,8 +330,10 @@ void HttpConnectionLabels(pmkext::Verdict terminalVerdict = pmkext::Verdict::Per
             std::to_string(port) + "\r\n\r\n";
         const auto* data = reinterpret_cast<const uint8_t*>(request.data());
         receive(5, 3, false, 0x018, {data, request.size()}, terminalVerdict, pending);
-        Check(label() == L"[" + Utf8ToWide(std::string(host)) + L"]",
-              "HTTP connection lost its Host domain");
+        const std::wstring expectedLabel = mode == IngestMode::Desktop
+            ? L"[" + Utf8ToWide(std::string(host)) + L"]" : L"";
+        Check(label() == expectedLabel,
+              "HTTP lost its desktop domain or published it in service mode");
         Check(ingest->waiting() == 0 && ingest->calls() == ingest->answered(),
               "HTTP display violated driver obligation counters");
         ingest->EndDriverSession(session.End());

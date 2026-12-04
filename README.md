@@ -128,8 +128,9 @@ is stored in `blacklist.txt` next to `FirewallX.exe` and can be edited in that t
 - Supported file encodings are UTF-8 with or without a BOM and UTF-16 with a BOM.
   A missing file is treated as an empty list.
 - **Save** applies edits. After changing the file externally, use **Reload file**
-  or restart the program: there is no automatic file monitoring. An invalid list
-  does not replace the currently active list.
+  in the graphical application or restart the application or service that is
+  filtering traffic: there is no automatic file monitoring. An invalid list does
+  not replace the currently active list.
 
 Names are checked in outgoing HTTP `Host` headers (TCP ports 80 and 8080),
 TLS SNI (TCP ports 443 and 8443), and QUIC SNI (UDP port 443). A matching name
@@ -139,8 +140,10 @@ and names obtained only from DNS are not used for blacklist decisions.
 Names hidden by encryption or otherwise unavailable in these fields cannot be
 matched.
 
-**The blacklist works only while the graphical interface is running.** When
-only the Windows service is running, the list is not applied.
+**The blacklist works both in the desktop application and in the Windows service
+without a connected graphical interface.** The service loads `blacklist.txt` and
+the saved enabled setting at startup. It reloads both before resuming local
+filtering when the graphical interface disconnects.
 
 ### Background operation and interface
 
@@ -149,8 +152,9 @@ only the Windows service is running, the list is not applied.
   to the tray; use **Exit** to quit.
 - Start automatically in the system tray when signing in to Windows. The
   `--start-in-tray` option also allows a manual launch without showing the main window.
-- An optional Windows service continues filtering according to saved rules and
-  the selected policy when the graphical interface is not running.
+- An optional Windows service continues filtering according to saved rules,
+  the selected policy, and the enabled domain blacklist when the graphical
+  interface is not running.
 - A settings window for WFP events and auditing, Windows Firewall, more precise
   UDP traffic direction detection, and request sounds. Some of these switches
   change system-wide Windows settings.

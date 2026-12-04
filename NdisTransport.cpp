@@ -413,6 +413,7 @@ void RunDirect(bool service) {
                             SwitchLocal(*route, true);
                             SetEvent(localReady.Get());
                         } else if (result == WAIT_TIMEOUT) {
+                            if (service) Events().ExpireSniAssemblies();
                             bool poll = !service;
                             if (service) {
                                 AcquireSRWLockShared(&route->lock);

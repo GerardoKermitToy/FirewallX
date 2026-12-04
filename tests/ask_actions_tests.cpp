@@ -7826,6 +7826,11 @@ struct IngestTestAccess {
         ingest.quicSniStates_[key].tick = tick;
     }
 
+    static bool HasTlsAssembly(const Ingest& ingest, const FlowKey& key) {
+        std::lock_guard<std::mutex> lock(ingest.mtx_);
+        return ingest.tlsAssemblies_.count(key) != 0;
+    }
+
     static bool HasQuicState(const Ingest& ingest, const FlowKey& key) {
         std::lock_guard<std::mutex> lock(ingest.mtx_);
         return ingest.quicSniStates_.count(key) != 0;
@@ -8003,10 +8008,11 @@ void TestQuicSniStateExpiry() {
         ingest->EndDriverSession(session.End());
     }
 
+    for (const auto mode : {IngestMode::Desktop, IngestMode::Service})
     for (bool maintenance : {false, true}) {
         auto ingest = IngestTestAccess::Create();
         RuleStore rules;
-        ingest->Attach(&rules, nullptr);
+        ingest->Attach(&rules, nullptr, mode);
         ingest->BeginDriverSession(1);
         const FlowKey key = Request(L"C:\\Apps\\quic-idle.exe", Proto::Udp).key;
         const ULONGLONG expiredAt = GetTickCount64() - Ingest::kQuicSniTtlMs - 1000;
@@ -8525,7 +8531,8 @@ void TestRuleBeforeAskPublication() {
 }
 
 void TestTlsConnectionLabels(pmkext::Verdict terminalVerdict = pmkext::Verdict::PermanentAccept,
-                             bool answerOnce = false) {
+                             bool answerOnce = false,
+                             IngestMode mode = IngestMode::Desktop) {
     // TLS ClientHello с единственным расширением SNI для example.com.
     std::vector<uint8_t> hello{22, 3, 1, 0, 67, 1, 0, 0, 63, 3, 3};
     hello.insert(hello.end(), 32, 0);
@@ -8542,6 +8549,7 @@ void TestTlsConnectionLabels(pmkext::Verdict terminalVerdict = pmkext::Verdict::
     for (bool split : {false, true})
     for (bool ask : {false, true}) {
         if (answerOnce && (!ask || split)) continue;
+        if (mode == IngestMode::Service && ask) continue;
         flows.Reset();
         DriverVerdictSession session;
         captureSession = &session;
@@ -8561,7 +8569,7 @@ void TestTlsConnectionLabels(pmkext::Verdict terminalVerdict = pmkext::Verdict::
             return rules.Add(allow);
         };
         if (!ask) addAllow();
-        ingest->Attach(&rules, nullptr);
+        ingest->Attach(&rules, nullptr, mode);
         ingest->BeginDriverSession(session.Begin());
 
         const auto packet = [&](uint32_t sequence, uint8_t flags,
@@ -8659,7 +8667,8 @@ void TestTlsConnectionLabels(pmkext::Verdict terminalVerdict = pmkext::Verdict::
         if (split) {
             constexpr size_t firstBytes = 37;
             receive(packet(1000, 0x18, {hello.data(), firstBytes}),
-                    pmkext::Verdict::Accept);
+                    mode == IngestMode::Service && !DomainBlacklist::Enabled()
+                        ? terminalVerdict : pmkext::Verdict::Accept);
             Check(label().empty(), "incomplete ClientHello published a domain");
             receive(packet(1000 + firstBytes, 0x18,
                            {hello.data() + firstBytes, hello.size() - firstBytes}),
@@ -8667,12 +8676,8 @@ void TestTlsConnectionLabels(pmkext::Verdict terminalVerdict = pmkext::Verdict::
         } else {
             receive(packet(1000, 0x18, hello), terminalVerdict);
         }
-        if (label() != L"[example.com]")
-            std::cerr << "TLS label mismatch: port=" << remotePort << " ipv6=" << ipv6
-                      << " split=" << split << " ask=" << ask
-                      << " verdict=" << static_cast<int>(terminalVerdict)
-                      << " label=" << WideToUtf8(label()) << '\n';
-        Check(label() == L"[example.com]", "outgoing TLS connection lost its SNI domain");
+        const std::wstring expectedLabel = mode == IngestMode::Desktop ? L"[example.com]" : L"";
+        Check(label() == expectedLabel, "TLS lost its desktop domain or published it in service mode");
         Check(ingest->waiting() == 0 && ingest->calls() == ingest->answered(),
               "TLS display violated driver obligation counters");
         ingest->EndDriverSession(session.End());
@@ -9136,8 +9141,15 @@ int main(int argc, char** argv) {
             WSACleanup();
             return 0;
         }
+        if (argc == 2 && std::string(argv[1]) == "--blacklist-service-only") {
+            TestServiceDomainBlacklist();
+            std::cout << "Standalone service blacklist tests passed\n";
+            WSACleanup();
+            return 0;
+        }
         if (argc == 2 && std::string(argv[1]) == "--blacklist-only") {
             TestDomainBlacklist();
+            TestServiceDomainBlacklist();
             std::cout << "Domain blacklist tests passed\n";
             WSACleanup();
             return 0;
@@ -9298,6 +9310,7 @@ int main(int argc, char** argv) {
         TestQuicSniStateExpiry();
         TestPendingPayload();
         TestDomainBlacklist();
+        TestServiceDomainBlacklist();
         TestTlsConnectionLabels();
         TestTls8443PacketSequence();
         TestDnsConnectionLabels();

@@ -72,7 +72,8 @@ struct BlacklistFileGuard {
 };
 
 template <class Fixed>
-void TestQuicBlacklist(pmkext::Verdict terminalVerdict) {
+void TestQuicBlacklist(pmkext::Verdict terminalVerdict,
+                       IngestMode mode = IngestMode::Desktop) {
     const auto decode = [](std::string_view hex) {
         const auto digit = [](char c) -> uint8_t {
             return static_cast<uint8_t>(c <= '9' ? c - '0' : c - 'a' + 10);
@@ -88,6 +89,7 @@ void TestQuicBlacklist(pmkext::Verdict terminalVerdict) {
     for (bool split : {false, true})
     for (int answer = 0; answer < 3; ++answer) {
         if (answer == 2 && split) continue;
+        if (mode == IngestMode::Service && answer != 0) continue;
         const bool pending = answer != 0;
         DriverVerdictSession session;
         captureSession = &session;
@@ -99,7 +101,7 @@ void TestQuicBlacklist(pmkext::Verdict terminalVerdict) {
         allow.action = RuleAction::Allow;
         if (!pending) rules.Add(allow);
         auto ingest = IngestTestAccess::Create();
-        ingest->Attach(&rules, nullptr);
+        ingest->Attach(&rules, nullptr, mode);
         ingest->BeginDriverSession(session.Begin());
         auto event = IngestOptimization::Event<Fixed>(443, 17);
         uint64_t id = 0;
@@ -124,7 +126,8 @@ void TestQuicBlacklist(pmkext::Verdict terminalVerdict) {
                   "QUIC Initial received an incorrect blacklist verdict");
         };
         if (split) {
-            receive(first, pmkext::Verdict::Accept);
+            receive(first, mode == IngestMode::Service && !DomainBlacklist::Enabled()
+                ? terminalVerdict : pmkext::Verdict::Accept);
             receive(last, terminalVerdict);
         } else {
             receive(complete, terminalVerdict);
@@ -134,6 +137,87 @@ void TestQuicBlacklist(pmkext::Verdict terminalVerdict) {
         ingest->EndDriverSession(session.End());
         captureSession = nullptr;
     }
+}
+
+void TestServiceDomainBlacklist() {
+    BlacklistFileGuard file;
+    const FirewallPolicy savedPolicy = FirewallPolicySetting::Load();
+    Check(DomainBlacklist::SetEnabled(false), "cannot reset service blacklist state");
+    file.Write(WideToUtf8(L"example.com\n*.example.org\nпример.рф\n"));
+    // Настройка изменена другим процессом, а GUI и Reload списка не запускались.
+    Check(Settings::SetBool(Settings::Key::kDomainBlacklistEnabled, true) &&
+          FirewallPolicySetting::Save(FirewallPolicy::AllowAll),
+          "cannot save standalone service settings");
+    RuleStore rules;
+    auto ingest = IngestTestAccess::Create();
+    ingest->Attach(&rules, nullptr, IngestMode::Service, FirewallPolicySetting::Load());
+    Check(DomainBlacklist::Enabled() && DomainBlacklist::IsBlocked(L"EXAMPLE.COM") &&
+          DomainBlacklist::IsBlocked(L"a.b.example.org") &&
+          DomainBlacklist::IsBlocked(L"xn--e1afmkfd.xn--p1ai"),
+          "service startup did not load blacklist and enabled setting without GUI");
+
+    TestTlsConnectionLabels(pmkext::Verdict::Block, false, IngestMode::Service);
+    IngestOptimization::HttpConnectionLabels<pmkext::ConnectionFixedV4>(
+        pmkext::Verdict::Block, "EXAMPLE.COM", IngestMode::Service);
+    IngestOptimization::HttpConnectionLabels<pmkext::ConnectionFixedV6>(
+        pmkext::Verdict::Block, "a.b.EXAMPLE.ORG", IngestMode::Service);
+    IngestOptimization::HttpConnectionLabels<pmkext::ConnectionFixedV4>(
+        pmkext::Verdict::Block, WideToUtf8(L"ПРИМЕР.РФ"), IngestMode::Service);
+    IngestOptimization::HttpConnectionLabels<pmkext::ConnectionFixedV6>(
+        pmkext::Verdict::PermanentAccept, "example.org", IngestMode::Service);
+    TestQuicBlacklist<pmkext::ConnectionFixedV4>(pmkext::Verdict::Block, IngestMode::Service);
+    TestQuicBlacklist<pmkext::ConnectionFixedV6>(pmkext::Verdict::Block, IngestMode::Service);
+
+    const FlowKey tlsKey = Request(L"C:\\Apps\\service-sni.exe", Proto::Tcp, 443).key;
+    FlowKey quicKey = tlsKey;
+    quicKey.proto = Proto::Udp;
+    const ULONGLONG expiredAt = GetTickCount64() - Ingest::kTlsAssemblyTtlMs - 1000;
+    IngestTestAccess::TouchExpiryQueues(*ingest, 1, tlsKey, expiredAt);
+    IngestTestAccess::AddQuicState(*ingest, quicKey, expiredAt);
+    ingest->ExpireSniAssemblies();
+    Check(!IngestTestAccess::HasTlsAssembly(*ingest, tlsKey) &&
+          !IngestTestAccess::HasQuicState(*ingest, quicKey),
+          "service retained idle TLS or QUIC assembly without GUI timer");
+
+    DriverVerdictSession session;
+    captureSession = &session;
+    sentVerdicts.clear();
+    ingest->BeginDriverSession(session.Begin());
+    auto event = IngestOptimization::Event<pmkext::ConnectionFixedV4>(80);
+    const auto receive = [&](std::string_view host, pmkext::Verdict expected) {
+        ++event.external_connection_id;
+        const std::string request = "GET / HTTP/1.1\r\nHost: " + std::string(host) + "\r\n\r\n";
+        const auto* bytes = reinterpret_cast<const uint8_t*>(request.data());
+        const auto packet = IngestOptimization::Packet(event, 0x018, {bytes, request.size()});
+        const size_t before = sentVerdicts.size();
+        IngestOptimization::Receive(*ingest, event, packet);
+        Check(sentVerdicts.size() == before + 1 && sentVerdicts.back().second == expected &&
+              ingest->waiting() == 0, "service blacklist reload retained a stale domain verdict");
+    };
+    receive("example.com", pmkext::Verdict::Block);
+    Check(Settings::SetBool(Settings::Key::kDomainBlacklistEnabled, false) &&
+          ingest->ReloadServiceRules(L":memory:") && !DomainBlacklist::Enabled(),
+          "service did not reload disabled blacklist setting after GUI disconnect");
+    receive("example.com", pmkext::Verdict::PermanentAccept);
+    file.Write("other.example\n");
+    Check(Settings::SetBool(Settings::Key::kDomainBlacklistEnabled, true) &&
+          ingest->ReloadServiceRules(L":memory:") && DomainBlacklist::Enabled(),
+          "service did not reload enabled blacklist setting after GUI disconnect");
+    receive("example.com", pmkext::Verdict::PermanentAccept);
+    receive("other.example", pmkext::Verdict::Block);
+    file.Write("https://invalid.example\n");
+    Check(ingest->ReloadServiceRules(L":memory:"), "invalid blacklist prevented rules reload");
+    receive("other.example", pmkext::Verdict::Block);
+    ingest->EndDriverSession(session.End());
+    captureSession = nullptr;
+
+    Check(DomainBlacklist::SetEnabled(false), "cannot disable standalone service blacklist");
+    TestTlsConnectionLabels(pmkext::Verdict::PermanentAccept, false, IngestMode::Service);
+    IngestOptimization::HttpConnectionLabels<pmkext::ConnectionFixedV4>(
+        pmkext::Verdict::PermanentAccept, "other.example", IngestMode::Service);
+    TestQuicBlacklist<pmkext::ConnectionFixedV4>(
+        pmkext::Verdict::PermanentAccept, IngestMode::Service);
+    Check(FirewallPolicySetting::Save(savedPolicy), "cannot restore saved policy after service tests");
 }
 
 void TestDomainBlacklist() {
@@ -187,6 +271,7 @@ void TestDomainBlacklist() {
         pmkext::Verdict::PermanentAccept, "example.org");
 
     // DNS не меняет разрешающий verdict, даже когда его имя находится в списке.
+    for (const auto mode : {IngestMode::Desktop, IngestMode::Service})
     for (uint16_t port : {uint16_t{53}, uint16_t{5353}, uint16_t{5355}}) {
         DriverVerdictSession session;
         captureSession = &session;
@@ -198,7 +283,7 @@ void TestDomainBlacklist() {
         allow.action = RuleAction::Allow;
         const uint64_t ruleId = rules.Add(allow);
         auto ingest = IngestTestAccess::Create();
-        ingest->Attach(&rules, nullptr);
+        ingest->Attach(&rules, nullptr, mode);
         ingest->BeginDriverSession(session.Begin());
         auto event = IngestOptimization::Event<pmkext::ConnectionFixedV4>(port, 17);
         event.external_connection_id = 1;
@@ -208,14 +293,16 @@ void TestDomainBlacklist() {
         IngestOptimization::Receive(*ingest, event, packet);
         Check(sentVerdicts.size() == 1 && sentVerdicts.back().second == pmkext::Verdict::PermanentAccept,
               "blacklist blocked immediate DNS traffic");
-        Check(rules.Remove(ruleId), "cannot park blacklist DNS test");
-        event.external_connection_id = 2;
-        IngestOptimization::Receive(*ingest, event, packet);
-        std::vector<AskRequest> pending;
-        ingest->TakePending(pending);
-        Check(pending.size() == 1 && ingest->AnswerOnce(pending.front().id, RuleAction::Allow) &&
-              sentVerdicts.size() == 2 && sentVerdicts.back().second == pmkext::Verdict::PermanentAccept,
-              "blacklist blocked pending DNS traffic");
+        if (mode == IngestMode::Desktop) {
+            Check(rules.Remove(ruleId), "cannot park blacklist DNS test");
+            event.external_connection_id = 2;
+            IngestOptimization::Receive(*ingest, event, packet);
+            std::vector<AskRequest> pending;
+            ingest->TakePending(pending);
+            Check(pending.size() == 1 && ingest->AnswerOnce(pending.front().id, RuleAction::Allow) &&
+                  sentVerdicts.size() == 2 && sentVerdicts.back().second == pmkext::Verdict::PermanentAccept,
+                  "blacklist blocked pending DNS traffic");
+        }
         ingest->EndDriverSession(session.End());
         captureSession = nullptr;
     }
