@@ -352,7 +352,8 @@ protected:
                     if (cd->iSubItem == 2) SelectObject(cd->nmcd.hdc, semibold());
                 }
                 if (row >= 0 && row < static_cast<int>(rules.size()) &&
-                    interfaces_.Unavailable(rules[static_cast<size_t>(row)]))
+                    (interfaces_.Unavailable(rules[static_cast<size_t>(row)]) ||
+                     rules[static_cast<size_t>(row)].GeoIpUnavailable()))
                     cd->clrText = colors().block;
                 res = CDRF_NEWFONT;
                 return true;

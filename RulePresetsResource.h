@@ -328,4 +328,18 @@
 #define IDS_BLACKLIST_INVALID_LINE             2348
 #define IDS_BLACKLIST_SETTING_ERROR            2349
 
+/* Адресные условия GeoIP; все переводы в RulePresets.rc. */
+#define IDS_GEOIP_COUNTRY_MODE_FMT             2350
+#define IDS_GEOIP_ASN_MODE_FMT                 2351
+#define IDS_GEOIP_COUNTRY_VALUE_FMT            2352
+#define IDS_GEOIP_ASN_VALUE_FMT                2353
+#define IDS_GEOIP_COUNTRY_NOTE                 2354
+#define IDS_GEOIP_ASN_NOTE                     2355
+#define IDS_GEOIP_MISSING_FMT                  2356
+#define IDS_GEOIP_INVALID_COUNTRY              2357
+#define IDS_GEOIP_INVALID_ASN                  2358
+
+/* Название страны: база + (первая буква - 'A') * 26 + вторая буква - 'A'. */
+#define IDS_GEOIP_COUNTRY_BASE                 3000
+
 #endif

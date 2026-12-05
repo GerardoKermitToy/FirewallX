@@ -587,6 +587,33 @@ void TreeList::EnsureRowHeight() {
 
 // ----------------------------------------------------- применение оформления
 
+void TreeList::CacheCountryFlags(std::vector<Row>& rows) {
+    const int size = Scaled(16);
+    if (countryFlagSize_ != size) {
+        countryFlags_.clear();
+        countryFlagSize_ = size;
+    }
+    for (Row& row : rows) {
+        if (row.isGroup || !row.geoIp || (!row.geoIp->country && row.geoIp->details.empty())) {
+            row.countryFlag.reset();
+            continue;
+        }
+        // Нулевой ключ — общий значок неизвестной страны, если известны ASN или организация.
+        const uint16_t country = row.geoIp->country;
+        auto found = countryFlags_.find(country);
+        if (found == countryFlags_.end()) {
+            // Числовой ID флага страны совпадает с её упакованным ISO-кодом.
+            const UINT id = country ? country : IDI_GEOIP_FLAG_UNKNOWN;
+            HICON icon = static_cast<HICON>(LoadImageW(inst_, MAKEINTRESOURCEW(id), IMAGE_ICON,
+                                                       size, size, LR_DEFAULTCOLOR));
+            ProcessIconRef cached;
+            if (icon) cached = std::make_shared<ProcessIcon>(icon, size);
+            found = countryFlags_.emplace(country, std::move(cached)).first;
+        }
+        row.countryFlag = found->second;
+    }
+}
+
 void TreeList::ApplyStyle() {
     if (!hwnd_) return;
     const SkinStyle& s = St(skin_);
@@ -617,6 +644,7 @@ void TreeList::ApplyStyle() {
     RefreshColors();
     RecreateFonts();
     EnsureRowHeight();
+    CacheCountryFlags(rows_);
     // Старый шрифт удаляем только после того, как контрол получил новый.
     if (previous) DeleteObject(previous);
     styled_ = true;
@@ -789,6 +817,7 @@ void TreeList::Destroy() {
     font_ = nullptr;
     hwnd_ = header_ = nullptr;
     std::vector<Row>().swap(rows_);
+    countryFlags_.clear();
     textWidths_.clear();
 }
 
@@ -886,7 +915,11 @@ int TreeList::HitRowForTip(POINT client, int& subItem) const {
     ListView_SubItemHitTest(hwnd_, &hti);
     if (hti.iItem < 0 || hti.iItem >= static_cast<int>(rows_.size())) return -1;
     subItem = hti.iSubItem;
-    return hti.iItem;
+    if (subItem == ColProcess) return hti.iItem;
+    RECT flag{};
+    if (subItem == ColRemote && CountryFlagRect(hti.iItem, flag) && PtInRect(&flag, client))
+        return hti.iItem;
+    return -1;
 }
 
 void TreeList::ActivateTip() {
@@ -898,13 +931,14 @@ void TreeList::ActivateTip() {
     POINT cl = cur;
     MapWindowPoints(nullptr, hwnd_, &cl, 1);
     int sub = -1;
-    if (HitRowForTip(cl, sub) != pendRow_ || sub != 0) { pendRow_ = -1; return; }
+    if (HitRowForTip(cl, sub) != pendRow_ || sub != pendSubItem_) { pendRow_ = -1; return; }
 
-    const std::wstring text = BuildTip(pendRow_);
+    const std::wstring text = BuildTip(pendRow_, sub);
     if (text.empty()) { pendRow_ = -1; return; }
 
     SetTipText(text);
     tipRow_ = pendRow_;
+    tipSubItem_ = sub;
     pendRow_ = -1;
     PositionTip(cl);
 
@@ -932,23 +966,25 @@ void TreeList::OnMouseMove(POINT client) {
 
     int sub = -1;
     const int row = HitRowForTip(client, sub);
-    if (row < 0 || sub != 0) { HideTip(); return; }
+    if (row < 0) { HideTip(); return; }
 
     // Тот же элемент: ничего не делаем. Текст сознательно не обновляем —
     // иначе счётчики, меняющиеся каждую секунду, дёргали бы подсказку.
-    if (tipVisible_ && row == tipRow_) return;
+    if (tipVisible_ && row == tipRow_ && sub == tipSubItem_) return;
 
     if (tipVisible_) {
-        const std::wstring text = BuildTip(row);
+        const std::wstring text = BuildTip(row, sub);
         if (text.empty()) { HideTip(); return; }
         tipRow_ = row;
+        tipSubItem_ = sub;
         SetTipText(text);
         PositionTip(client);
         return;
     }
 
-    if (row == pendRow_) return;            // задержка уже отсчитывается
+    if (row == pendRow_ && sub == pendSubItem_) return; // задержка уже отсчитывается
     pendRow_ = row;
+    pendSubItem_ = sub;
     pendPt_  = client;
     KillTimer(hwnd_, kTipTimer);
     SetTimer(hwnd_, kTipTimer, kTipDelayMs, nullptr);
@@ -1472,7 +1508,7 @@ bool SameVisibleRow(const std::vector<TreeList::Row>& before,
     if (!(a.key == b.key) || a.isGroup != b.isGroup || a.expanded != b.expanded ||
         a.bold != b.bold || a.finished != b.finished || a.lastChild != b.lastChild ||
         a.speedActive != b.speedActive || a.ruleAction != b.ruleAction ||
-        a.groupRow != b.groupRow || a.icon != b.icon ||
+        a.groupRow != b.groupRow || a.icon != b.icon || a.countryFlag != b.countryFlag ||
         !SameLabel(a.tlsDomainLabel, b.tlsDomainLabel))
         return false;
     for (int col = 0; col < ColumnCount; ++col)
@@ -1490,6 +1526,7 @@ bool SameVisibleRow(const std::vector<TreeList::Row>& before,
 } // namespace
 
 void TreeList::SetRows(std::vector<Row>&& rows) {
+    CacheCountryFlags(rows);
     // Скорость в классической таблице всегда число: «0 байт/с», а не прочерк.
     // Поставщик строк этих случаев не различает — у него отсутствие активности
     // и нулевая скорость одно и то же значение, — поэтому приведение к виду
@@ -1573,6 +1610,10 @@ void TreeList::SetRows(std::vector<Row>&& rows) {
         for (auto& text : displayText_) std::wstring().swap(text);
         textWidths_.clear();
     }
+    if (tipVisible_ && (tipRow_ >= static_cast<int>(rows.size()) ||
+        rows[static_cast<size_t>(tipRow_)].key != rows_[static_cast<size_t>(tipRow_)].key ||
+        (tipSubItem_ == ColRemote && rows[static_cast<size_t>(tipRow_)].geoIp !=
+                                    rows_[static_cast<size_t>(tipRow_)].geoIp))) HideTip();
     rows_ = std::move(rows);
     paintRow_ = -1;                     // кэш состояния строк устарел
     // Подсказку не гасим: она наша, обновление списка её не касается.
@@ -1675,10 +1716,12 @@ std::wstring TreeList::ColumnTitle(int col) const {
 
 // Подсказка колонки «Процесс»: полный путь показывается всегда, а не только
 // при обрезанном имени — по имени файла один процесс от другого не отличить.
-std::wstring TreeList::BuildTip(int rowIndex) const {
+std::wstring TreeList::BuildTip(int rowIndex, int subItem) const {
     if (rowIndex < 0 || rowIndex >= static_cast<int>(rows_.size()))
         return std::wstring();
     const Row& row = rows_[static_cast<size_t>(rowIndex)];
+    if (subItem == ColRemote)
+        return !row.isGroup && row.countryFlag && row.geoIp ? row.geoIp->details : std::wstring();
     const Row& process = ProcessRow(row);
 
     std::wstring s = row.processName(process);
@@ -1964,6 +2007,65 @@ void TreeList::PaintSelectionSeams(HDC hdc, int index) {
     }
 }
 
+bool TreeList::CountryFlagRect(int rowIndex, RECT& rect) const {
+    if (rowIndex < 0 || rowIndex >= static_cast<int>(rows_.size())) return false;
+    const Row& row = rows_[static_cast<size_t>(rowIndex)];
+    RECT cell{};
+    if (row.isGroup || !row.countryFlag ||
+        !ListView_GetSubItemRect(hwnd_, rowIndex, ColRemote, LVIR_BOUNDS, &cell)) return false;
+    const int size = std::min(row.countryFlag->size(), static_cast<int>(cell.bottom - cell.top) - Scaled(2));
+    const int padding = Scaled(6);
+    if (size <= 0 || cell.right - cell.left < size + 2 * padding) return false;
+    const bool rtl = (GetWindowLongPtrW(hwnd_, GWL_EXSTYLE) & WS_EX_LAYOUTRTL) != 0;
+    // В зеркальном окне начало логической ячейки находится физически справа.
+    rect.left = rtl ? cell.left + padding : cell.right - padding - size;
+    rect.right = rect.left + size;
+    rect.top = cell.top + (cell.bottom - cell.top - size) / 2;
+    rect.bottom = rect.top + size;
+    return true;
+}
+
+void TreeList::PaintRemoteColumn(LPNMLVCUSTOMDRAW cd) {
+    const int index = static_cast<int>(cd->nmcd.dwItemSpec);
+    RECT cell{}, flag{};
+    if (index < 0 || index >= static_cast<int>(rows_.size()) ||
+        !ListView_GetSubItemRect(hwnd_, index, ColRemote, LVIR_BOUNDS, &cell)) return;
+    const Row& row = rows_[static_cast<size_t>(index)];
+    const bool showFlag = CountryFlagRect(index, flag);
+    const bool rtl = (GetWindowLongPtrW(hwnd_, GWL_EXSTYLE) & WS_EX_LAYOUTRTL) != 0;
+    if (rtl) {
+        RECT client{};
+        GetClientRect(hwnd_, &client);
+        const auto physical = [&](RECT& rect) {
+            const LONG left = client.right - rect.right;
+            rect.right = client.right - rect.left;
+            rect.left = left;
+        };
+        physical(cell);
+        if (showFlag) physical(flag);
+    }
+    HDC dc = cd->nmcd.hdc;
+    const int saved = SaveDC(dc);
+    SetLayout(dc, 0); // IP и флаг не зеркалятся даже при языке справа налево.
+    IntersectClipRect(dc, cell.left, cell.top, cell.right, cell.bottom);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, paintSubitemText_);
+    const HFONT font = RowFont(row);
+    SelectObject(dc, font ? font : font_);
+    cell.left += Scaled(6);
+    cell.right -= Scaled(6);
+    if (showFlag) {
+        cell.right = flag.left - Scaled(5);
+        DrawIconEx(dc, flag.left, flag.top, row.countryFlag->handle(),
+                   flag.right - flag.left, flag.bottom - flag.top, 0, nullptr,
+                   DI_NORMAL | DI_NOMIRROR);
+    }
+    if (cell.right > cell.left)
+        DrawTextW(dc, row.col[ColRemote].c_str(), -1, &cell,
+                  DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+    RestoreDC(dc, saved);
+}
+
 void TreeList::PaintFirstColumn(LPNMLVCUSTOMDRAW cd) {
     const int idx = static_cast<int>(cd->nmcd.dwItemSpec);
     if (idx < 0 || idx >= static_cast<int>(rows_.size())) return;
@@ -2206,7 +2308,7 @@ bool TreeList::OnNotify(LPNMHDR hdr, LRESULT& result) {
                 const Row& textRow = (!r.isGroup && c == ColPid)
                     ? ProcessRow(r) : r;
                 const std::wstring& s =
-                    (c == ColProcess || c == paddedCol_) ? empty_ :
+                    (c == ColProcess || c == paddedCol_ || (c == ColRemote && r.countryFlag)) ? empty_ :
                     (c > 0 && c < ColumnCount ? textRow.col[c] : empty_);
                 if ((GetWindowLongPtrW(hwnd_, GWL_EXSTYLE) & WS_EX_LAYOUTRTL) &&
                     (c == ColRemote || c == ColLocal || c == ColProto || c == ColPid)) {
@@ -2306,16 +2408,22 @@ bool TreeList::OnNotify(LPNMHDR hdr, LRESULT& result) {
             // между подэлементами, и тогда строка «поплыла» бы по начертанию.
             HFONT f = RowFont(r);
             if (f) SelectObject(cd->nmcd.hdc, f);
-            if (cd->iSubItem == paddedCol_)
-                paintPaddedText_ = sel ? RowTextColor(r, true) : cd->clrText;
-            result = CDRF_NEWFONT |
-                     (cd->iSubItem == paddedCol_ ? CDRF_NOTIFYPOSTPAINT : 0);
+            const bool custom = cd->iSubItem == paddedCol_ ||
+                                (cd->iSubItem == ColRemote && r.countryFlag);
+            if (custom) paintSubitemText_ = sel ? RowTextColor(r, true) : cd->clrText;
+            result = CDRF_NEWFONT | (custom ? CDRF_NOTIFYPOSTPAINT : 0);
             return true;
         }
         case CDDS_ITEMPOSTPAINT | CDDS_SUBITEM: {
             const int i = static_cast<int>(cd->nmcd.dwItemSpec);
             RECT rc{};
             const int col = cd->iSubItem;
+            if (col == ColRemote && i >= 0 && i < static_cast<int>(rows_.size()) &&
+                rows_[static_cast<size_t>(i)].countryFlag) {
+                PaintRemoteColumn(cd);
+                result = CDRF_DODEFAULT;
+                return true;
+            }
             if (col >= 0 && col == paddedCol_ && i >= 0 &&
                 i < static_cast<int>(rows_.size()) &&
                 ListView_GetSubItemRect(hwnd_, i, col, LVIR_BOUNDS, &rc)) {
@@ -2332,7 +2440,7 @@ bool TreeList::OnNotify(LPNMHDR hdr, LRESULT& result) {
                 const int saved = SaveDC(hdc);
                 IntersectClipRect(hdc, rc.left, rc.top, rc.right, rc.bottom);
                 SetBkMode(hdc, TRANSPARENT);
-                SetTextColor(hdc, paintPaddedText_);
+                SetTextColor(hdc, paintSubitemText_);
                 const HFONT font = RowFont(r);
                 SelectObject(hdc, font ? font : font_);
                 rc.left += Scaled(6);

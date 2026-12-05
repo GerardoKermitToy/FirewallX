@@ -6,7 +6,9 @@
 #include <commctrl.h>
 #include <windowsx.h>
 #include <algorithm>
+#include <array>
 #include <cwctype>
+#include <optional>
 #include <unordered_map>
 
 namespace {
@@ -404,11 +406,12 @@ public:
 protected:
     bool ModernStyle() const override { return true; }
 
-    // порядок важен: CheckRadioButton работает диапазоном IDC_IP..IDC_MACRO
+    // Все переключатели входят в один диапазон CheckRadioButton.
     enum {
+        IDC_COUNTRY4 = 156, IDC_COUNTRY6, IDC_ASN4, IDC_ASN6,
         IDC_IP = 160, IDC_SUBNET, IDC_IPV6, IDC_MACRO,
         IDC_IP4, IDC_MASKLBL, IDC_MASK4, IDC_IP6, IDC_COMBO,
-        IDC_LIST, IDC_ADD, IDC_EDIT, IDC_DEL, IDC_HINT
+        IDC_LIST, IDC_ADD, IDC_EDIT, IDC_DEL, IDC_HINT, IDC_GEO
     };
 
     void OnInit() override {
@@ -429,6 +432,13 @@ protected:
         y += rh;
         Radio(LoadStringRes(IDS_RDA_RADIO_IPV6), rx, y, rw, rh, IDC_IPV6);                   y += rh;
         Radio(LoadStringRes(IDS_RDA_RADIO_MACRO), rx, y, rw, rh, IDC_MACRO);
+        y += rh;
+        const int halfW = (rw - m.gap()) / 2;
+        Radio(LoadStringResFmt(IDS_GEOIP_COUNTRY_MODE_FMT, 4u), rx, y, halfW, rh, IDC_COUNTRY4);
+        Radio(LoadStringResFmt(IDS_GEOIP_COUNTRY_MODE_FMT, 6u), rx + halfW + m.gap(), y, halfW, rh, IDC_COUNTRY6);
+        y += rh;
+        Radio(LoadStringResFmt(IDS_GEOIP_ASN_MODE_FMT, 4u), rx, y, halfW, rh, IDC_ASN4);
+        Radio(LoadStringResFmt(IDS_GEOIP_ASN_MODE_FMT, 6u), rx + halfW + m.gap(), y, halfW, rh, IDC_ASN6);
         y += rh + m.gapS();
 
         // Поля ввода всех режимов стоят на одной линии и переключаются
@@ -442,6 +452,11 @@ protected:
         IpEdit(rx + ipW + m.gap() + maskLW + m.gapS(), inputY, ipW, m.editH(), IDC_MASK4);
         LtrEdit(L"", rx, inputY, rw, m.editH(), IDC_IP6);
         Combo(rx, inputY, m.Sc(268), m.editH() * 8, IDC_COMBO);
+        const HWND geo = Add(WC_COMBOBOXW, L"", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWN | CBS_AUTOHSCROLL,
+            0, rx, inputY, rw, m.editH() * 12, IDC_GEO);
+        COMBOBOXINFO geoInfo{sizeof(geoInfo)};
+        if (GetComboBoxInfo(geo, &geoInfo))
+            SetWindowSubclass(geoInfo.hwndList, GeoListProc, 0, 0);
         y = inputY + m.editH() + m.section();
 
         // ---- раздел 2: список адресов правила ----
@@ -481,11 +496,19 @@ protected:
     bool OnCommand(int id, int code) override {
         switch (id) {
         case IDC_IP: case IDC_SUBNET: case IDC_IPV6: case IDC_MACRO:
+        case IDC_COUNTRY4: case IDC_COUNTRY6: case IDC_ASN4: case IDC_ASN6:
             SyncMode();
             return true;
         case IDC_COMBO:
             if (code == CBN_SELCHANGE) { SyncMode(); return true; }
             return false;
+        case IDC_GEO:
+            if (code == CBN_EDITCHANGE) {
+                if (!updatingGeo_ && GeoMode() == AddrItem::GeoKind::Asn)
+                    FilterGeoCombo(Text(IDC_GEO), true);
+                return true;
+            }
+            return code == CBN_SELCHANGE;
         case IDC_ADD: {
             AddrItem a;
             if (Read(a)) { items.push_back(a); editIndex_ = -1; Fill(); }
@@ -528,6 +551,16 @@ protected:
     }
 
     bool OnNotify(LPNMHDR hdr, LRESULT& res) override {
+        if (hdr->idFrom == IDC_LIST && hdr->code == NM_CUSTOMDRAW) {
+            auto* cd = reinterpret_cast<LPNMLVCUSTOMDRAW>(hdr);
+            res = Ui::DrawDialogList(*cd, colors());
+            if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
+                const size_t row = static_cast<size_t>(cd->nmcd.dwItemSpec);
+                if (row < items.size() && items[row].isGeo() &&
+                    !GeoIp::Shared().available(items[row].addr.family)) cd->clrText = colors().block;
+            }
+            return true;
+        }
         if (hdr->idFrom == IDC_LIST && hdr->code == NM_DBLCLK) {
             OnCommand(IDC_EDIT, 0);
             res = 0;
@@ -566,6 +599,111 @@ protected:
 
 private:
     int editIndex_ = -1;
+    AddrItem::GeoKind filledGeo_ = AddrItem::GeoKind::None;
+    uint16_t filledFamily_ = AF_UNSPEC;
+    bool updatingGeo_ = false;
+    // Четыре каталога заполняются независимо и только по первому запросу этого окна.
+    // Закрытие диалога освобождает подписи обеих IP-семей, не затрагивая живые строки соединений.
+    using GeoChoices = std::vector<GeoIp::Choice>;
+    std::array<std::optional<GeoChoices>, 4> geoChoices_;
+    const GeoChoices* filledChoices_ = nullptr;
+    std::vector<uint32_t> visibleGeo_;
+
+    static LRESULT CALLBACK GeoListProc(HWND window, UINT message, WPARAM wp, LPARAM lp,
+                                       UINT_PTR id, DWORD_PTR) {
+        if (message == WM_NCDESTROY) RemoveWindowSubclass(window, GeoListProc, id);
+        if (message == WM_VSCROLL &&
+            (LOWORD(wp) == SB_THUMBTRACK || LOWORD(wp) == SB_THUMBPOSITION)) {
+            // WM_VSCROLL передаёт только 16 бит позиции. У больших списков ASN
+            // берём полный индекс бегунка, иначе после 65535 строк он обнуляется.
+            SCROLLINFO scroll{sizeof(scroll), SIF_TRACKPOS};
+            if (GetScrollInfo(window, SB_VERT, &scroll)) {
+                SendMessageW(window, LB_SETTOPINDEX, static_cast<WPARAM>(scroll.nTrackPos), 0);
+                return 0;
+            }
+        }
+        const LRESULT result = DefSubclassProc(window, message, wp, lp);
+        // При захвате мыши список не получает WM_SETCURSOR. После печати Edit
+        // скрывает указатель через SetCursor(nullptr), поэтому возвращаем его при движении.
+        if (message == WM_MOUSEMOVE) SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+        return result;
+    }
+
+    AddrItem::GeoKind GeoMode() const {
+        if (Checked(IDC_COUNTRY4) || Checked(IDC_COUNTRY6)) return AddrItem::GeoKind::Country;
+        if (Checked(IDC_ASN4) || Checked(IDC_ASN6)) return AddrItem::GeoKind::Asn;
+        return AddrItem::GeoKind::None;
+    }
+    uint16_t GeoFamily() const {
+        return Checked(IDC_COUNTRY6) || Checked(IDC_ASN6) ? AF_INET6 : AF_INET;
+    }
+    void AddGeoChoice(HWND cb, const std::wstring& label, uint32_t value) {
+        // Сохраняем порядок каталога: ASN отсортированы по числу, а не по подписи.
+        const LRESULT row = SendMessageW(cb, CB_INSERTSTRING, static_cast<WPARAM>(-1),
+                                         reinterpret_cast<LPARAM>(label.c_str()));
+        if (row >= 0) SendMessageW(cb, CB_SETITEMDATA, static_cast<WPARAM>(row), static_cast<LPARAM>(value));
+    }
+    void FillGeoCombo(bool reset = false) {
+        const auto kind = GeoMode();
+        const uint16_t family = GeoFamily();
+        const bool changed = filledGeo_ != kind || filledFamily_ != family;
+        if (changed) {
+            auto& choices = geoChoices_[(kind == AddrItem::GeoKind::Asn ? 2 : 0) + (family == AF_INET6 ? 1 : 0)];
+            if (!choices) {
+                const auto& db = GeoIp::Shared();
+                if (kind == AddrItem::GeoKind::Country) {
+                    choices.emplace();
+                    for (uint16_t country : db.Countries(family))
+                        choices->push_back({LocalizedCountryName(country), country});
+                    std::sort(choices->begin(), choices->end(), [](const auto& a, const auto& b) {
+                        return CompareStringOrdinal(a.text.c_str(), -1, b.text.c_str(), -1, TRUE) == CSTR_LESS_THAN;
+                    });
+                } else choices = db.AutonomousSystems(family);
+            }
+            filledGeo_ = kind;
+            filledFamily_ = family;
+            filledChoices_ = &*choices;
+        } else if (!reset) return;
+        FilterGeoCombo(L"", false, changed || reset);
+        SendMessageW(Item(IDC_GEO), CB_SETCURSEL, 0, 0);
+    }
+    void FilterGeoCombo(const std::wstring& text, bool show, bool force = false) {
+        if (!filledChoices_) return;
+        const HWND cb = Item(IDC_GEO);
+        const DWORD selection = static_cast<DWORD>(SendMessageW(cb, CB_GETEDITSEL, 0, 0));
+        const auto filter = Trim(text);
+        std::vector<uint32_t> matches;
+        size_t bytes = 0;
+        for (size_t i = 0; i < filledChoices_->size(); ++i) {
+            const auto& label = (*filledChoices_)[i].text;
+            if (filter.empty() || FindStringOrdinal(FIND_FROMSTART, label.c_str(), static_cast<int>(label.size()),
+                filter.c_str(), static_cast<int>(filter.size()), TRUE) >= 0) {
+                matches.push_back(static_cast<uint32_t>(i));
+                bytes += (label.size() + 1) * sizeof(wchar_t);
+            }
+        }
+        updatingGeo_ = true;
+        // При одинаковых результатах (например, пустой фильтр -> AS) не добавляем
+        // десятки тысяч строк повторно. Предвыделение убирает рост буферов ComboBox.
+        if (force || matches != visibleGeo_) {
+            SendMessageW(cb, WM_SETREDRAW, FALSE, 0);
+            SendMessageW(cb, CB_RESETCONTENT, 0, 0);
+            SendMessageW(cb, CB_INITSTORAGE, static_cast<WPARAM>(matches.size()), static_cast<LPARAM>(bytes));
+            for (uint32_t index : matches) {
+                const auto& choice = (*filledChoices_)[index];
+                AddGeoChoice(cb, choice.text, choice.value);
+            }
+            visibleGeo_ = std::move(matches);
+            SendMessageW(cb, WM_SETREDRAW, TRUE, 0);
+        }
+        if (show) SendMessageW(cb, CB_SHOWDROPDOWN, SendMessageW(cb, CB_GETCOUNT, 0, 0) > 0, 0);
+        // Первый результат не выбирается автоматически: ручной ASN сохраняет свой номер.
+        SendMessageW(cb, CB_SETCURSEL, static_cast<WPARAM>(-1), 0);
+        SetWindowTextW(cb, text.c_str());
+        SendMessageW(cb, CB_SETEDITSEL, 0, selection);
+        InvalidateRect(cb, nullptr, TRUE);
+        updatingGeo_ = false;
+    }
 
     int Selected() const {
         HWND lv = Item(IDC_LIST);
@@ -634,12 +772,26 @@ private:
         const bool subnet = Checked(IDC_SUBNET);
         const bool v6     = Checked(IDC_IPV6);
         const bool macro  = Checked(IDC_MACRO);
+        const auto geo = GeoMode();
 
         ShowWindow(Item(IDC_IP4),     (v4 || subnet) ? SW_SHOW : SW_HIDE);
         ShowWindow(Item(IDC_MASK4),   subnet ? SW_SHOW : SW_HIDE);
         ShowWindow(Item(IDC_MASKLBL), subnet ? SW_SHOW : SW_HIDE);
         ShowWindow(Item(IDC_IP6),     v6 ? SW_SHOW : SW_HIDE);
         ShowWindow(Item(IDC_COMBO),   macro ? SW_SHOW : SW_HIDE);
+        ShowWindow(Item(IDC_GEO), geo != AddrItem::GeoKind::None ? SW_SHOW : SW_HIDE);
+        if (geo != AddrItem::GeoKind::None) {
+            FillGeoCombo();
+            std::wstring hint = LoadStringRes(geo == AddrItem::GeoKind::Country
+                ? IDS_GEOIP_COUNTRY_NOTE : IDS_GEOIP_ASN_NOTE);
+            if (!GeoIp::Shared().available(GeoFamily())) {
+                hint += L"\r\n";
+                hint += LoadStringResFmt(IDS_GEOIP_MISSING_FMT,
+                    GeoFamily() == AF_INET ? L"geoip\\geoipv4.bin" : L"geoip\\geoipv6.bin");
+            }
+            SetText(IDC_HINT, hint);
+            return;
+        }
 
         if (macro) {
             const AddrMacro m = SelectedMacro();
@@ -655,19 +807,44 @@ private:
                             : LoadStringRes(IDS_RDA_EXAMPLE_IP));
     }
     void LoadToEditor(const AddrItem& a) {
+        if (a.isGeo()) {
+            const int id = a.geo == AddrItem::GeoKind::Country
+                ? (a.addr.family == AF_INET6 ? IDC_COUNTRY6 : IDC_COUNTRY4)
+                : (a.addr.family == AF_INET6 ? IDC_ASN6 : IDC_ASN4);
+            CheckRadioButton(hwnd(), IDC_COUNTRY4, IDC_MACRO, id);
+            FillGeoCombo(true);
+            SyncMode();
+            const HWND cb = Item(IDC_GEO);
+            const int count = static_cast<int>(SendMessageW(cb, CB_GETCOUNT, 0, 0));
+            for (int i = 0; i < count; ++i) {
+                if (static_cast<uint32_t>(SendMessageW(cb, CB_GETITEMDATA, static_cast<WPARAM>(i), 0)) == a.geoValue) {
+                    SendMessageW(cb, CB_SETCURSEL, static_cast<WPARAM>(i), 0);
+                    return;
+                }
+            }
+            // Сохранённая страна отображается по названию даже без соответствующей базы.
+            if (a.geo == AddrItem::GeoKind::Country) {
+                AddGeoChoice(cb, LocalizedCountryName(static_cast<uint16_t>(a.geoValue)), a.geoValue);
+                SendMessageW(cb, CB_SETCURSEL, static_cast<WPARAM>(count), 0);
+            } else {
+                SendMessageW(cb, CB_SETCURSEL, static_cast<WPARAM>(-1), 0);
+                SetText(IDC_GEO, L"AS" + std::to_wstring(a.geoValue));
+            }
+            return;
+        }
         if (a.isMacro()) {
-            CheckRadioButton(hwnd(), IDC_IP, IDC_MACRO, IDC_MACRO);
+            CheckRadioButton(hwnd(), IDC_COUNTRY4, IDC_MACRO, IDC_MACRO);
             SelectMacro(a.macro);
             SyncMode();
             return;
         }
         if (a.addr.family == AF_INET6) {
-            CheckRadioButton(hwnd(), IDC_IP, IDC_MACRO, IDC_IPV6);
+            CheckRadioButton(hwnd(), IDC_COUNTRY4, IDC_MACRO, IDC_IPV6);
             SyncMode();
             SetText(IDC_IP6, a.Text());
             return;
         }
-        CheckRadioButton(hwnd(), IDC_IP, IDC_MACRO,
+        CheckRadioButton(hwnd(), IDC_COUNTRY4, IDC_MACRO,
                          a.prefix >= 0 ? IDC_SUBNET : IDC_IP);
         SyncMode();
         uint32_t host = 0;
@@ -681,6 +858,28 @@ private:
         }
     }
     bool Read(AddrItem& out, const AddrItem* replaced = nullptr) {
+        if (GeoMode() != AddrItem::GeoKind::None) {
+            const auto kind = GeoMode();
+            std::wstring token = kind == AddrItem::GeoKind::Country ? L"@COUNTRY" : L"@ASN";
+            token += GeoFamily() == AF_INET6 ? L"6:" : L"4:";
+            const HWND cb = Item(IDC_GEO);
+            const auto text = Trim(Text(IDC_GEO));
+            const LRESULT selected = SendMessageW(cb, CB_GETCURSEL, 0, 0);
+            if (selected >= 0 && SendMessageW(cb, CB_FINDSTRINGEXACT, static_cast<WPARAM>(-1),
+                reinterpret_cast<LPARAM>(text.c_str())) == selected) {
+                const auto value = static_cast<uint32_t>(SendMessageW(cb, CB_GETITEMDATA,
+                    static_cast<WPARAM>(selected), 0));
+                token += kind == AddrItem::GeoKind::Country ? GeoIp::CountryCode(static_cast<uint16_t>(value))
+                                                           : std::to_wstring(value);
+            } else token += text;
+            if (!AddrItem::ParseGeoToken(token, out)) {
+                Ui::ShowMessage(hwnd(), LoadStringRes(kind == AddrItem::GeoKind::Country
+                    ? IDS_GEOIP_INVALID_COUNTRY : IDS_GEOIP_INVALID_ASN).c_str(),
+                    LoadStringRes(IDS_RED_ADDR_DIALOG).c_str(), MB_ICONWARNING);
+                return false;
+            }
+            return CheckUnique(out, replaced);
+        }
         if (Checked(IDC_MACRO)) {
             const AddrMacro m = SelectedMacro();
             if (m == AddrMacro::None) {
@@ -1546,7 +1745,7 @@ bool ChooseAddresses(HWND owner, HINSTANCE inst, const wchar_t* title,
     AddrDlg d;
     d.items = items;
     DeduplicateAddresses(d.items);
-    if (!d.Run(owner, inst, title ? title : LoadStringRes(IDS_RED_ADDR_DIALOG), 556, 520)) return false;
+    if (!d.Run(owner, inst, title ? title : LoadStringRes(IDS_RED_ADDR_DIALOG), 556, 564)) return false;
     items = d.items;
     return true;
 }

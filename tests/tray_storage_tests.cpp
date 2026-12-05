@@ -1,6 +1,7 @@
 // Проверяется настоящий оконный код без App::Init: драйвер, служба и база
 // пользователя не запускаются. Меняются только окна внутри процесса теста.
 #include "../Common.h"
+#include "geoip_fixture.h"
 
 namespace {
 HWND clipboardProbe = nullptr;
@@ -170,6 +171,150 @@ struct StorageTestAccess {
                   debug.values[DebugCounters::CachedProcesses] == 0 &&
                   guestProcess.name == InterfaceDisplayName(0),
                   "interface display resolved or cached a fictitious process");
+    }
+
+    static void SetFlagTestDpi(TreeList& tree, UINT dpi) {
+        tree.dpi_ = dpi;
+        tree.ApplyStyle();
+        CheckTray(tree.rows_[1].countryFlag &&
+                  tree.rows_[1].countryFlag->size() == MulDiv(16, static_cast<int>(dpi), 96),
+                  "country flag was not reloaded for the new DPI");
+    }
+
+    static void TestCountryFlag(TreeList& tree, int index,
+                                std::wstring_view details = L"AS13335\nCloudflare, Inc.") {
+        const auto& row = tree.rows_[static_cast<size_t>(index)];
+        RECT cell{}, flag{}, client{};
+        CheckTray(row.countryFlag && tree.CountryFlagRect(index, flag) &&
+                  ListView_GetSubItemRect(tree.hwnd_, index, ColRemote, LVIR_BOUNDS, &cell),
+                  "visible GeoIP flag has no cell rectangle");
+        const bool rtl = (GetWindowLongPtrW(tree.hwnd_, GWL_EXSTYLE) & WS_EX_LAYOUTRTL) != 0;
+        CheckTray(rtl ? flag.left == cell.left + tree.Scaled(6)
+                      : flag.right == cell.right - tree.Scaled(6),
+                  "country flag is not aligned with the physical right edge");
+        POINT over{(flag.left + flag.right) / 2, (flag.top + flag.bottom) / 2};
+        POINT address{rtl ? cell.right - tree.Scaled(8) : cell.left + tree.Scaled(8), over.y};
+        int sub = -1;
+        CheckTray(tree.HitRowForTip(over, sub) == index && sub == ColRemote,
+                  "country flag does not accept hover");
+        CheckTray(tree.HitRowForTip(address, sub) == -1,
+                  "address text incorrectly activates the country tooltip");
+        CheckTray(tree.BuildTip(index, ColRemote) == details,
+                  "country tooltip lost ASN, organization or organization commas");
+        tree.OnMouseMove(over);
+        CheckTray(tree.pendRow_ == index && tree.pendSubItem_ == ColRemote,
+                  "flag hover did not schedule the existing tooltip");
+        tree.OnMouseMove(address);
+        CheckTray(tree.pendRow_ == -1, "leaving the flag retained a pending tooltip");
+
+        GetClientRect(tree.hwnd_, &client);
+        HDC screen = GetDC(tree.hwnd_);
+        HDC dc = CreateCompatibleDC(screen);
+        HBITMAP bitmap = CreateCompatibleBitmap(screen, client.right, client.bottom);
+        ReleaseDC(tree.hwnd_, screen);
+        CheckTray(dc && bitmap, "cannot create country flag drawing surface");
+        struct Cleanup {
+            HDC dc;
+            HBITMAP bitmap;
+            HGDIOBJ old;
+            ~Cleanup() { SelectObject(dc, old); DeleteObject(bitmap); DeleteDC(dc); }
+        } cleanup{dc, bitmap, SelectObject(dc, bitmap)};
+        SetLayout(dc, 0); // Растровую поверхность проверяем в физических координатах.
+        HBRUSH background = CreateSolidBrush(RGB(255, 0, 255));
+        FillRect(dc, &client, background);
+        DeleteObject(background);
+        NMLVCUSTOMDRAW draw{};
+        draw.nmcd.hdc = dc;
+        draw.nmcd.hdr.hwndFrom = tree.hwnd_;
+        draw.nmcd.hdr.code = NM_CUSTOMDRAW;
+        draw.nmcd.dwItemSpec = static_cast<DWORD_PTR>(index);
+        draw.nmcd.dwDrawStage = CDDS_ITEMPREPAINT | CDDS_SUBITEM;
+        draw.iSubItem = ColRemote;
+        LRESULT result = 0;
+        CheckTray(tree.OnNotify(&draw.nmcd.hdr, result) && (result & CDRF_NOTIFYPOSTPAINT),
+                  "remote column did not request flag painting");
+        draw.nmcd.dwDrawStage = CDDS_ITEMPOSTPAINT | CDDS_SUBITEM;
+        CheckTray(tree.OnNotify(&draw.nmcd.hdr, result), "flag custom draw was not handled");
+        if (rtl) {
+            const LONG left = client.right - flag.right;
+            flag.right = client.right - flag.left;
+            flag.left = left;
+        }
+        const COLORREF pixel = GetPixel(dc, (flag.left + flag.right) / 2, (flag.top + flag.bottom) / 2);
+        if (pixel == RGB(255, 0, 255) || pixel == CLR_INVALID)
+            std::cerr << "flag paint: rtl=" << rtl << ", dpi=" << tree.dpi_
+                      << ", skin=" << static_cast<int>(tree.skin_) << ", cell="
+                      << cell.left << ',' << cell.right << ", flag=" << flag.left << ',' << flag.right
+                      << ", client=" << client.right << 'x' << client.bottom
+                      << ", layout=" << GetLayout(dc) << ", pixel=" << pixel << '\n';
+        CheckTray(pixel != RGB(255, 0, 255) && pixel != CLR_INVALID,
+                  "country flag was not painted at the physical right edge");
+        FillRect(dc, &client, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+        SetLayout(dc, rtl ? LAYOUT_RTL : 0);
+        SendMessageW(tree.hwnd_, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(dc), PRF_CLIENT);
+        SetLayout(dc, 0);
+        const int centreX = (flag.left + flag.right) / 2;
+        const int centreY = (flag.top + flag.bottom) / 2;
+        const COLORREF nativePixel = GetPixel(dc, centreX, centreY);
+        const COLORREF nativeBackground = GetPixel(dc, flag.right + tree.Scaled(1), centreY);
+        CheckTray(nativePixel != CLR_INVALID && nativeBackground != CLR_INVALID,
+                  "cannot read native country flag pixels");
+        // Масштабирование может добавить полупрозрачность: эталон рисуем на том же фоне.
+        background = CreateSolidBrush(nativeBackground);
+        FillRect(dc, &flag, background);
+        DeleteObject(background);
+        CheckTray(DrawIconEx(dc, flag.left, flag.top, row.countryFlag->handle(),
+                            flag.right - flag.left, flag.bottom - flag.top, 0, nullptr,
+                            DI_NORMAL | DI_NOMIRROR) != FALSE,
+                  "cannot draw country flag reference");
+        const COLORREF expectedPixel = GetPixel(dc, centreX, centreY);
+        if (nativePixel != expectedPixel)
+            std::cerr << "native flag paint: rtl=" << rtl << ", dpi=" << tree.dpi_
+                      << ", skin=" << static_cast<int>(tree.skin_) << ", row=" << index
+                      << ", expected=" << expectedPixel << ", native=" << nativePixel << '\n';
+        CheckTray(nativePixel == expectedPixel && nativePixel != nativeBackground,
+                  "native list painting lost or misplaced the country flag");
+        NMLVDISPINFOW info{};
+        info.hdr.hwndFrom = tree.hwnd_;
+        info.hdr.code = LVN_GETDISPINFOW;
+        info.item.mask = LVIF_TEXT;
+        info.item.iItem = index;
+        info.item.iSubItem = ColRemote;
+        CheckTray(tree.OnNotify(&info.hdr, result) && info.item.pszText &&
+                  (std::wstring(info.item.pszText).empty() || rtl),
+                  "native address text overlaps the custom-drawn country flag");
+    }
+
+    static void TestFlagResources() {
+        struct Probe { size_t count = 0; bool valid = true; bool unknown = false; } probe;
+        const auto inspect = [](HMODULE module, LPCWSTR, LPWSTR name, LONG_PTR value) -> BOOL {
+            auto& state = *reinterpret_cast<Probe*>(value);
+            if (!IS_INTRESOURCE(name)) { state.valid = false; return FALSE; }
+            const auto id = reinterpret_cast<ULONG_PTR>(name);
+            if (id < IDI_GEOIP_FLAG_UNKNOWN) return TRUE;
+            if (id == IDI_GEOIP_FLAG_UNKNOWN) state.unknown = true;
+            const HRSRC resource = FindResourceW(module, name, RT_GROUP_ICON);
+            const HGLOBAL data = resource ? LoadResource(module, resource) : nullptr;
+            const auto* group = data ? static_cast<const BYTE*>(LockResource(data)) : nullptr;
+            // Заголовок группы — 6 байт, единственная запись кадра 24×24 — 14 байт.
+            if (!group || SizeofResource(module, resource) != 20 ||
+                group[4] != 1 || group[5] != 0 || group[6] != 24 || group[7] != 24) {
+                state.valid = false;
+                return FALSE;
+            }
+            for (int size : {16, 24, 32, 48, 64}) {
+                HICON icon = static_cast<HICON>(LoadImageW(module, name, IMAGE_ICON,
+                                                           size, size, LR_DEFAULTCOLOR));
+                if (!icon) { state.valid = false; return FALSE; }
+                DestroyIcon(icon);
+            }
+            ++state.count;
+            return TRUE;
+        };
+        CheckTray(EnumResourceNamesW(GetModuleHandleW(nullptr), RT_GROUP_ICON, inspect,
+                                    reinterpret_cast<LONG_PTR>(&probe)) && probe.valid &&
+                  probe.unknown && probe.count >= 252,
+                  "country or unknown-country icon resources are missing or invalid");
     }
 
     static void TestDebugCounters() {
@@ -761,6 +906,151 @@ struct AppStorageTestAccess {
         std::cout << "copy shortcut: selected row, empty selection and focus passed\n";
     }
 
+    static void TestGeoIpRows() {
+        GeoIpFixture::FixtureDir dir;
+        const auto data = dir.path / L"geoip";
+        std::filesystem::create_directory(data);
+        App app;
+        app.inst_ = GetModuleHandleW(nullptr);
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = HostProc;
+        wc.hInstance = app.inst_;
+        wc.lpszClassName = L"FirewallXGeoIpRowsTests";
+        CheckTray(RegisterClassW(&wc) != 0, "could not register GeoIP host");
+        app.hwnd_ = CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"", WS_OVERLAPPEDWINDOW,
+                                   -30000, -30000, 1600, 500, nullptr, nullptr, app.inst_, &app);
+        struct Cleanup {
+            App& app;
+            ~Cleanup() {
+                app.list_.Destroy();
+                if (app.hwnd_) DestroyWindow(app.hwnd_);
+                SetUiLang(UiLang::English);
+            }
+        } cleanup{app};
+        CheckTray(app.hwnd_ && app.list_.Create(app.hwnd_, app.inst_, kListId),
+                  "could not create GeoIP list");
+        ShowWindow(app.hwnd_, SW_SHOWNOACTIVATE);
+        const uint64_t process = ProcIdentity(GetCurrentProcessId(), false);
+        app.expansionOverrides_.insert(process);
+        const auto snapshot = [&] {
+            auto value = FullSnapshot({11, 22, 33});
+            const uint8_t v4[] = {1, 1, 1, 1};
+            const uint8_t v6[16] = {0x20, 0x01};
+            value.conns[0].key.remote = IpAddr::Raw4(v4);
+            value.conns[1].key.remote = IpAddr::Raw4(v4);
+            value.conns[2].key.remote = IpAddr::Raw6(v6);
+            return value;
+        };
+        CheckTray(!app.geoIp_.OpenDirectory(data.wstring()), "empty GeoIP directory was accepted");
+        Apply(app, snapshot());
+        CheckTray(app.list_.rows().size() == 4 && !app.list_.rows()[1].countryFlag &&
+                  !app.list_.rows()[3].countryFlag, "missing databases displayed a flag");
+        GeoIpFixture::WriteFile(data / L"geoipv4.bin", GeoIpFixture::Fixture(4));
+        CheckTray(app.geoIp_.OpenDirectory(data.wstring()), "could not open IPv4 fixture");
+        Apply(app, snapshot());
+        auto record = app.list_.rows()[1].geoIp;
+        auto icon = app.list_.rows()[1].countryFlag;
+        CheckTray(record && record->country == 0x4155, "IPv4 country record is missing or incorrect");
+        CheckTray(icon != nullptr, "country flag icon could not be loaded from executable resources");
+        CheckTray(record == app.list_.rows()[2].geoIp && icon == app.list_.rows()[2].countryFlag,
+                  "IPv4 rows did not share cached data and icons");
+        CheckTray(!app.list_.rows()[3].countryFlag, "missing IPv6 database displayed a flag");
+        CheckTray(app.geoIp_.cacheSize() == 2, "GeoIP cache has an unexpected entry count");
+        app.RebuildRows();
+        CheckTray(record == app.list_.rows()[1].geoIp && icon == app.list_.rows()[1].countryFlag,
+                  "row rebuild recalculated GeoIP data or reloaded a flag");
+        StorageTestAccess::TestFlagResources();
+        const auto testRendering = [&] {
+            const auto before = app.list_.rows()[1].geoIp;
+            for (UiLang language : {UiLang::English, UiLang::Arabic}) {
+                SetUiLang(language);
+                app.list_.ApplyColumns();
+                for (ListSkin skin : {ListSkin::Classic, ListSkin::Modern}) {
+                    app.list_.SetSkin(skin);
+                    for (UINT dpi : {96u, 144u, 192u}) {
+                        StorageTestAccess::SetFlagTestDpi(app.list_, dpi);
+                        StorageTestAccess::TestCountryFlag(app.list_, 1);
+                        CheckTray(before == app.list_.rows()[1].geoIp,
+                                  "DPI or skin change recalculated country or tooltip data");
+                    }
+                }
+            }
+            SetUiLang(UiLang::English);
+            app.list_.ApplyColumns();
+            app.list_.OnDpiChanged();
+        };
+        testRendering();
+        GeoIpFixture::WriteFile(data / L"geoipv6.bin", GeoIpFixture::Fixture(6));
+        CheckTray(app.geoIp_.OpenDirectory(data.wstring()), "could not open both GeoIP fixtures");
+        Apply(app, snapshot());
+        CheckTray(app.list_.rows()[3].countryFlag && app.list_.rows()[3].geoIp->country == 0x4341,
+                  "IPv6 database did not provide its own country flag");
+        const auto only6 = dir.path / L"only6";
+        std::filesystem::create_directory(only6);
+        GeoIpFixture::WriteFile(only6 / L"geoipv6.bin", GeoIpFixture::Fixture(6));
+        CheckTray(app.geoIp_.OpenDirectory(only6.wstring()), "could not open IPv6-only fixture");
+        Apply(app, snapshot());
+        CheckTray(!app.list_.rows()[1].countryFlag && app.list_.rows()[3].countryFlag,
+                  "missing IPv4 database reused the previous IPv4 flag");
+        const auto unknown = dir.path / L"unknown";
+        std::filesystem::create_directory(unknown);
+        struct UnknownCase { const char* text; const wchar_t* details; };
+        const UnknownCase unknownCases[] = {
+            {"AS13335, Cloudflare, Inc.", L"AS13335\nCloudflare, Inc."},
+            {"AS13335", L"AS13335"},
+            {"Cloudflare, Inc.", L"Cloudflare, Inc."},
+            {"A1, AS13335, Cloudflare, Inc.", L"AS13335\nCloudflare, Inc."},
+            {"A2", L""}, {"O1", L""}, {"", L""}
+        };
+        for (const auto& value : unknownCases) {
+            // Сначала закрываем отображения, чтобы Windows разрешила заменить тестовые базы.
+            app.geoIp_.OpenDirectory((dir.path / L"missing").wstring());
+            GeoIpFixture::WriteFile(unknown / L"geoipv4.bin", GeoIpFixture::Fixture(4, value.text));
+            GeoIpFixture::WriteFile(unknown / L"geoipv6.bin", GeoIpFixture::Fixture(6, value.text));
+            CheckTray(app.geoIp_.OpenDirectory(unknown.wstring()), "could not open unknown-country fixtures");
+            Apply(app, snapshot());
+            const auto unknownRecord = app.list_.rows()[1].geoIp;
+            const auto unknownIcon = app.list_.rows()[1].countryFlag;
+            CheckTray(unknownRecord && !unknownRecord->country && unknownRecord->details == value.details &&
+                      !app.list_.rows()[3].geoIp->country,
+                      "unknown-country fixture lost its ASN or organization");
+            if (!*value.details) {
+                CheckTray(!unknownIcon && !app.list_.rows()[2].countryFlag && !app.list_.rows()[3].countryFlag,
+                          "empty GeoIP data displayed an unknown-country flag");
+                continue;
+            }
+            CheckTray(unknownIcon && unknownIcon != icon && !app.list_.rows()[0].countryFlag &&
+                      unknownIcon == app.list_.rows()[2].countryFlag &&
+                      unknownIcon == app.list_.rows()[3].countryFlag &&
+                      unknownRecord == app.list_.rows()[2].geoIp,
+                      "unknown country did not share a separate cached icon for IPv4 and IPv6");
+            app.RebuildRows();
+            CheckTray(unknownRecord == app.list_.rows()[1].geoIp && unknownIcon == app.list_.rows()[1].countryFlag,
+                      "row rebuild recalculated unknown-country data or reloaded its icon");
+            StorageTestAccess::TestCountryFlag(app.list_, 1, value.details);
+            StorageTestAccess::TestCountryFlag(app.list_, 3, value.details);
+            if (std::string_view(value.text) == "AS13335, Cloudflare, Inc.") testRendering();
+        }
+        app.filterText_ = L"no_such_geoip_row";
+        app.RebuildRows();
+        CheckTray(app.list_.rows().empty() && app.geoIp_.cacheSize() == 0,
+                  "filtered rows retained GeoIP cache entries");
+        app.filterText_.clear();
+        CheckTray(app.geoIp_.OpenDirectory(data.wstring()), "could not reopen GeoIP fixtures");
+        Apply(app, snapshot());
+        auto changed = snapshot();
+        const uint8_t missing[] = {192, 0, 2, 1};
+        changed.conns[0].key.remote = IpAddr::Raw4(missing);
+        Apply(app, std::move(changed));
+        CheckTray(!app.list_.rows()[1].countryFlag && app.list_.rows()[2].countryFlag,
+                  "changed remote address retained the previous country flag");
+        app.expansionOverrides_.erase(process);
+        app.RebuildRows();
+        CheckTray(app.list_.rows().size() == 1 && !app.list_.rows()[0].countryFlag &&
+                  app.geoIp_.cacheSize() == 0, "collapsed group retained connection GeoIP records");
+        std::cout << "GeoIP flags: countries, unknown country, cache, resources, missing families, tooltip, RTL, DPI and skins passed\n";
+    }
+
     static void Test() {
         App app;
         app.inst_ = GetModuleHandleW(nullptr);
@@ -968,6 +1258,7 @@ int wmain(int argc, wchar_t** argv) {
                       "could not read supplied instruction");
             TestInstructionDialog(text);
         }
+        AppStorageTestAccess::TestGeoIpRows();
         AppStorageTestAccess::TestRuleTemplates();
         AppStorageTestAccess::Test();
         StorageTestAccess::TestTrafficGroupRows();

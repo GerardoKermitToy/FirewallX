@@ -1,10 +1,12 @@
 #pragma once
 #include "Common.h"
 #include "ProcessIcon.h"
+#include "GeoIp.h"
 #include "TextWidthCache.h"
 #include <commctrl.h>
 #include <functional>
 #include <memory>
+#include <unordered_map>
 #include <uxtheme.h>
 #include <vector>
 
@@ -115,6 +117,8 @@ public:
         // Только у соединения: домен из TLS/QUIC SNI, HTTP Host или DNS
         // рядом с именем владельца.
         std::shared_ptr<const std::wstring> tlsDomainLabel;
+        GeoIp::Text geoIp;                 // страна и подсказка общие для одинаковых IP
+        ProcessIconRef countryFlag;       // общий значок страны под текущий DPI
         std::wstring path;                // полный путь: показывается подсказкой
         std::wstring col[ColumnCount];
 
@@ -192,6 +196,9 @@ private:
 
     // ---- отрисовка ----
     void PaintFirstColumn(LPNMLVCUSTOMDRAW cd);
+    void PaintRemoteColumn(LPNMLVCUSTOMDRAW cd);
+    bool CountryFlagRect(int rowIndex, RECT& rect) const;
+    void CacheCountryFlags(std::vector<Row>& rows);
     void PaintExpander(HDC hdc, const RECT& cell, bool expanded, bool selected);
     void PaintGuides(HDC hdc, const RECT& rc, const Row& row);  // Modern
     void PaintHeaderRule();                                     // Classic
@@ -240,7 +247,7 @@ private:
     int  MeasureText(const std::wstring& s, bool bold) const;   // с кэшем
     void RecomputeFirstColumnIdeal();                           // -> col0Ideal_
     void AutoSizeFirstColumn();                                 // 2xклик по разделителю
-    std::wstring BuildTip(int rowIndex) const;                  // подсказка колонки 0
+    std::wstring BuildTip(int rowIndex, int subItem = ColProcess) const;
 
     // ---- раскладка колонок ----
     // Метрики заголовка зависят только от шрифта, DPI и текста заголовков,
@@ -295,6 +302,8 @@ private:
     bool       styled_  = false;       // ApplyStyle уже выполнялся
 
     std::vector<Row> rows_;
+    std::unordered_map<uint16_t, ProcessIconRef> countryFlags_;
+    int countryFlagSize_ = 0;
     std::wstring     empty_;
     // Только текст для ListView: исходные значения и копирование остаются без bidi-маркеров.
     std::wstring     displayText_[ColumnCount];
@@ -303,6 +312,8 @@ private:
     std::wstring tipText_;
     int          tipRow_  = -1;        // строка, для которой подсказка показана
     int          pendRow_ = -1;        // строка, ожидающая истечения задержки
+    int          tipSubItem_ = -1;
+    int          pendSubItem_ = -1;
     POINT        pendPt_{};
     bool         tipVisible_ = false;
     bool         tracking_   = false;  // подписка на WM_MOUSELEAVE активна
@@ -344,5 +355,5 @@ private:
     mutable int  paintRow_   = -1;
     mutable bool paintSel_   = false;
     bool         paintThemed_ = true;
-    COLORREF     paintPaddedText_ = 0;
+    COLORREF     paintSubitemText_ = 0;
 };

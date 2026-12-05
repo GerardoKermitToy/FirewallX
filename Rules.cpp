@@ -229,7 +229,8 @@ std::wstring EndpointPhrase(const Rule& r, bool remote) {
         address = addresses.front().Text();
         if (addresses.size() > 1)
             address = LoadStringResFmt(IDS_RULEN_ADDR_LIST_FMT, address.c_str());
-        else if (hasPort && !addresses.front().isMacro() && addresses.front().addr.family == AF_INET6)
+        else if (hasPort && !addresses.front().isMacro() && !addresses.front().isGeo() &&
+                 addresses.front().addr.family == AF_INET6)
             address = L"[" + address + L"]";
     }
     if (!hasPort) return address;
@@ -267,6 +268,8 @@ const wchar_t* IcmpTypeNameOf(uint8_t type, bool v6) {
 // ------------------------------------------------------------ AddrItem
 
 bool AddrItem::operator==(const AddrItem& other) const {
+    if (isGeo() || other.isGeo())
+        return geo == other.geo && geoValue == other.geoValue && addr.family == other.addr.family;
     if (isMacro() || other.isMacro()) return macro == other.macro;
     if (addr.family != other.addr.family) return false;
     const int bits = static_cast<int>(addr.len() * 8);
@@ -287,6 +290,11 @@ void DeduplicateAddresses(std::vector<AddrItem>& items) {
 }
 
 bool AddrItem::Matches(const IpAddr& a) const {
+    if (isGeo()) {
+        if (a.family != addr.family || !geoValue) return false;
+        const auto attributes = GeoIp::Shared().AttributesAt(a);
+        return geo == GeoKind::Country ? attributes.country == geoValue : attributes.asn == geoValue;
+    }
     // Макрос разрешается в набор адресов текущей конфигурации сети
     if (isMacro()) return AddrMacros::Matches(macro, a);
 
@@ -294,6 +302,13 @@ bool AddrItem::Matches(const IpAddr& a) const {
 }
 
 std::wstring AddrItem::Text() const {
+    if (isGeo()) {
+        const unsigned version = addr.family == AF_INET6 ? 6u : 4u;
+        if (geo == GeoKind::Country)
+            return LoadStringResFmt(IDS_GEOIP_COUNTRY_VALUE_FMT, version,
+                                   LocalizedCountryName(static_cast<uint16_t>(geoValue)).c_str());
+        return LoadStringResFmt(IDS_GEOIP_ASN_VALUE_FMT, version, geoValue);
+    }
     if (isMacro()) return AddrMacros::DisplayName(macro);
     std::wstring s = IpToPlainString(addr);
     if (prefix >= 0) s += L"/" + std::to_wstring(prefix);
@@ -301,9 +316,61 @@ std::wstring AddrItem::Text() const {
 }
 
 std::wstring AddrItem::Token() const {
+    if (isGeo()) {
+        std::wstring token = geo == GeoKind::Country ? L"@COUNTRY" : L"@ASN";
+        token += addr.family == AF_INET6 ? L"6:" : L"4:";
+        token += geo == GeoKind::Country ? GeoIp::CountryCode(static_cast<uint16_t>(geoValue))
+                                         : std::to_wstring(geoValue);
+        return token;
+    }
     // «@» не встречается в записи IP-адреса, поэтому разбор однозначен
     if (isMacro()) return std::wstring(L"@") + AddrMacros::Name(macro);
     return Text();
+}
+
+bool AddrItem::ParseGeoToken(std::wstring_view text, AddrItem& out) {
+    AddrItem value;
+    if (text.starts_with(L"@COUNTRY")) {
+        value.geo = GeoKind::Country;
+        text.remove_prefix(8);
+    } else if (text.starts_with(L"@ASN")) {
+        value.geo = GeoKind::Asn;
+        text.remove_prefix(4);
+    } else return false;
+    if (text.size() < 3 || (text[0] != L'4' && text[0] != L'6') || text[1] != L':') return false;
+    value.addr.family = text[0] == L'4' ? AF_INET : AF_INET6;
+    text.remove_prefix(2);
+    if (value.geo == GeoKind::Country) {
+        if (text.size() != 2) return false;
+        for (wchar_t c : text) {
+            if (c >= L'a' && c <= L'z') c -= L'a' - L'A';
+            if (c < L'A' || c > L'Z') return false;
+            value.geoValue = (value.geoValue << 8) | static_cast<uint32_t>(c);
+        }
+    } else {
+        if (text.starts_with(L"AS") || text.starts_with(L"as")) text.remove_prefix(2);
+        if (text.empty()) return false;
+        for (wchar_t c : text) {
+            if (c < L'0' || c > L'9') return false;
+            const uint32_t digit = static_cast<uint32_t>(c - L'0');
+            if (value.geoValue > (UINT32_MAX - digit) / 10) return false;
+            value.geoValue = value.geoValue * 10 + digit;
+        }
+        if (!value.geoValue) return false;
+    }
+    out = value;
+    return true;
+}
+
+bool Rule::GeoIpUnavailable(uint32_t addressConds) const {
+    const auto missing = [](const std::vector<AddrItem>& addresses) {
+        return std::any_of(addresses.begin(), addresses.end(), [](const AddrItem& address) {
+            return address.isGeo() && !GeoIp::Shared().available(address.addr.family);
+        });
+    };
+    const uint32_t active = conds & addressConds;
+    return ((active & CondRemoteAddr) && missing(remoteAddrs)) ||
+           ((active & CondLocalAddr) && missing(localAddrs));
 }
 
 std::wstring PortItem::Text() const {

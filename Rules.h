@@ -1,6 +1,7 @@
 #pragma once
 #include "Common.h"
 #include "MacroAddr.h"
+#include "GeoIp.h"
 #include "ServiceInfo.h"
 #include "SnapshotArray.h"
 #include "DebugCounters.h"
@@ -49,18 +50,22 @@ enum RuleCond : uint32_t {
 // Действие правила: разрешить, блокировать с уведомлением либо блокировать без уведомления.
 enum class RuleAction : uint8_t { Allow = 0, Block = 1, Drop = 2 };
 
-// Элемент списка адресов: либо конкретный адрес/подсеть, либо макро-адрес,
-// содержимое которого определяется конфигурацией сети в момент сопоставления.
+// Элемент списка адресов: адрес/подсеть, сетевой макрос либо страна/ASN одной IP-семьи.
 struct AddrItem {
+    enum class GeoKind : uint8_t { None, Country, Asn };
     IpAddr    addr;
     int       prefix = -1;
     AddrMacro macro = AddrMacro::None;
+    GeoKind   geo = GeoKind::None;
+    uint32_t  geoValue = 0;
 
     bool isMacro() const { return macro != AddrMacro::None; }
+    bool isGeo() const { return geo != GeoKind::None; }
     bool operator==(const AddrItem& other) const;
     bool Matches(const IpAddr& a) const;
-    std::wstring Text() const;        // для интерфейса: «DNS_SERVERS», «10.0.0.0/8»
-    std::wstring Token() const;       // для базы: «@DNS_SERVERS», «10.0.0.0/8»
+    std::wstring Text() const;        // локализованное представление условия
+    std::wstring Token() const;       // независимый от языка формат для базы
+    static bool ParseGeoToken(std::wstring_view text, AddrItem& out);
 };
 
 struct PortItem {
@@ -157,6 +162,8 @@ struct Rule {
     // текущему состоянию диспетчера служб. Решения по таким правилам
     // кешировать нельзя (см. RuleStore::volatileConds).
     bool hasVolatileConds() const;
+    // Только включённые адресные условия требуют соответствующую базу GeoIP.
+    bool GeoIpUnavailable(uint32_t addressConds = CondRemoteAddr | CondLocalAddr) const;
 
     // Значений три: разрешить, блокировать с уведомлением и блокировать без
     // уведомления. Щелчок по ссылке в расшифровке циклически переключает их.

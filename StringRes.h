@@ -2,6 +2,7 @@
 #define FIREWALLX_STRINGRES_H
 
 #include <windows.h>
+#include <cstdint>
 #include <string>
 
 #include "resource.h"   /* идентификаторы IDS_* нужны всем, кто грузит строки */
@@ -72,5 +73,8 @@ std::wstring LoadStringRes(UINT id);
 // То же плюс форматирование по правилам printf: строка из ресурса —
 // формат, остальные аргументы подставляются в неё.
 std::wstring LoadStringResFmt(UINT id, ...);
+
+// Название страны из ресурсов текущего языка; неизвестный код остаётся кодом.
+std::wstring LocalizedCountryName(uint16_t country);
 
 #endif // FIREWALLX_STRINGRES_H

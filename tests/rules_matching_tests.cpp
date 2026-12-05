@@ -2479,8 +2479,12 @@ void TestServiceRefreshNotifications() {
 #include "firewallxndisfilter_rule_tests.h"
 #include "rule_inheritance_tests.h"
 #include "wfp_flags_tests.h"
+#include "geoip_rules_tests.h"
 
 int main() {
+    TestGeoIpCatalogs();
+    TestGeoIpRuleConditions();
+    TestGeoIpRulePersistenceAndTranslations();
     TestWfpConditionFlagMatching();
     TestWfpConditionFlagPersistence();
     TestWfpConditionFlagText();

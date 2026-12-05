@@ -138,6 +138,8 @@ add_executable(FirewallX WIN32
     ProcessProtectionOptions.cpp
     FileSignature.cpp
     FileSignature.h
+    GeoIp.cpp
+    GeoIp.h
     ProcessCache.cpp
     ProcessIcon.cpp
     FlowStore.cpp
@@ -194,6 +196,13 @@ add_executable(FirewallX WIN32
 # resource.h нужен и как зависимость: в нём номера идентификаторов, версия и
 # FIREWALLX_PRODUCT.
 # ---------------------------------------------------------------------------
+# Значки стран используются приложением и оконными регрессионными тестами.
+file(GLOB FIREWALLX_FLAG_ICONS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/flags/*.ico")
+set_property(SOURCE firewall.rc rules_matching_tests.rc APPEND PROPERTY OBJECT_DEPENDS
+    ${CMAKE_CURRENT_SOURCE_DIR}/flags/GeoIpFlags.rc
+    ${FIREWALLX_FLAG_ICONS}
+)
+
 set_property(SOURCE firewall.rc APPEND PROPERTY OBJECT_DEPENDS
     ${CMAKE_CURRENT_SOURCE_DIR}/resource.h
     ${CMAKE_CURRENT_SOURCE_DIR}/RulePresetsResource.h
@@ -304,6 +313,22 @@ else()
     target_link_options(FirewallX PRIVATE -municode -static-libstdc++ -static-libgcc)
 endif()
 
+# Конвертер собирается вместе с приложением в подпапку geoip рядом с FirewallX.exe.
+add_executable(geoip_converter
+    geoip/main.cpp geoip/GeoIpConvert.cpp geoip/GeoIpConvert.h geoip/GeoIpFormat.h)
+# Конфигурация указана явно, чтобы получить Release/geoip и Debug/geoip.
+set_target_properties(geoip_converter PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/geoip")
+add_dependencies(FirewallX geoip_converter)
+target_compile_definitions(geoip_converter PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+if(MSVC)
+    set_property(TARGET geoip_converter PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(geoip_converter PRIVATE /W4 /permissive- /utf-8 /Zc:__cplusplus)
+else()
+    target_compile_options(geoip_converter PRIVATE -Wall -Wextra)
+    target_link_options(geoip_converter PRIVATE -municode)
+endif()
+
 # Диагностическая утилита не входит в обычную сборку продукта.
 option(FIREWALLX_BUILD_DIAGNOSTICS "Build TCP table diagnostic utility" OFF)
 if(FIREWALLX_BUILD_DIAGNOSTICS)
@@ -323,6 +348,30 @@ endif()
 option(FIREWALLX_BUILD_TESTS "Build FirewallX regression tests" OFF)
 if(FIREWALLX_BUILD_TESTS)
     enable_testing()
+
+    # Используем ресурсы продукта: первый значок EXE должен оставаться IDI_ICON1.
+    add_executable(app_icon_tests tests/app_icon_tests.cpp firewall.rc)
+    target_include_directories(app_icon_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_definitions(app_icon_tests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_link_libraries(app_icon_tests PRIVATE shell32 user32 gdi32)
+    if(MSVC)
+        target_compile_options(app_icon_tests PRIVATE /W4 /permissive- /utf-8 /Zc:__cplusplus)
+        target_link_options(app_icon_tests PRIVATE /MANIFEST:NO)
+    endif()
+    add_test(NAME app_icon COMMAND app_icon_tests)
+    set_tests_properties(app_icon PROPERTIES TIMEOUT 15)
+
+    add_executable(geoip_tests tests/geoip_tests.cpp GeoIp.cpp GeoIp.h geoip/GeoIpConvert.cpp)
+    target_include_directories(geoip_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_definitions(geoip_tests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX
+        _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+    if(MSVC)
+        target_compile_options(geoip_tests PRIVATE /W4 /permissive- /utf-8 /Zc:__cplusplus)
+    else()
+        target_compile_options(geoip_tests PRIVATE -Wall -Wextra)
+    endif()
+    add_test(NAME geoip COMMAND geoip_tests)
+    set_tests_properties(geoip PROPERTIES TIMEOUT 60)
 
     add_executable(file_signature_tests tests/file_signature_tests.cpp FileSignature.cpp FileSignature.h)
     target_include_directories(file_signature_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -558,6 +607,7 @@ if(FIREWALLX_BUILD_TESTS)
         FirewallPolicy.cpp
         FirewallPolicySetting.cpp
         Rules.cpp
+        GeoIp.cpp
         RuleDb.cpp
         MacroAddr.cpp
         StringRes.cpp
@@ -1075,6 +1125,7 @@ if(FIREWALLX_BUILD_TESTS)
         ProcessIcon.cpp
         Settings.cpp
         Rules.cpp
+        GeoIp.cpp
         RuleDb.cpp
         MacroAddr.cpp
         ServiceInfo.cpp
@@ -1153,6 +1204,7 @@ if(FIREWALLX_BUILD_TESTS)
         tests/rules_lookup_bench.cpp
         Settings.cpp
         Rules.cpp
+        GeoIp.cpp
         RuleDb.cpp
         MacroAddr.cpp
         StringRes.cpp
@@ -1180,6 +1232,7 @@ if(FIREWALLX_BUILD_TESTS)
         FirewallPolicySetting.cpp
         Settings.cpp
         Rules.cpp
+        GeoIp.cpp
         RuleDb.cpp
         MacroAddr.cpp
         ServiceInfo.cpp
@@ -1225,6 +1278,7 @@ if(FIREWALLX_BUILD_TESTS)
         Settings.cpp
         FirewallPolicy.cpp
         Rules.cpp
+        GeoIp.cpp
         RuleDb.cpp
         MacroAddr.cpp
         StringRes.cpp
@@ -1264,7 +1318,7 @@ if(FIREWALLX_BUILD_TESTS)
     add_executable(network_interface_watcher_tests
         tests/network_interface_watcher_tests.cpp tests/interface_filter_tests.h
         tests/app_interface_preference_tests.h FirewallPolicy.cpp
-        Rules.cpp RuleDb.cpp ServiceInfo.cpp Settings.cpp
+        Rules.cpp GeoIp.cpp RuleDb.cpp ServiceInfo.cpp Settings.cpp
         Util.cpp StringRes.cpp rules_matching_tests.rc
     )
     foreach(property INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS LINK_OPTIONS LINK_LIBRARIES)

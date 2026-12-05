@@ -4,6 +4,7 @@
 /* Манифест нейтрального языка должен находиться на любой локали Windows. */
 LANGUAGE LANG_NEUTRAL, SUBLANG_NEUTRAL
 1 24 "rules_matching_tests.manifest"
+#include "flags/GeoIpFlags.rc"
 
 /* Тесты используют настоящие сообщения об ошибках и имена правил:
    строковые таблицы нужны на всех языках, как и в основном приложении. */

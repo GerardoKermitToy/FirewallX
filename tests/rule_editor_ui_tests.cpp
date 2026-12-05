@@ -407,7 +407,7 @@ void ConditionDialogs(UiLang language) {
     const HINSTANCE inst = GetModuleHandleW(nullptr);
     const ConditionDialogProbe cases[] = {
         {520, 470, 101, 103, 104,   0, true},
-        {556, 520, 169, 164, 173, 170, false},
+        {556, 564, 169, 164, 173, 170, false},
         {540, 470, 201, 200,   0,   0, false},
         {560, 520, 240, 241, 242, 243, true},
         {560, 520, 240, 241, 242, 243, true},
@@ -657,6 +657,8 @@ void FullExplanation(UiLang language) {
 
 } // namespace
 
+#include "geoip_rule_ui_tests.h"
+
 void TestRuleEditorLayout() {
     const DPI_AWARENESS_CONTEXT previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     const UiLang original = CurrentUiLang();
@@ -664,6 +666,7 @@ void TestRuleEditorLayout() {
     Require(Settings::Open(L":memory:", error), "could not open isolated layout settings");
     INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_LISTVIEW_CLASSES | ICC_LINK_CLASS | ICC_INTERNET_CLASSES};
     Require(InitCommonControlsEx(&controls) != FALSE, "could not initialize rule controls");
+    TestGeoIpRuleEditors();
     size_t count = 0;
     const UiLangInfo* languages = UiLangs(count);
     for (size_t i = 0; i < count; ++i) {

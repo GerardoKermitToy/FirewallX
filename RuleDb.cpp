@@ -182,9 +182,13 @@ void TextToAddrs(const std::wstring& t, std::vector<AddrItem>& out) {
     ForEachToken(t, L';', [&out](std::wstring item) {
         // «@» в записи IP-адреса не встречается, поэтому разбор однозначен
         if (item.front() == L'@') {
+            AddrItem a;
+            if (AddrItem::ParseGeoToken(item, a)) {
+                out.push_back(a);
+                return;
+            }
             const AddrMacro m = AddrMacros::Parse(item);
             if (m == AddrMacro::None) return;     // неизвестный макрос отбрасываем
-            AddrItem a;
             a.macro = m;
             out.push_back(a);
             return;

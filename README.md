@@ -29,6 +29,8 @@ Windows Sandbox adapters.
 - Data sent and received, transfer rates, and total traffic counters.
 - Domain names when they can be determined from DNS, mDNS, LLMNR, HTTP, or
   SNI in TLS and QUIC connections.
+- Country flags next to remote addresses, with autonomous system numbers (ASNs)
+  and organisation names shown when hovering over a flag; uses local GeoIP databases.
 - Information on whether a connection was allowed or blocked and which rule matched.
 - Search by process, path, domain, address, port, protocol, and PID; sorting and
   display of idle connections.
@@ -50,6 +52,8 @@ Windows Sandbox adapters.
 - Conditions based on direction, IP protocol, IPv4/IPv6 addresses and subnets,
   local and remote ports, ICMP types, Windows services, and network interface.
   Service names support the `*` wildcard, for example `WpnUserService_*`.
+- Country and autonomous system (ASN) conditions for local or remote addresses,
+  with separate IPv4 and IPv6 choices, localised country names, and ASN search.
 - An additional condition based on WFP flags for host events: a rule matches if
   all selected flags are present. This condition does not match
   FirewallXNdisFilter traffic or events without this data.
@@ -72,6 +76,40 @@ Windows Sandbox adapters.
 For host traffic, interface rules are checked first, followed by global rules,
 application rules, and post-application rules. If no rule matches, the selected
 firewall mode applies.
+
+### GeoIP: countries and autonomous systems
+
+GeoIP works offline, using `geoip/geoipv4.bin` and `geoip/geoipv6.bin` in a
+`geoip` folder next to `FirewallX.exe`. The two IP families work independently.
+Flags appear on the right of the remote address column; hovering over a flag
+shows the ASN and organisation. A grey flag with a question mark is used when
+only the ASN or organisation is known. If the database or all GeoIP fields for
+an address are unavailable, no flag is displayed. Flags are embedded in the
+program; no additional image files are needed.
+
+The rule address picker provides **Country (IPv4)**, **Country (IPv6)**,
+**Autonomous system (IPv4)**, and **Autonomous system (IPv6)** modes. Country
+names follow the interface language. ASN entries include organisation names
+and are sorted by numeric AS number; typing a number or part of an organisation
+name filters the list without regard to case. You can also enter a two-letter
+country code or an ASN manually, including on a computer without GeoIP databases.
+
+These conditions work for both local and remote addresses and are alternatives
+within the same address list, like IP addresses, subnets, and address macros.
+Rules and conditions that need a missing or corrupt database are shown in red;
+the unavailable condition matches no addresses, while other alternatives and
+the other IP family continue to work. Country and ASN lists are created lazily
+and cached only while the address picker is open; closing it releases them.
+The application and standalone service both support GeoIP rules. Restart both
+after adding or replacing databases.
+
+The bundled `geoip_converter.exe` converts GeoIP Legacy `.dat` files to the
+required `.bin` format; `.mmdb` files are not supported. It is built together
+with FirewallX and written to a `geoip` subfolder next to the executable for
+the selected build configuration. See the
+[GeoIP setup and converter instructions](geoip/README.md) for source databases,
+conversion options, deployment, and data licences. Building the program does
+not download or convert databases automatically.
 
 ### Preferred application interface
 
@@ -366,28 +404,36 @@ part of the FirewallX CMake build.
 
 Open PowerShell in the repository root and run [build.bat](build.bat):
 
-```bash
+```powershell
 ./build.bat
 ```
 
 The script creates a Visual Studio project in the `build` directory and builds
-the **Release x64** configuration. The resulting program is
-**`build/Release/FirewallX.exe`**.
+both executables in the **Release x64** configuration:
+
+- **`build/Release/FirewallX.exe`** — the firewall application;
+- **`build/Release/geoip/geoip_converter.exe`** — the GeoIP database converter,
+  in a `geoip` subfolder next to `FirewallX.exe`. Debug builds use
+  `build/Debug/FirewallX.exe` and `build/Debug/geoip/geoip_converter.exe`.
 
 ### Manual build
 
 From the repository root, run:
 
-```bash
+```powershell
 cmake -S . -B build -G "Visual Studio 18 2026" -A x64
 ```
 
-```bash
+```powershell
 cmake --build build --config Release --parallel
 ```
 
-The result is the same: `build/Release/FirewallX.exe`. After building, place the
-main driver next to the EXE as described in the running section.
+The output paths are the same as above. Building only the `FirewallX` target
+also builds `geoip_converter`; a separate converter build is not required.
+After building, place the main driver next to `FirewallX.exe` as described in
+the running section. To enable GeoIP, prepare the databases and place their
+`.bin` files in `build/Release/geoip` as described in the
+[GeoIP instructions](geoip/README.md).
 
 ## Author and copyright
 

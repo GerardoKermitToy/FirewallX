@@ -36,6 +36,7 @@
 #include "ServiceInfo.h"
 #include "TrayIcon.h"
 #include "TreeList.h"
+#include "GeoIp.h"
 #include "TreeRowPlan.h"
 #include "UiKit.h"
 #include "ConnKill.h"
@@ -723,6 +724,7 @@ private:
     UINT         sourceMsg_ = 0;
     UINT         taskbarMsg_ = 0;
     UINT         activateMsg_ = 0;
+    GeoIp&       geoIp_ = GeoIp::Shared();
     TreeList     list_;
     ProcessCache cache_;
     Monitor      monitor_;
@@ -3331,6 +3333,7 @@ void App::RebuildRows() {
             if (const RuleMatchInfo* info = ruleInfo(c.ruleId))
                 r.ruleName = info->name;
             r.tlsDomainLabel = c.tlsDomainLabel;
+            r.geoIp = geoIp_.Lookup(c.key.remote);
             r.speedActive = c.speed > 0.5;
             r.ruleAction = c.ruleAction;
             const ConnectionText& text = ensureEndpoints(c);

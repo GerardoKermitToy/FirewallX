@@ -54,6 +54,9 @@ IDI_FLAG_DK ICON "flags/flag_dk.ico"
 IDI_FLAG_NO ICON "flags/flag_no.ico"
 IDI_FLAG_FI ICON "flags/flag_fi.ico"
 
+/* Флаги стран и регионов для удалённых адресов. */
+#include "flags/GeoIpFlags.rc"
+
 /* ======================== русская локаль (ru-RU) ======================== */
 #include "resources/firewall_ru.rc"
 

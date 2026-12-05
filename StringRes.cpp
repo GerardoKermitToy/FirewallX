@@ -160,7 +160,7 @@ bool LoadFromLang(UINT id, WORD winLang, std::wstring& out) {
 // тысяч строк и не требует общего мьютекса. Прямой индекс по UINT заменяет
 // миллион хэш-поисков из профиля. Между запрошенными ID хранятся лишь нулевые
 // указатели: deque создаёт строки по одной и сохраняет выданные ссылки при росте.
-const std::wstring& CachedString(UINT id) {
+const std::wstring& CachedString(UINT id, bool reportMissing = true) {
     struct Cache {
         struct Entry {
             std::wstring text;
@@ -205,7 +205,7 @@ const std::wstring& CachedString(UINT id) {
 
     entry->text = std::move(value);
     entry->loaded = true;
-    if (!loaded) [[unlikely]] ReportMissing(id);
+    if (!loaded && reportMissing) [[unlikely]] ReportMissing(id);
     return entry->text;
 }
 
@@ -247,6 +247,16 @@ bool SetUiLang(UiLang lang) {
 
 const std::wstring& StringResRef(UINT id) {
     return CachedString(id);
+}
+
+std::wstring LocalizedCountryName(uint16_t country) {
+    const wchar_t first = static_cast<wchar_t>(country >> 8);
+    const wchar_t second = static_cast<wchar_t>(country & 0xff);
+    if (first < L'A' || first > L'Z' || second < L'A' || second > L'Z') return {};
+    const UINT id = IDS_GEOIP_COUNTRY_BASE + (first - L'A') * 26u + second - L'A';
+    const auto& name = CachedString(id, false);
+    // Неизвестный код новой базы не вызывает сообщение об ошибке ресурсов.
+    return name.empty() ? std::wstring{first, second} : name;
 }
 
 std::wstring LoadStringRes(UINT id) {

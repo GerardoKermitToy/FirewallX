@@ -356,6 +356,8 @@ protected:
                     if (cd->iSubItem == 1 && on && CondApplies(work, flag))
                         SelectObject(cd->nmcd.hdc, semibold());
                 }
+                if (i >= 0 && i < CondCount() && work.GeoIpUnavailable(conds_[i].flag))
+                    cd->clrText = colors().block;
                 res = CDRF_NEWFONT;
                 return true;
             }
