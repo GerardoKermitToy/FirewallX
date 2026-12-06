@@ -866,7 +866,7 @@ bool TreeList::CreateTip() {
     TTTOOLINFOW ti = TipInfo();
     ti.lpszText = const_cast<LPWSTR>(L"");
     SendMessageW(tip_, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
-    // без ограничения ширины tooltip игнорирует \n и остаётся однострочным
+    // Ограничение ширины включает перенос слов и обработку \n в подсказках.
     SendMessageW(tip_, TTM_SETMAXTIPWIDTH, 0, Scaled(560));
     return true;
 }
@@ -915,7 +915,7 @@ int TreeList::HitRowForTip(POINT client, int& subItem) const {
     ListView_SubItemHitTest(hwnd_, &hti);
     if (hti.iItem < 0 || hti.iItem >= static_cast<int>(rows_.size())) return -1;
     subItem = hti.iSubItem;
-    if (subItem == ColProcess) return hti.iItem;
+    if (subItem == ColProcess || subItem == ColReason) return hti.iItem;
     RECT flag{};
     if (subItem == ColRemote && CountryFlagRect(hti.iItem, flag) && PtInRect(&flag, client))
         return hti.iItem;
@@ -1720,6 +1720,7 @@ std::wstring TreeList::BuildTip(int rowIndex, int subItem) const {
     if (rowIndex < 0 || rowIndex >= static_cast<int>(rows_.size()))
         return std::wstring();
     const Row& row = rows_[static_cast<size_t>(rowIndex)];
+    if (subItem == ColReason) return row.col[ColReason];
     if (subItem == ColRemote)
         return !row.isGroup && row.countryFlag && row.geoIp ? row.geoIp->details : std::wstring();
     const Row& process = ProcessRow(row);

@@ -173,6 +173,45 @@ struct StorageTestAccess {
                   "interface display resolved or cached a fictitious process");
     }
 
+    static void TestReasonTip(TreeList& tree, int index) {
+        auto& reason = tree.rows_[static_cast<size_t>(index)].col[ColReason];
+        const std::wstring saved = reason;
+        reason.clear();
+        CheckTray(tree.BuildTip(index, ColReason).empty(), "empty reason has a tooltip");
+        for (int i = 0; i < 12; ++i)
+            reason += L"Полный текст причины блокировки соединения по правилу. ";
+        CheckTray(tree.BuildTip(index, ColReason) == reason, "reason tooltip truncated or changed the text");
+        RECT cell{};
+        CheckTray(ListView_GetSubItemRect(tree.hwnd_, index, ColReason, LVIR_BOUNDS, &cell),
+                  "reason has no cell rectangle");
+        const POINT over{(cell.left + cell.right) / 2, (cell.top + cell.bottom) / 2};
+        int sub = -1;
+        CheckTray(tree.HitRowForTip(over, sub) == index && sub == ColReason,
+                  "reason column does not accept hover");
+        tree.OnMouseMove(over);
+        CheckTray(tree.pendRow_ == index && tree.pendSubItem_ == ColReason,
+                  "reason hover did not schedule the existing tooltip");
+        tree.HideTip();
+        CheckTray(SendMessageW(tree.tip_, TTM_GETMAXTIPWIDTH, 0, 0) > 0,
+                  "reason tooltip has no word wrapping width");
+        tree.PositionTip(over);
+        const auto tipSize = [&](const std::wstring& text) {
+            tree.SetTipText(text);
+            auto tool = tree.TipInfo();
+            // Скрытая подсказка возвращает размер пустого текста: сначала показываем её.
+            SendMessageW(tree.tip_, TTM_TRACKACTIVATE, TRUE, reinterpret_cast<LPARAM>(&tool));
+            const auto size = SendMessageW(tree.tip_, TTM_GETBUBBLESIZE, 0, reinterpret_cast<LPARAM>(&tool));
+            SendMessageW(tree.tip_, TTM_TRACKACTIVATE, FALSE, reinterpret_cast<LPARAM>(&tool));
+            return size;
+        };
+        const auto shortSize = tipSize(L"Short reason");
+        const auto longSize = tipSize(reason);
+        CheckTray(HIWORD(shortSize) > 0 && HIWORD(longSize) > HIWORD(shortSize),
+                  "long reason tooltip did not wrap onto multiple lines");
+        tree.SetTipText(L"");
+        reason = saved;
+    }
+
     static void SetFlagTestDpi(TreeList& tree, UINT dpi) {
         tree.dpi_ = dpi;
         tree.ApplyStyle();
@@ -969,6 +1008,8 @@ struct AppStorageTestAccess {
                     app.list_.SetSkin(skin);
                     for (UINT dpi : {96u, 144u, 192u}) {
                         StorageTestAccess::SetFlagTestDpi(app.list_, dpi);
+                        StorageTestAccess::TestReasonTip(app.list_, 0);
+                        StorageTestAccess::TestReasonTip(app.list_, 1);
                         StorageTestAccess::TestCountryFlag(app.list_, 1);
                         CheckTray(before == app.list_.rows()[1].geoIp,
                                   "DPI or skin change recalculated country or tooltip data");
