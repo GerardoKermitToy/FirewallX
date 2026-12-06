@@ -9096,6 +9096,16 @@ int main(int argc, char** argv) {
             WSACleanup();
             return 0;
         }
+        if ((argc == 2 || argc == 3) && std::string(argv[1]) == "--rule-address-memory") {
+            TestRuleAddressMemory(argc == 3 ? Utf8ToWide(argv[2]) : std::wstring());
+            WSACleanup();
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--address-import-only") {
+            TestAddressImportUi();
+            WSACleanup();
+            return 0;
+        }
         if (argc == 2 && std::string(argv[1]) == "--rule-layout-only") {
             TestRuleEditorLayout();
             WSACleanup();

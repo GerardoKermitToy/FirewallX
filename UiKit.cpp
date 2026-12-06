@@ -651,6 +651,11 @@ LRESULT Modal::ColorControl(HDC dc, HWND ctl) {
     }
     const auto background = controlBackgrounds_.find(ctl);
     if (background != controlBackgrounds_.end()) {
+        if (background->second == hwnd_) {
+            SetBkColor(dc, colors_.page);
+            SetTextColor(dc, IsWindowEnabled(ctl) ? colors_.text : GetSysColor(COLOR_GRAYTEXT));
+            return reinterpret_cast<LRESULT>(faceBr_);
+        }
         POINT origin{};
         MapWindowPoints(ctl, background->second, &origin, 1);
         const int saved = SaveDC(dc);

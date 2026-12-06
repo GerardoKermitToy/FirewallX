@@ -138,6 +138,15 @@ struct GeoPickerProbe {
             SetWindowTextW(combo, L"DE");
             SendMessageW(dialog, WM_COMMAND, MAKEWPARAM(174, CBN_EDITCHANGE), 0);
         }
+        wchar_t countryText[512]{};
+        ListView_GetItemText(list, 0, 0, countryText, static_cast<int>(std::size(countryText)));
+        Check(*countryText != L'\0', "virtual address list omitted a localized country name");
+        CharUpperBuffW(countryText, lstrlenW(countryText));
+        LVFINDINFOW find{};
+        find.flags = LVFI_STRING;
+        find.psz = countryText;
+        Check(ListView_FindItem(list, -1, &find) == 0,
+              "address list search does not ignore the case of localized country names");
         PostMessageW(dialog, WM_COMMAND, IDOK, 0);
     }
     static void CALLBACK Tick(HWND, UINT, UINT_PTR timer, DWORD) {

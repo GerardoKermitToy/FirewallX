@@ -280,13 +280,43 @@ bool AddrItem::operator==(const AddrItem& other) const {
 }
 
 void DeduplicateAddresses(std::vector<AddrItem>& items) {
-    auto end = items.begin();
-    for (auto it = items.begin(); it != items.end(); ++it) {
-        if (std::find(items.begin(), end, *it) != end) continue;
-        if (end != it) *end = *it;
-        ++end;
+    if (items.size() < 2) return;
+    struct Hash {
+        size_t operator()(const AddrItem& item) const noexcept {
+            uint64_t hash = 14695981039346656037ull;
+            const auto mix = [&](uint64_t value) { hash = (hash ^ value) * 1099511628211ull; };
+            // Порядок ветвей и значимые поля точно повторяют operator==.
+            // Не учитываем хвост IPv4, padding, хостовые биты и поля других видов.
+            if (item.isGeo()) {
+                mix(2);
+                mix(static_cast<uint8_t>(item.geo));
+                mix(item.geoValue);
+                mix(item.addr.family);
+            } else if (item.isMacro()) {
+                mix(1);
+                mix(static_cast<uint8_t>(item.macro));
+            } else {
+                mix(0);
+                mix(item.addr.family);
+                const int bits = static_cast<int>(item.addr.len() * 8);
+                const int prefix = item.prefix < 0 ? bits : std::min(item.prefix, bits);
+                mix(static_cast<unsigned>(prefix));
+                for (int i = 0; i < prefix / 8; ++i) mix(item.addr.b[i]);
+                if (prefix % 8)
+                    mix(item.addr.b[prefix / 8] & (0xFFu << (8 - prefix % 8)));
+            }
+            return NumericIdHash{}(hash);
+        }
+    };
+    std::unordered_set<AddrItem, Hash> seen;
+    seen.reserve(items.size());
+    size_t count = 0;
+    for (const auto& item : items) {
+        if (!seen.insert(item).second) continue;
+        if (&items[count] != &item) items[count] = item;
+        ++count;
     }
-    items.erase(end, items.end());
+    items.resize(count);
 }
 
 bool AddrItem::Matches(const IpAddr& a) const {
@@ -507,14 +537,17 @@ std::wstring Rule::ScopeTextRu() const {
     return appName.empty() ? PathBaseUpper(appPath) : appName;
 }
 
-std::wstring Rule::AddrsText(bool remote) const {
+std::wstring Rule::AddrsText(bool remote, size_t maxItems) const {
     const auto& v = remote ? remoteAddrs : localAddrs;
     if (v.empty()) return LoadStringRes(IDS_RULE_ANY_QUOTED);
     std::wstring s;
-    for (const AddrItem& a : v) {
+    const size_t shown = std::min(v.size(), maxItems);
+    for (size_t i = 0; i < shown; ++i) {
         if (!s.empty()) s += L", ";
-        s += a.Text();
+        s += v[i].Text();
     }
+    if (shown < v.size())
+        s += L" " + LoadStringRes(IDS_MACRO_MORE_PREFIX) + std::to_wstring(v.size() - shown);
     return s;
 }
 
@@ -689,15 +722,17 @@ std::wstring RuleExplainMarkup(const Rule& r) {
     if (r.conds & CondIcmpType)
         s += kPadSub + (LoadStringRes(IDS_EXPL_AND_ICMP) +
                         Anchor(RuleLink::kIcmpType, r.IcmpTypesText())) + L"\r\n";
+    // Длинный текст ссылки SysLink может не отрисовать. Показываем начало
+    // списка и число остальных адресов; ссылка открывает полный список.
     if (r.conds & CondRemoteAddr)
         s += kPadSub + (LoadStringRes(IDS_EXPL_AND_REMOTE_ADDR) +
-                        Anchor(RuleLink::kRAddr, r.AddrsText(true))) + L"\r\n";
+                        Anchor(RuleLink::kRAddr, r.AddrsText(true, 3))) + L"\r\n";
     if (r.conds & CondRemotePort)
         s += kPadSub + (LoadStringRes(IDS_EXPL_AND_REMOTE_PORT) +
                         Anchor(RuleLink::kRPort, r.PortsText(true))) + L"\r\n";
     if (r.conds & CondLocalAddr)
         s += kPadSub + (LoadStringRes(IDS_EXPL_AND_LOCAL_ADDR) +
-                        Anchor(RuleLink::kLAddr, r.AddrsText(false))) + L"\r\n";
+                        Anchor(RuleLink::kLAddr, r.AddrsText(false, 3))) + L"\r\n";
     if (r.conds & CondLocalPort)
         s += kPadSub + (LoadStringRes(IDS_EXPL_AND_LOCAL_PORT) +
                         Anchor(RuleLink::kLPort, r.PortsText(false))) + L"\r\n";

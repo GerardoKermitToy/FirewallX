@@ -154,6 +154,7 @@ add_executable(FirewallX WIN32
     Rules.cpp
     RuleDb.cpp
     RuleDialogs.cpp
+    AddressImport.cpp
     RuleEditor.cpp
     AppRulesEditor.cpp
     AllRulesWindow.cpp
@@ -595,6 +596,7 @@ if(FIREWALLX_BUILD_TESTS)
         RuleEditor.cpp
         AppRulesEditor.cpp
         RuleDialogs.cpp
+        AddressImport.cpp
         RulePresets.cpp
         Settings.cpp
         DomainBlacklist.cpp
@@ -653,6 +655,10 @@ if(FIREWALLX_BUILD_TESTS)
     add_test(NAME domain_blacklist_service COMMAND ask_actions_tests --blacklist-service-only)
     set_tests_properties(domain_blacklist_service
         PROPERTIES TIMEOUT 30 LABELS "no-driver" RESOURCE_LOCK firewallx_ui)
+    add_test(NAME address_import_ui COMMAND ask_actions_tests --address-import-only)
+    set_tests_properties(address_import_ui PROPERTIES TIMEOUT 60 RESOURCE_LOCK firewallx_ui)
+    add_test(NAME rule_address_memory COMMAND ask_actions_tests --rule-address-memory)
+    set_tests_properties(rule_address_memory PROPERTIES TIMEOUT 60 RESOURCE_LOCK firewallx_ui)
     add_test(NAME ask_actions_layout COMMAND ask_actions_tests --rule-layout-only)
     add_test(NAME ask_actions_inheritance_editor COMMAND ask_actions_tests --inheritance-editor-only)
     add_test(NAME ask_actions_pid_editor COMMAND ask_actions_tests --rule-pid-only)
@@ -1121,6 +1127,7 @@ if(FIREWALLX_BUILD_TESTS)
     add_executable(rules_matching_tests
         tests/rules_matching_tests.cpp
         RuleDialogs.cpp
+        AddressImport.cpp
         UiKit.cpp
         ProcessIcon.cpp
         Settings.cpp

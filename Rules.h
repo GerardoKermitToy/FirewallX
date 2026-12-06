@@ -186,7 +186,7 @@ struct Rule {
     std::wstring DirTextRu() const;
     std::wstring ActionTextRu() const;
     std::wstring ScopeTextRu() const;
-    std::wstring AddrsText(bool remote) const;
+    std::wstring AddrsText(bool remote, size_t maxItems = SIZE_MAX) const;
     std::wstring PortsText(bool remote) const;
     std::wstring IcmpTypesText() const;
     std::wstring ServicesText() const;   // «Dnscache, W32Time» либо «любой»

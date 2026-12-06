@@ -325,6 +325,16 @@ bool RuleDb::Open(const std::wstring& path, std::wstring& error) {
 
     std::wstring ignored;
     Exec("PRAGMA foreign_keys=ON;", ignored);           // не критично
+
+    // Затираем удалённые записи и возвращаем свободные страницы ОС при COMMIT.
+    // Старым базам нужен однократный VACUUM: он включает auto_vacuum и убирает
+    // уже накопившийся мусор, сохраняя действующие правила и настройки.
+    if (!Exec("PRAGMA secure_delete=ON;", error) ||
+        (ScalarInt(db_, "PRAGMA auto_vacuum;", 0) != 1 &&
+         !Exec("PRAGMA auto_vacuum=FULL; VACUUM;", error))) {
+        Close();
+        return false;
+    }
     if (!EnsureSchema(db_, error)) { Close(); return false; }
     return true;
 }

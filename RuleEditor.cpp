@@ -114,8 +114,8 @@ std::wstring CondValueText(const Rule& r, uint32_t flag) {
     case CondPidZero:    return r.PidText();
     case CondService:    return r.ServicesText();     // пустой список -> «любой»
     case CondIcmpType:   return r.icmpTypes.empty()   ? std::wstring() : r.IcmpTypesText();
-    case CondRemoteAddr: return r.remoteAddrs.empty() ? std::wstring() : r.AddrsText(true);
-    case CondLocalAddr:  return r.localAddrs.empty()  ? std::wstring() : r.AddrsText(false);
+    case CondRemoteAddr: return r.remoteAddrs.empty() ? std::wstring() : r.AddrsText(true, 3);
+    case CondLocalAddr:  return r.localAddrs.empty()  ? std::wstring() : r.AddrsText(false, 3);
     case CondRemotePort: return r.remotePorts.empty() ? std::wstring() : r.PortsText(true);
     case CondLocalPort:  return r.localPorts.empty()  ? std::wstring() : r.PortsText(false);
     default: return std::wstring();
@@ -562,7 +562,7 @@ bool RuleEditor::Run(HWND owner, HINSTANCE inst, Rule& rule, bool editing,
     if (!d.Run(owner, inst, editing ? LoadStringRes(IDS_RED_TITLE_EDIT) : LoadStringRes(IDS_RED_TITLE_CREATE),
                 560, height))
         return false;
-    rule = d.work;
+    rule = std::move(d.work);
     if (d.inheritanceAvailable) *inheritance = d.inheritance;
     return true;
 }

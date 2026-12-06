@@ -72,6 +72,7 @@ struct Probe {
     static inline Probe* active = nullptr;
     bool list = false, preview = false, inspected = false, interactive = false;
     bool savedImage = true, inheritance = false, growExplanation = false;
+    bool addressExplanation = false;
     std::string error;
     std::filesystem::path image;
 
@@ -186,24 +187,29 @@ struct Probe {
         SIZE ideal{};
         if (!SendMessageW(link, LM_GETIDEALSIZE, client.right, reinterpret_cast<LPARAM>(&ideal)) ||
             ideal.cy > client.bottom) Fail("rule explanation clips its content");
-        int action = -1;
+        std::vector<int> required(addressExplanation ? 3 : 1, -1);
         for (int index = 0; index < 32; ++index) {
             LITEM item{};
             item.mask = LIF_ITEMINDEX | LIF_ITEMID;
             item.iLink = index;
             if (!SendMessageW(link, LM_GETITEM, 0, reinterpret_cast<LPARAM>(&item))) break;
-            if (std::wstring_view(item.szID) == RuleLink::kAction) action = index;
+            if (std::wstring_view(item.szID) == RuleLink::kAction) required[0] = index;
+            if (addressExplanation && std::wstring_view(item.szID) == RuleLink::kRAddr) required[1] = index;
+            if (addressExplanation && std::wstring_view(item.szID) == RuleLink::kLAddr) required[2] = index;
         }
-        bool visible = false;
-        for (int y = 0; !visible && y < client.bottom; ++y) {
-            for (int x = 0; !visible && x < client.right; x += 4) {
-                LHITTESTINFO hit{};
-                hit.pt = {x, y};
-                visible = SendMessageW(link, LM_HITTEST, 0, reinterpret_cast<LPARAM>(&hit)) &&
-                          hit.item.iLink == action;
+        for (size_t i = 0; i < required.size(); ++i) {
+            bool visible = false;
+            for (int y = 0; required[i] >= 0 && !visible && y < client.bottom; ++y) {
+                for (int x = 0; !visible && x < client.right; x += 4) {
+                    LHITTESTINFO hit{};
+                    hit.pt = {x, y};
+                    visible = SendMessageW(link, LM_HITTEST, 0, reinterpret_cast<LPARAM>(&hit)) &&
+                              hit.item.iLink == required[i];
+                }
             }
+            if (!visible) Fail(i ? "large address list link is missing from the explanation"
+                                 : "rule action link is outside the visible explanation");
         }
-        if (!visible) Fail("rule action link is outside the visible explanation");
     }
 
     void Inspect(HWND dialog) {
@@ -655,9 +661,55 @@ void FullExplanation(UiLang language) {
     editor.Finish(timer);
 }
 
+void LargeAddressExplanation(UiLang language) {
+    SetUiLang(language);
+    Rule rule = Sample();
+    rule.conds |= CondRemoteAddr | CondLocalAddr;
+    for (unsigned i = 0; i < 32768; ++i) {
+        const uint8_t bytes[]{10, 0, static_cast<uint8_t>(i >> 8), static_cast<uint8_t>(i)};
+        rule.remoteAddrs.push_back({IpAddr::Raw4(bytes), -1});
+    }
+    rule.localAddrs = rule.remoteAddrs;
+    rule.SyncName();
+    Probe editor;
+    editor.growExplanation = true;
+    editor.addressExplanation = true;
+    auto timer = editor.Start();
+    RuleEditor::Run(nullptr, GetModuleHandleW(nullptr), rule, true);
+    editor.Finish(timer);
+    Require(rule.remoteAddrs.size() == 32768 && rule.localAddrs.size() == 32768,
+            "address explanation shortened the actual rule conditions");
+
+    RuleStore store;
+    store.ReplaceApp(rule.appPath, rule.appName, {rule, rule});
+    Probe list;
+    list.list = true;
+    list.inheritance = true;
+    list.growExplanation = true;
+    list.addressExplanation = true;
+    timer = list.Start();
+    AppRulesEditor::Run(nullptr, GetModuleHandleW(nullptr), store, rule.appPath, rule.appName);
+    list.Finish(timer);
+}
+
 } // namespace
 
 #include "geoip_rule_ui_tests.h"
+#include "address_import_ui_tests.h"
+#include "rule_address_memory_tests.h"
+
+void TestAddressImportUi() {
+    const UiLang original = CurrentUiLang();
+    const auto previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_LISTVIEW_CLASSES | ICC_LINK_CLASS | ICC_INTERNET_CLASSES};
+    Require(InitCommonControlsEx(&controls) != FALSE, "could not initialize address import controls");
+    AddressImportEditors();
+    for (UiLang language : {UiLang::Russian, UiLang::English, UiLang::Arabic})
+        LargeAddressExplanation(language);
+    SetUiLang(original);
+    SetThreadDpiAwarenessContext(previous);
+    std::cout << "Address import UI checked in all 34 languages\n";
+}
 
 void TestRuleEditorLayout() {
     const DPI_AWARENESS_CONTEXT previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);

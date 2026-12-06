@@ -268,7 +268,7 @@ protected:
 
     std::wstring Text(int id) const;
     void SetText(int id, const std::wstring& s);
-    // Подложка подписей и флажков на странице вкладки.
+    // Подложка контролов: сам диалог или страница вкладки.
     void SetControlBackground(int id, HWND background);
     // Обновление SysLink: перезадаёт шрифт и стирает фон.
     // fitContent расширяет блок и сдвигает нижние элементы, не меняя их порядок.

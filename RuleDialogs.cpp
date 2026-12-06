@@ -1,14 +1,17 @@
 #include "RuleDialogs.h"
+#include "AddressImport.h"
 #include "RuleInterfaceUi.h"
 #include "ServiceInfo.h"
 #include "StringRes.h"
 #include "UiKit.h"
 #include <commctrl.h>
+#include <commdlg.h>
 #include <windowsx.h>
 #include <algorithm>
 #include <array>
 #include <cwctype>
 #include <optional>
+#include <new>
 #include <unordered_map>
 
 namespace {
@@ -411,7 +414,7 @@ protected:
         IDC_COUNTRY4 = 156, IDC_COUNTRY6, IDC_ASN4, IDC_ASN6,
         IDC_IP = 160, IDC_SUBNET, IDC_IPV6, IDC_MACRO,
         IDC_IP4, IDC_MASKLBL, IDC_MASK4, IDC_IP6, IDC_COMBO,
-        IDC_LIST, IDC_ADD, IDC_EDIT, IDC_DEL, IDC_HINT, IDC_GEO
+        IDC_LIST, IDC_ADD, IDC_EDIT, IDC_DEL, IDC_HINT, IDC_GEO, IDC_IMPORT
     };
 
     void OnInit() override {
@@ -444,9 +447,23 @@ protected:
         // Поля ввода всех режимов стоят на одной линии и переключаются
         // видимостью: раскладка не «прыгает» при смене типа адреса.
         const int inputY = y;
-        const int ipW    = m.Sc(184);
+        const int ipW = m.Sc(184);
         const int maskLW = m.Sc(46);
         IpEdit(rx, inputY, ipW, m.editH(), IDC_IP4);
+        // Ссылка начинается под переключателями правой колонки.
+        const int linkX = rx + halfW + m.gap();
+        const int linkMaxW = rx + rw - linkX;
+        const std::wstring importText = L"<a>" + LoadStringRes(IDS_RDA_IMPORT_FILE) + L"</a>";
+        const HWND import = Add(WC_LINK, importText.c_str(), WS_TABSTOP | LWS_NOPREFIX,
+            0, linkX, inputY, linkMaxW, m.editH(), IDC_IMPORT);
+        SetControlBackground(IDC_IMPORT, hwnd());
+        SetWindowSubclass(import, ImportLinkProc, 0, 0);
+        SIZE linkSize{};
+        SendMessageW(import, LM_GETIDEALSIZE, linkMaxW, reinterpret_cast<LPARAM>(&linkSize));
+        const int linkW = std::min(static_cast<int>(linkSize.cx) + m.Sc(4), linkMaxW);
+        const int linkH = std::min(m.editH(), static_cast<int>(linkSize.cy));
+        SetWindowPos(import, nullptr, linkX,
+            inputY + (m.editH() - linkH) / 2, linkW, linkH, SWP_NOZORDER);
         Label(LoadStringRes(IDS_RDA_MASK_LABEL), rx + ipW + m.gap(), inputY + m.Sc(4), maskLW, m.labelH(),
               IDC_MASKLBL);
         IpEdit(rx + ipW + m.gap() + maskLW + m.gapS(), inputY, ipW, m.editH(), IDC_MASK4);
@@ -465,7 +482,7 @@ protected:
         const int listW = w - btnW - m.gap();
         const int listH = m.Sc(148);
         ListView(x, y, listW, listH, IDC_LIST,
-                 LVS_REPORT | LVS_NOCOLUMNHEADER | LVS_SINGLESEL | LVS_SHOWSELALWAYS);
+                 LVS_REPORT | LVS_NOCOLUMNHEADER | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_OWNERDATA);
         HWND lv = Item(IDC_LIST);
         ListView_SetExtendedListViewStyle(lv, LVS_EX_FULLROWSELECT |
                                               LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
@@ -551,6 +568,43 @@ protected:
     }
 
     bool OnNotify(LPNMHDR hdr, LRESULT& res) override {
+        if (hdr->idFrom == IDC_IMPORT && (hdr->code == NM_CLICK || hdr->code == NM_RETURN)) {
+            ImportFile();
+            res = 0;
+            return true;
+        }
+        if (hdr->idFrom == IDC_LIST && hdr->code == LVN_GETDISPINFOW) {
+            auto* info = reinterpret_cast<NMLVDISPINFOW*>(hdr);
+            if (info->item.mask & LVIF_TEXT) {
+                const size_t row = static_cast<size_t>(info->item.iItem);
+                displayText_ = row < items.size() ? items[row].Text() : std::wstring();
+                info->item.pszText = displayText_.data();
+            }
+            res = 0;
+            return true;
+        }
+        if (hdr->idFrom == IDC_LIST && hdr->code == LVN_ODFINDITEMW) {
+            const auto* info = reinterpret_cast<NMLVFINDITEMW*>(hdr);
+            res = -1;
+            if ((info->lvfi.flags & LVFI_STRING) && info->lvfi.psz && !items.empty()) {
+                const size_t start = std::min(static_cast<size_t>(std::max(0, info->iStart)), items.size());
+                const size_t count = (info->lvfi.flags & LVFI_WRAP) ? items.size() : items.size() - start;
+                const auto query = std::wstring_view(info->lvfi.psz);
+                for (size_t i = 0; i < count; ++i) {
+                    const size_t row = (start + i) % items.size();
+                    const auto text = items[row].Text();
+                    auto candidate = std::wstring_view(text);
+                    if (info->lvfi.flags & LVFI_PARTIAL) candidate = candidate.substr(0, query.size());
+                    if (candidate.size() == query.size() && (candidate.empty() ||
+                        CompareStringOrdinal(candidate.data(), static_cast<int>(candidate.size()),
+                            query.data(), static_cast<int>(query.size()), TRUE) == CSTR_EQUAL)) {
+                        res = static_cast<LRESULT>(row);
+                        break;
+                    }
+                }
+            }
+            return true;
+        }
         if (hdr->idFrom == IDC_LIST && hdr->code == NM_CUSTOMDRAW) {
             auto* cd = reinterpret_cast<LPNMLVCUSTOMDRAW>(hdr);
             res = Ui::DrawDialogList(*cd, colors());
@@ -599,6 +653,7 @@ protected:
 
 private:
     int editIndex_ = -1;
+    std::wstring displayText_;
     AddrItem::GeoKind filledGeo_ = AddrItem::GeoKind::None;
     uint16_t filledFamily_ = AF_UNSPEC;
     bool updatingGeo_ = false;
@@ -627,6 +682,63 @@ private:
         // скрывает указатель через SetCursor(nullptr), поэтому возвращаем его при движении.
         if (message == WM_MOUSEMOVE) SetCursor(LoadCursorW(nullptr, IDC_ARROW));
         return result;
+    }
+
+    static LRESULT CALLBACK ImportLinkProc(HWND window, UINT message, WPARAM wp, LPARAM lp,
+                                          UINT_PTR id, DWORD_PTR) {
+        // Фон и текст SysLink рисует вместе в WM_PAINT. Отдельное стирание
+        // даёт белую вспышку без текста перед открытием модального окна.
+        if (message == WM_ERASEBKGND) return 1;
+        if (message == WM_NCDESTROY) RemoveWindowSubclass(window, ImportLinkProc, id);
+        return DefSubclassProc(window, message, wp, lp);
+    }
+
+    void ImportFile() {
+        const std::wstring title = LoadStringRes(IDS_RDA_IMPORT_TITLE);
+        const auto showError = [&](DWORD error) {
+            Ui::ShowMessage(hwnd(), LoadStringResFmt(IDS_RDA_IMPORT_ERROR,
+                FormatWinError(error).c_str()).c_str(), title.c_str(), MB_ICONERROR);
+        };
+        std::wstring filter = LoadStringRes(IDS_RDA_IMPORT_FILTER);
+        for (wchar_t& c : filter) if (c == L'|') c = L'\0';
+        filter.push_back(L'\0');
+        std::vector<wchar_t> path(32768);
+        OPENFILENAMEW ofn{sizeof(ofn)};
+        ofn.hwndOwner = hwnd();
+        ofn.lpstrTitle = title.c_str();
+        ofn.lpstrFilter = filter.c_str();
+        ofn.lpstrFile = path.data();
+        ofn.nMaxFile = static_cast<DWORD>(path.size());
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER |
+                    OFN_NOCHANGEDIR | OFN_HIDEREADONLY | OFN_ENABLESIZING;
+        if (!GetOpenFileNameW(&ofn)) {
+            if (const DWORD error = CommDlgExtendedError()) showError(error);
+            return;
+        }
+        std::vector<AddrItem> imported;
+        if (const DWORD error = AddressImport::LoadFile(path.data(), imported)) {
+            showError(error);
+            return;
+        }
+        if (imported.empty()) {
+            Ui::ShowMessage(hwnd(), LoadStringRes(IDS_RDA_IMPORT_EMPTY).c_str(),
+                title.c_str(), MB_ICONINFORMATION);
+            return;
+        }
+        // Меняем рабочую копию лишь после чтения всего файла. Отмена диалога
+        // адресов по-прежнему отменяет и импорт, не затрагивая само правило.
+        try {
+            auto merged = items;
+            merged.insert(merged.end(), imported.begin(), imported.end());
+            DeduplicateAddresses(merged);
+            items.swap(merged);
+        } catch (const std::bad_alloc&) {
+            showError(ERROR_NOT_ENOUGH_MEMORY);
+            return;
+        }
+        editIndex_ = -1;
+        Fill();
+        SetFocus(Item(IDC_LIST));
     }
 
     AddrItem::GeoKind GeoMode() const {
@@ -755,16 +867,14 @@ private:
     }
     void Fill() {
         HWND lv = Item(IDC_LIST);
-        ListView_DeleteAllItems(lv);
-        int row = 0;
-        for (const AddrItem& a : items) {
-            const std::wstring t = a.Text();
-            LVITEMW it{};
-            it.mask = LVIF_TEXT;
-            it.iItem = row++;
-            it.pszText = const_cast<LPWSTR>(t.c_str());
-            ListView_InsertItem(lv, &it);
-        }
+        SendMessageW(lv, WM_SETREDRAW, FALSE, 0);
+        // Тексты сотен тысяч импортированных адресов не хранятся в ListView:
+        // он запрашивает только нужные строки через LVN_GETDISPINFO.
+        ListView_SetItemState(lv, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+        ListView_SetItemCountEx(lv, static_cast<int>(items.size()),
+                               LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL);
+        SendMessageW(lv, WM_SETREDRAW, TRUE, 0);
+        InvalidateRect(lv, nullptr, TRUE);
         SyncSelection();
     }
     void SyncMode() {
@@ -775,6 +885,7 @@ private:
         const auto geo = GeoMode();
 
         ShowWindow(Item(IDC_IP4),     (v4 || subnet) ? SW_SHOW : SW_HIDE);
+        ShowWindow(Item(IDC_IMPORT),  v4 ? SW_SHOW : SW_HIDE);
         ShowWindow(Item(IDC_MASK4),   subnet ? SW_SHOW : SW_HIDE);
         ShowWindow(Item(IDC_MASKLBL), subnet ? SW_SHOW : SW_HIDE);
         ShowWindow(Item(IDC_IP6),     v6 ? SW_SHOW : SW_HIDE);
@@ -1746,7 +1857,7 @@ bool ChooseAddresses(HWND owner, HINSTANCE inst, const wchar_t* title,
     d.items = items;
     DeduplicateAddresses(d.items);
     if (!d.Run(owner, inst, title ? title : LoadStringRes(IDS_RED_ADDR_DIALOG), 556, 564)) return false;
-    items = d.items;
+    items = std::move(d.items);
     return true;
 }
 

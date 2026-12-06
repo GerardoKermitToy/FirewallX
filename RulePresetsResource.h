@@ -339,6 +339,13 @@
 #define IDS_GEOIP_INVALID_COUNTRY              2357
 #define IDS_GEOIP_INVALID_ASN                  2358
 
+/* Импорт IP-адресов и подсетей; все переводы в RulePresets.rc. */
+#define IDS_RDA_IMPORT_FILE                    2360
+#define IDS_RDA_IMPORT_TITLE                   2361
+#define IDS_RDA_IMPORT_FILTER                  2362
+#define IDS_RDA_IMPORT_ERROR                   2363
+#define IDS_RDA_IMPORT_EMPTY                   2364
+
 /* Название страны: база + (первая буква - 'A') * 26 + вторая буква - 'A'. */
 #define IDS_GEOIP_COUNTRY_BASE                 3000
 

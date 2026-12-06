@@ -2236,6 +2236,46 @@ void TestAddressDuplicates() {
           "нормализация снятых условий включила их или потеряла уникальные адреса");
 }
 
+void TestAddressExplanationText() {
+    const auto original = CurrentUiLang();
+    size_t languageCount = 0;
+    const auto* languages = UiLangs(languageCount);
+    for (size_t language = 0; language < languageCount; ++language) {
+        SetUiLang(languages[language].lang);
+        for (unsigned count : {0u, 1u, 2u, 3u, 4u, 1000u}) {
+            Rule rule = OutboundRule(Proto::Tcp, CondRemoteAddr | CondLocalAddr);
+            rule.remoteAddrs.clear();
+            for (unsigned i = 0; i < count; ++i)
+                rule.remoteAddrs.push_back({V4(10, 0, static_cast<uint8_t>(i >> 8),
+                    static_cast<uint8_t>(i)), -1});
+            if (count > 1) rule.remoteAddrs[1] = {V6(1), 128};
+            if (count > 2) rule.remoteAddrs[2].macro = AddrMacro::DnsServers;
+            rule.localAddrs = rule.remoteAddrs;
+            const auto before = rule.remoteAddrs;
+            std::wstring full, preview;
+            for (unsigned i = 0; i < count; ++i) {
+                if (i) full += L", ";
+                full += before[i].Text();
+                if (i < 3) preview = full;
+            }
+            if (!count) full = preview = LoadStringRes(IDS_RULE_ANY_QUOTED);
+            if (count > 3)
+                preview += L" " + LoadStringRes(IDS_MACRO_MORE_PREFIX) + std::to_wstring(count - 3);
+            const auto markup = RuleExplainMarkup(rule);
+            for (bool remote : {false, true}) {
+                Check(rule.AddrsText(remote) == full && rule.AddrsText(remote, 3) == preview,
+                      "address preview lost values, ordering or the remaining count");
+                const auto id = remote ? RuleLink::kRAddr : RuleLink::kLAddr;
+                Check(markup.find(std::wstring(L"<a id=\"") + id + L"\">" + preview + L"</a>") !=
+                      std::wstring::npos, "address explanation does not contain the compact clickable preview");
+            }
+            Check(rule.remoteAddrs == before && rule.localAddrs == before && markup.size() < 2048,
+                  "compact explanation changed the filter or still contains the complete long list");
+        }
+    }
+    SetUiLang(original);
+}
+
 void TestRuleProtocolChanges() {
     for (Proto oldProto : { Proto::Icmp, Proto::IcmpV6 }) {
         const Proto newProto = oldProto == Proto::Icmp ? Proto::IcmpV6 : Proto::Icmp;
@@ -2480,8 +2520,12 @@ void TestServiceRefreshNotifications() {
 #include "rule_inheritance_tests.h"
 #include "wfp_flags_tests.h"
 #include "geoip_rules_tests.h"
+#include "address_import_tests.h"
+#include "rule_db_storage_tests.h"
 
 int main() {
+    RuleDbStorageTests::Run();
+    AddressImportTests::Run();
     TestGeoIpCatalogs();
     TestGeoIpRuleConditions();
     TestGeoIpRulePersistenceAndTranslations();
@@ -2498,6 +2542,7 @@ int main() {
     TestProtocolTokenParsing();
     TestIpv6AddressParsing();
     TestAddressDuplicates();
+    TestAddressExplanationText();
     TestRuleProtocolChanges();
     TestIcmpTypeListParsing();
     TestRuleSaveErrorResources();

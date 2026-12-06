@@ -241,7 +241,7 @@ protected:
             if (RuleEditor::Run(hwnd(), inst(), r, false, {},
                                 inheritanceAvailable ? &inheritance : nullptr)) {
                 SyncInheritance();
-                rules.push_back(r);
+                rules.push_back(std::move(r));
                 Fill();
                 SelectRow(static_cast<int>(rules.size()) - 1);
             }
@@ -250,11 +250,10 @@ protected:
         case IDC_EDIT: {
             const int sel = Selected();
             if (sel < 0) return true;
-            Rule r = rules[static_cast<size_t>(sel)];
+            Rule& r = rules[static_cast<size_t>(sel)];
             if (RuleEditor::Run(hwnd(), inst(), r, true, {},
                                 inheritanceAvailable ? &inheritance : nullptr)) {
                 SyncInheritance();
-                rules[static_cast<size_t>(sel)] = r;
                 Fill();
                 SelectRow(sel);
             }
@@ -267,7 +266,7 @@ protected:
             r.id = 0;                                  // копия — новое правило
             if (r.autoName) r.SyncName();
             else            r.name += LoadStringRes(IDS_APPED_COPY_SUFFIX);
-            rules.insert(rules.begin() + sel + 1, r);
+            rules.insert(rules.begin() + sel + 1, std::move(r));
             Fill();
             SelectRow(sel + 1);
             return true;
@@ -594,7 +593,7 @@ bool AppRulesEditor::Run(HWND owner, HINSTANCE inst, RuleStore& store,
                       global ? RuleScope::Global :
                       postapp ? RuleScope::PostApp :
                       RuleScope::App;
-    store.Replace(scope, d.appPath, d.appName, d.rules);
+    store.Replace(scope, d.appPath, d.appName, std::move(d.rules));
     if (d.inheritanceAvailable) store.SetInheritance(d.appPath, d.inheritance);
     if (d.preferredInterfaceAvailable)
         store.SetPreferredInterface(d.appPath, d.preferredInterface, d.blockOtherInterfaces);
