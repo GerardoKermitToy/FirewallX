@@ -2236,6 +2236,144 @@ void TestAddressDuplicates() {
           "нормализация снятых условий включила их или потеряла уникальные адреса");
 }
 
+void TestPreparedAddresses() {
+    const auto literal = [](const wchar_t* text, int prefix = -1) {
+        AddrItem result;
+        Check(ParseIpAddr(text, result.addr), "invalid address index fixture");
+        result.prefix = prefix;
+        return result;
+    };
+    std::vector<AddrItem> addresses = {
+        literal(L"192.0.2.200", 24), literal(L"192.0.2.1", 26), literal(L"192.0.2.240"),
+        literal(L"198.51.100.131", 25), literal(L"198.51.100.1", 25),
+        literal(L"255.255.255.255", 31), literal(L"0.0.0.0", 40), literal(L"0.0.0.2", -7),
+        literal(L"2001:db8::abcd", 64), literal(L"2001:db8::1"),
+        literal(L"2001:db8:0:1:ffff::abcd", 65), literal(L"2001:db8:0:1::ffff", 65),
+        literal(L"ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", 127), literal(L"::", 256),
+    };
+    std::mt19937 random(0xADD125E);
+    for (unsigned i = 0; i < 768; ++i) {
+        IpAddr address;
+        address.family = i % 2 ? AF_INET6 : AF_INET;
+        for (size_t byte = 0; byte < address.len(); ++byte)
+            address.b[byte] = static_cast<uint8_t>(random());
+        address.b[0] = address.family == AF_INET6 ? 0xfd : 10;
+        const int bits = static_cast<int>(address.len() * 8);
+        const int hostBits = static_cast<int>(random() % 13);
+        addresses.push_back({address, i % 3 ? bits - hostBits : -1});
+    }
+    std::vector<IpAddr> queries;
+    for (const auto& item : addresses) {
+        IpAddr first = item.addr, last = item.addr;
+        if (item.prefix >= 0) {
+            ApplyPrefix(first, item.prefix, false);
+            ApplyPrefix(last, item.prefix, true);
+        }
+        queries.push_back(item.addr);
+        queries.push_back(first);
+        queries.push_back(last);
+        for (bool before : {false, true}) {
+            IpAddr adjacent = before ? first : last;
+            for (size_t i = adjacent.len(); i-- > 0;) {
+                if (before ? adjacent.b[i]-- != 0 : adjacent.b[i]++ != 255) break;
+            }
+            queries.push_back(adjacent);
+        }
+    }
+    for (unsigned i = 0; i < 1024; ++i) {
+        IpAddr address;
+        address.family = i % 2 ? AF_INET6 : AF_INET;
+        for (size_t byte = 0; byte < address.len(); ++byte)
+            address.b[byte] = static_cast<uint8_t>(random());
+        queries.push_back(address);
+    }
+    const auto verify = [&](RuleStore& store, const Rule& rule) {
+        for (const auto& address : queries) {
+            const MatchQuery query = Query(Proto::Tcp, Dir::Out, address, address);
+            const bool expected = RuleStore::MatchesRuleConditions(rule, query);
+            RuleAction action = RuleAction::Allow;
+            Check(store.MatchVerdict(query, action) == expected &&
+                  (!expected || action == rule.action), "indexed address lookup differs from linear search");
+        }
+    };
+    for (uint32_t condition : std::array<uint32_t, 3>{
+             CondRemoteAddr, CondLocalAddr, CondRemoteAddr | CondLocalAddr}) {
+        Rule rule = OutboundRule(Proto::Tcp, 0);
+        rule.conds = CondProto | condition;
+        rule.remoteAddrs = addresses;
+        rule.localAddrs = addresses;
+        const Rule before = rule;
+        RuleStore store;
+        const uint64_t id = store.Add(rule);
+        Rule stored;
+        Check(store.Get(id, stored) && stored.remoteAddrs.size() < addresses.size() &&
+              stored.remoteAddrs == stored.localAddrs,
+              "prepared address list retained duplicate or overlapping subnets");
+        for (size_t i = 1; i < stored.remoteAddrs.size(); ++i) {
+            const auto& previous = stored.remoteAddrs[i - 1];
+            const auto& current = stored.remoteAddrs[i];
+            Check(previous.addr.Cmp(current.addr) < 0 &&
+                  !IpMatchesPrefix(current.addr, previous.addr, previous.prefix),
+                  "prepared subnets are not ordered or still overlap");
+        }
+        verify(store, before);
+        rule.remoteAddrs = addresses;
+        rule.localAddrs = addresses;
+        std::shuffle(rule.remoteAddrs.begin(), rule.remoteAddrs.end(), random);
+        std::reverse(rule.localAddrs.begin(), rule.localAddrs.end());
+        Check(store.Update(rule), "cannot reorder indexed addresses");
+        verify(store, rule);
+
+        // Макрос остаётся изменчивой альтернативой в единственном списке адресов.
+        AddrItem macro;
+        macro.macro = AddrMacro::LocalAddresses;
+        rule.remoteAddrs.push_back(macro);
+        rule.localAddrs.push_back(macro);
+        Check(store.Update(rule) && store.volatileConds(), "indexed rule lost its macro condition");
+        verify(store, rule);
+
+        // /0 не переходит между IPv4 и IPv6; убираются только вложенные CIDR.
+        for (uint16_t family : {uint16_t{AF_INET}, uint16_t{AF_INET6}}) {
+            AddrItem all;
+            all.addr.family = family;
+            all.addr.b[0] = 123;
+            all.prefix = 0;
+            rule.remoteAddrs = addresses;
+            rule.localAddrs = addresses;
+            rule.remoteAddrs.push_back(all);
+            rule.localAddrs.push_back(all);
+            Check(store.Update(rule), "cannot add /0 to an indexed rule");
+            verify(store, rule);
+        }
+        Check(store.SetEnabled(id, false), "cannot disable indexed rule");
+        Check(!Matches(store, Query(Proto::Tcp, Dir::Out, queries[0], queries[0])),
+              "disabled address index retained an active rule");
+        Check(store.SetEnabled(id, true), "cannot enable indexed rule");
+        verify(store, rule);
+
+        // Изменение массива правил не должно нарушать подготовку адресов.
+        Rule other = OutboundRule(Proto::Udp, 0);
+        other.appPath = L"C:\\Apps\\Other.exe";
+        store.Add(other);
+        verify(store, rule);
+        Check(store.Remove(other.id), "cannot remove unrelated rule");
+        verify(store, rule);
+        for (size_t count : {size_t{1}, size_t{2}, size_t{3}, size_t{7}, size_t{8}, size_t{9},
+                             size_t{63}, size_t{64}, size_t{65}}) {
+            rule.remoteAddrs.assign(addresses.begin(), addresses.begin() + count);
+            rule.localAddrs = rule.remoteAddrs;
+            Check(store.Update(rule), "cannot resize indexed addresses");
+            verify(store, rule);
+        }
+        rule.remoteAddrs.clear();
+        rule.localAddrs.clear();
+        Check(store.Update(rule), "cannot clear indexed addresses");
+        verify(store, rule);
+        Check(store.Remove(id) && store.Count() == 0, "cannot remove indexed rule");
+        Check(!Matches(store, Query(Proto::Tcp, Dir::Out)), "removed address index retained a rule");
+    }
+}
+
 void TestAddressExplanationText() {
     const auto original = CurrentUiLang();
     size_t languageCount = 0;
@@ -2542,6 +2680,7 @@ int main() {
     TestProtocolTokenParsing();
     TestIpv6AddressParsing();
     TestAddressDuplicates();
+    TestPreparedAddresses();
     TestAddressExplanationText();
     TestRuleProtocolChanges();
     TestIcmpTypeListParsing();

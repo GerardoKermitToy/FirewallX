@@ -198,11 +198,74 @@ void TestExistingDatabase() {
     }
 }
 
+void TestOverlappingAddressLists() {
+    Database database;
+    Rule source = AddressRule(L"overlapping-addresses", 0);
+    source.id = 1;
+    source.conds = CondRemoteAddr | CondLocalAddr;
+    source.action = RuleAction::Block;
+    const std::string raw =
+        "192.168.37.223;2001:db8::ffff/128;192.168.37.192/27;192.168.37.192/26;"
+        "192.168.37.223/32;192.168.37.224/27;2001:db8::/64;2001:db8::8000/113;"
+        "192.168.37.192/26;0.0.0.2";
+    {
+        RuleDb seed;
+        std::wstring error;
+        Check(seed.Open(database.path, error) && seed.SaveAll({source}, error),
+              "cannot seed overlapping-address database");
+    }
+    for (bool once : {false, true}) {
+        // Записываем ненормализованные данные напрямую: старые БД могут
+        // содержать дубли, вложенные CIDR и произвольный порядок строк.
+        const std::string sql = "UPDATE rules SET remote_addrs='" + raw + "', local_addrs='" + raw + "';";
+        database.Exec(sql.c_str());
+        RuleStore store;
+        std::wstring error;
+        Check(once ? store.LoadOnce(database.path, error) : store.AttachDatabase(database.path, error),
+              "cannot load overlapping-address database");
+        Rule actual;
+        Check(store.Get(source.id, actual) && actual.remoteAddrs.size() == 3 &&
+              actual.localAddrs == actual.remoteAddrs,
+              "database address lists retained duplicates or covered CIDR");
+        Check(actual.remoteAddrs[0].addr == V4(0, 0, 0, 2) && actual.remoteAddrs[0].prefix == -1 &&
+              actual.remoteAddrs[1].addr == V4(192, 168, 37, 192) && actual.remoteAddrs[1].prefix == 26 &&
+              actual.remoteAddrs[2].prefix == 64 && actual.remoteAddrs[2].addr.family == AF_INET6,
+              "database address list is not ordered for binary search");
+        Check(database.Text("SELECT remote_addrs FROM rules;") == raw,
+              "loading a database unexpectedly rewrote its address list");
+        MatchQuery query = Query(Proto::Tcp, Dir::Out);
+        query.appPath = source.appPath;
+        for (unsigned suffix = 0; suffix < 256; ++suffix) {
+            query.localAddr = query.remoteAddr = V4(192, 168, 37, static_cast<uint8_t>(suffix));
+            RuleAction action = RuleAction::Allow;
+            Check(store.MatchVerdict(query, action) == (suffix >= 192),
+                  "binary search through loaded overlaps changed IPv4 coverage");
+        }
+        for (const wchar_t* text : {L"2001:db8::", L"2001:db8::abcd", L"2001:db8::ffff:ffff:ffff:ffff"}) {
+            Check(ParseIpAddr(text, query.remoteAddr), "invalid loaded-overlap IPv6 fixture");
+            query.localAddr = query.remoteAddr;
+            Check(Matches(store, query), "binary search through loaded overlaps lost an IPv6 address");
+        }
+        Check(ParseIpAddr(L"2001:db8:0:1::", query.remoteAddr), "invalid IPv6 gap fixture");
+        query.localAddr = query.remoteAddr;
+        Check(!Matches(store, query), "loaded IPv6 overlaps bridged an address gap");
+        query.localAddr = query.remoteAddr = V4(0, 0, 0, 2);
+        Check(Matches(store, query), "loaded overlaps lost an independent exact address");
+        if (!once) {
+            Check(store.Update(actual) && store.dbError().empty(), "cannot save prepared address list");
+            Check(database.Text("SELECT remote_addrs FROM rules;") ==
+                  "0.0.0.2;192.168.37.192/26;2001:db8::/64",
+                  "saving a prepared rule retained redundant address records");
+        }
+    }
+}
+
 } // namespace
 
 void Run() {
     TestSavingAndRemoving();
     TestExistingDatabase();
+    TestOverlappingAddressLists();
 }
 
 } // namespace RuleDbStorageTests

@@ -138,6 +138,8 @@ struct Rule {
     Dir          dir = Dir::Out;
     RuleAction   action = RuleAction::Allow;
 
+    // RuleStore хранит адреса в порядке IP без дублей и вложенных CIDR;
+    // макросы и GeoIP остаются в конце того же списка, без отдельного индекса.
     std::vector<AddrItem>     remoteAddrs, localAddrs;
     std::vector<PortItem>     remotePorts, localPorts;
     std::vector<IcmpTypeItem> icmpTypes;
@@ -543,14 +545,19 @@ private:
         std::span<const Cand> items;
     };
 
-    static bool MatchAddrs(const std::vector<AddrItem>& v, const IpAddr& a);
+    // В хранилище обычные IP/CIDR упорядочены и не пересекаются, макросы
+    // и GeoIP идут в конце того же вектора. Заготовки проверяются перебором.
+    static void PrepareAddrs(std::vector<AddrItem>& v);
+    static bool MatchAddrs(const std::vector<AddrItem>& v, const IpAddr& a,
+                           bool prepared);
     static bool MatchPorts(const std::vector<PortItem>& v, uint16_t p);
     static bool MatchIcmp(const std::vector<IcmpTypeItem>& v, int type, int code);
     // hosted — сервисы, которые обслуживает процесс
     static bool MatchServices(const std::vector<ServiceItem>& v,
                               const std::vector<ServiceEntry>& hosted);
     // Протокол и направление уже проверены по Cand в FindLocked.
-    static bool MatchRemainingConds(const Rule& r, const MatchQuery& q, Hosted& hosted);
+    static bool MatchRemainingConds(const Rule& r, const MatchQuery& q, Hosted& hosted,
+                                    bool preparedAddrs = false);
     static bool SameGroup(const Rule& a, const Rule& b);
 
     // Чтение по ID выполняется под мьютексом и включает выключенные правила.

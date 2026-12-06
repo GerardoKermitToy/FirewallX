@@ -1349,6 +1349,8 @@ void RuleStore::NormalizeLocked() {
         }
         // условия, не относящиеся к протоколу, не должны влиять на сопоставление
         NormalizeRuleConds(rules_[i]);
+        PrepareAddrs(rules_[i].remoteAddrs);
+        PrepareAddrs(rules_[i].localAddrs);
         rules_[i].SyncName();
         Rule& rule = rules_[i];
         TrimCapacity(rule.name);
@@ -2288,9 +2290,54 @@ void RuleStore::Clear() {
     Fire(changes);
 }
 
-bool RuleStore::MatchAddrs(const std::vector<AddrItem>& v, const IpAddr& a) {
+void RuleStore::PrepareAddrs(std::vector<AddrItem>& v) {
+    const auto literal = [](const AddrItem& item) { return !item.isMacro() && !item.isGeo(); };
+    const auto dynamic = std::partition(v.begin(), v.end(), literal);
+    const auto prefix = [](const AddrItem& item) {
+        return item.prefix < 0 ? static_cast<int>(item.addr.len() * 8) : item.prefix;
+    };
+    for (auto item = v.begin(); item != dynamic; ++item) {
+        if (item->prefix < 0) continue;
+        item->prefix = (std::min)(item->prefix, static_cast<int>(item->addr.len() * 8));
+        ApplyPrefix(item->addr, item->prefix, false);
+    }
+    std::sort(v.begin(), dynamic, [&](const AddrItem& a, const AddrItem& b) {
+        const int order = a.addr.Cmp(b.addr);
+        return order < 0 || (order == 0 && prefix(a) < prefix(b));
+    });
+    // CIDR либо не пересекаются, либо вложены. Широкая сеть идёт первой;
+    // удаляем покрытые записи прямо из единственного хранимого списка.
+    size_t count = 0;
+    for (auto current = v.begin(); current != dynamic; ++current) {
+        const AddrItem item = *current;
+        if (count && IpMatchesPrefix(item.addr, v[count - 1].addr, v[count - 1].prefix)) continue;
+        v[count++] = item;
+    }
+    for (auto current = dynamic; current != v.end(); ++current) v[count++] = *current;
+    v.resize(count);
+    // После удаления дублей/вложений и загрузки растущего вектора не держим
+    // свободный резерв под сотни тысяч уже ненужных записей.
+    v.shrink_to_fit();
+}
+
+bool RuleStore::MatchAddrs(const std::vector<AddrItem>& v, const IpAddr& a, bool prepared) {
     if (v.empty()) return true;
-    for (const AddrItem& x : v) if (x.Matches(a)) return true;
+    if (!prepared) {
+        for (const AddrItem& item : v) if (item.Matches(a)) return true;
+        return false;
+    }
+    auto dynamic = v.end();
+    if (v.back().isMacro() || v.back().isGeo())
+        dynamic = std::partition_point(v.begin(), v.end(),
+            [](const AddrItem& item) { return !item.isMacro() && !item.isGeo(); });
+    const auto after = std::upper_bound(v.begin(), dynamic, a,
+        [](const IpAddr& ip, const AddrItem& item) { return ip.Cmp(item.addr) < 0; });
+    if (after != v.begin()) {
+        const auto& item = *(after - 1);
+        if (IpMatchesPrefix(a, item.addr, item.prefix)) return true;
+    }
+    // Значения макросов и GeoIP остаются живыми альтернативами в том же векторе.
+    for (auto item = dynamic; item != v.end(); ++item) if (item->Matches(a)) return true;
     return false;
 }
 
@@ -2347,7 +2394,8 @@ bool RuleStore::MatchServices(const std::vector<ServiceItem>& v,
 // Условия набора уже нормализованы (NormalizeRuleConds), поэтому CondIcmpType
 // встречается только у ICMP, а порты — только у протоколов с портами.
 // ---------------------------------------------------------------------------
-bool RuleStore::MatchRemainingConds(const Rule& r, const MatchQuery& q, Hosted& hosted) {
+bool RuleStore::MatchRemainingConds(const Rule& r, const MatchQuery& q, Hosted& hosted,
+                                    bool preparedAddrs) {
     if ((r.conds & CondWfpFlags) &&
         (q.source != TrafficSource::Host || !q.conditionFlags ||
          (*q.conditionFlags & r.conditionFlags) != r.conditionFlags)) return false;
@@ -2355,8 +2403,8 @@ bool RuleStore::MatchRemainingConds(const Rule& r, const MatchQuery& q, Hosted& 
     if ((r.conds & CondRemotePort) && !MatchPorts(r.remotePorts, q.remotePort)) return false;
     if ((r.conds & CondLocalPort)  && !MatchPorts(r.localPorts,  q.localPort))  return false;
 
-    if ((r.conds & CondRemoteAddr) && !MatchAddrs(r.remoteAddrs, q.remoteAddr)) return false;
-    if ((r.conds & CondLocalAddr)  && !MatchAddrs(r.localAddrs,  q.localAddr))  return false;
+    if ((r.conds & CondRemoteAddr) && !MatchAddrs(r.remoteAddrs, q.remoteAddr, preparedAddrs)) return false;
+    if ((r.conds & CondLocalAddr)  && !MatchAddrs(r.localAddrs,  q.localAddr, preparedAddrs))  return false;
 
     if (r.conds & CondIcmpType) {
         // Неизвестный тип не совпадает с условием. Затем поиск продолжится
@@ -2459,7 +2507,7 @@ const Rule* RuleStore::FindLocked(const MatchQuery& q, Hosted& hosted) const {
                 !interfaceFilters_[c.interfaceFilter - 1].Matches(query)) continue;
 
             const Rule& r = rules_[c.idx];
-            if (!MatchRemainingConds(r, query, services)) continue;
+            if (!MatchRemainingConds(r, query, services, true)) continue;
             return &r;
         }
         return nullptr;

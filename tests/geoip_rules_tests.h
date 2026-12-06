@@ -154,6 +154,30 @@ void TestGeoIpRuleConditions() {
         Check(!store.MatchVerdict(Query(Proto::Tcp, Dir::Out, ip, wrongFamily), action),
               "verdict path broadened a GeoIP condition");
     }
+    // Большой список смешивает индексируемые CIDR с живыми условиями GeoIP.
+    for (const auto& address : addresses) {
+        Rule rule;
+        rule.scope = RuleScope::Global;
+        rule.conds = CondRemoteAddr | CondLocalAddr;
+        rule.action = RuleAction::Block;
+        for (unsigned i = 0; i < 96; ++i)
+            rule.remoteAddrs.push_back({V4(192, 0, 2, static_cast<uint8_t>(i * 2)), -1});
+        rule.remoteAddrs.push_back(address);
+        rule.localAddrs = rule.remoteAddrs;
+        store.Clear();
+        store.Add(rule);
+        const bool v6 = address.addr.family == AF_INET6;
+        const IpAddr ip = v6 ? ipv6 : ipv4;
+        const auto query = Query(Proto::Tcp, Dir::Out, ip, ip);
+        Check(Matches(store, query), "indexed address list lost a GeoIP alternative");
+        db.OpenDirectory(dir.path.wstring());
+        Check(!db.available() && !Matches(store, query),
+              "address index retained stale GeoIP attributes");
+        Check(Matches(store, Query(Proto::Tcp, Dir::Out, V4(192, 0, 2, 10), V4(192, 0, 2, 10))),
+              "missing GeoIP database disabled an indexed literal address");
+        Check(db.OpenDirectory(both.wstring()) && Matches(store, query),
+              "address index did not restore an available GeoIP alternative");
+    }
     Check(db.OpenDirectory(only4.wstring()) && db.available(AF_INET) && !db.available(AF_INET6),
           "missing family was treated as available");
     for (const auto& address : addresses) {

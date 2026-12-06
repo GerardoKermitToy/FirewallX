@@ -12,6 +12,17 @@
 #include <stdexcept>
 #include <thread>
 
+struct StorageTestAccess {
+    static std::array<size_t, 2> AddressStorage(const RuleStore& store) {
+        std::array<size_t, 2> totals{};
+        for (const auto& rule : store.rules_) {
+            totals[0] += rule.remoteAddrs.size() + rule.localAddrs.size();
+            totals[1] += rule.remoteAddrs.capacity() + rule.localAddrs.capacity();
+        }
+        return totals;
+    }
+};
+
 namespace bench {
 
 constexpr size_t kProcesses = 1000;
@@ -590,6 +601,116 @@ void Diagnostics(RuleStore& store, pmkext::ProcessTable& table,
     Repeated("unprepared_path", store, variant, rounds, withRuleNames);
 }
 
+// Используется только отдельная копия базы: LoadOnce может обновить её схему.
+int AddressDatabase(const std::wstring& copyPath) {
+    Rule rule;
+    {
+        RuleStore loaded;
+        std::wstring error;
+        Check(loaded.LoadOnce(copyPath, error), "cannot load benchmark database copy");
+        auto rules = loaded.ForApp(L"C:\\Windows\\System32\\PING.EXE");
+        Check(!rules.empty(), "ping rule is missing in benchmark database copy");
+        rule = std::move(rules.front());
+    }
+    Check(rule.remoteAddrs.size() > 1000, "benchmark needs a large remote address list");
+    RuleStore store;
+    store.ReplaceApp(rule.appPath, rule.appName, {rule});
+    const auto storage = StorageTestAccess::AddressStorage(store);
+    Check(storage[0] == storage[1], "prepared addresses retain unused capacity");
+    std::cout << "ADDRESS_STORAGE entries=" << storage[0] << " capacity=" << storage[1]
+              << " bytes=" << storage[1] * sizeof(AddrItem) << " extra_index_bytes=0\n";
+    const std::wstring folded = FoldCaseCopy(rule.appPath);
+    MatchQuery query;
+    query.appPath = rule.appPath;
+    PrepareMatchAppPath(query, folded, HashFoldedText(folded));
+    query.proto = rule.proto;
+    query.dir = rule.dir;
+    query.icmpType = 8;
+    query.icmpCode = 0;
+    query.localAddr = V4(192, 168, 37, 215);
+    const struct { const char* name; IpAddr address; } cases[] = {
+        {"first", rule.remoteAddrs.front().addr},
+        {"middle", rule.remoteAddrs[rule.remoteAddrs.size() / 2].addr},
+        {"last", rule.remoteAddrs.back().addr},
+        {"miss_public", V4(8, 8, 8, 8)},
+        {"miss_private", V4(192, 168, 37, 215)},
+        {"miss_end", V4(255, 255, 255, 255)},
+    };
+    constexpr size_t linearIterations = 256, indexedIterations = 131072, rounds = 5;
+    std::cout << "ADDRESS_DATA rule_id=" << rule.id << " addresses=" << rule.remoteAddrs.size()
+              << " rounds=" << rounds << '\n';
+    const auto measure = [&](const char* name, const char* mode, size_t iterations,
+                             size_t expectedHits, auto run) {
+        std::array<double, rounds> samples{};
+        size_t hits = 0;
+        for (size_t round = 0; round < rounds; ++round) {
+            run(0);
+            const auto start = std::chrono::steady_clock::now();
+            for (size_t i = 0; i < iterations; ++i) hits += run(i);
+            const auto elapsed = std::chrono::steady_clock::now() - start;
+            samples[round] = std::chrono::duration<double, std::micro>(elapsed).count() / iterations;
+        }
+        Check(hits == expectedHits * rounds, "timed address lookup changed result");
+        std::sort(samples.begin(), samples.end());
+        std::cout << std::fixed << std::setprecision(3)
+                  << "ADDRESS_LOOKUP case=" << name << " mode=" << mode
+                  << " iterations=" << iterations << " hits=" << expectedHits
+                  << " median_us=" << samples[rounds / 2]
+                  << " min_us=" << samples.front() << " max_us=" << samples.back() << '\n';
+    };
+    for (const auto& test : cases) {
+        query.remoteAddr = test.address;
+        const bool expected = RuleStore::MatchesRuleConditions(rule, query);
+        measure(test.name, "linear", linearIterations, expected ? linearIterations : 0,
+            [&](size_t) { return RuleStore::MatchesRuleConditions(rule, query); });
+        measure(test.name, "store", indexedIterations, expected ? indexedIterations : 0, [&](size_t) {
+            RuleAction action = RuleAction::Allow;
+            const bool found = store.MatchVerdict(query, action);
+            Check(!found || action == rule.action, "indexed rule action changed");
+            return found;
+        });
+    }
+    // Разные адреса не дают замеру скрыть промахи кеша одним прогретым путём дерева.
+    std::mt19937 random(kSeed);
+    std::array<MatchQuery, 1024> queries;
+    size_t expectedHits = 0;
+    for (size_t i = 0; i < queries.size(); ++i) {
+        auto& next = queries[i];
+        next = query;
+        if (i % 3) next.remoteAddr = rule.remoteAddrs[random() % rule.remoteAddrs.size()].addr;
+        else {
+            for (size_t byte = 0; byte < next.remoteAddr.len(); ++byte)
+                next.remoteAddr.b[byte] = static_cast<uint8_t>(random());
+        }
+        const bool expected = RuleStore::MatchesRuleConditions(rule, next);
+        RuleAction action = RuleAction::Allow;
+        Check(store.MatchVerdict(next, action) == expected && (!expected || action == rule.action),
+              "mixed address lookup differs from linear reference");
+        expectedHits += expected;
+    }
+    std::cout << "ADDRESS_VALIDATION queries=" << queries.size() << " errors=0\n";
+    measure("mixed", "store", indexedIterations, expectedHits * indexedIterations / queries.size(),
+        [&](size_t i) {
+            RuleAction action = RuleAction::Allow;
+            return store.MatchVerdict(queries[i % queries.size()], action);
+        });
+    // Полное покрытие семьи должно освободить резерв большого списка, а не
+    // только уменьшить size(): после подготовки остаются ровно две записи.
+    for (uint16_t family : {uint16_t{AF_INET}, uint16_t{AF_INET6}}) {
+        AddrItem all;
+        all.addr.family = family;
+        all.prefix = 0;
+        rule.remoteAddrs.push_back(all);
+    }
+    rule.localAddrs.clear();
+    store.ReplaceApp(rule.appPath, rule.appName, {rule});
+    const auto compact = StorageTestAccess::AddressStorage(store);
+    Check(compact[0] == 2 && compact[1] == 2, "covered addresses retain a large allocation");
+    std::cout << "ADDRESS_COMPACTION entries=" << compact[0] << " capacity=" << compact[1]
+              << " bytes=" << compact[1] * sizeof(AddrItem) << '\n';
+    return 0;
+}
+
 void Profile(RuleStore& store, const Workload& work, unsigned seconds, bool withRuleNames) {
     std::thread worker([&] {
         std::cout << "PROFILE_BEGIN pid=" << GetCurrentProcessId()
@@ -609,6 +730,8 @@ void Profile(RuleStore& store, const Workload& work, unsigned seconds, bool with
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 3 && std::string_view(argv[1]) == "--address-db-copy")
+            return bench::AddressDatabase(Utf8ToWide(argv[2]));
         size_t rounds = 7;
         unsigned profileSeconds = 0;
         bool diagnostics = true;
