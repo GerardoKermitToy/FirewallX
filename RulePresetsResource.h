@@ -346,6 +346,13 @@
 #define IDS_RDA_IMPORT_ERROR                   2363
 #define IDS_RDA_IMPORT_EMPTY                   2364
 
+/* Чёрный список IP; все переводы в RulePresets.rc. */
+#define IDS_SETTINGS_TAB_IP_BLACKLIST          2370
+#define IDS_IP_BLACKLIST_ENABLE                2371
+#define IDS_IP_BLACKLIST_NOTE                  2372
+#define IDS_IP_BLACKLIST_READ_ERROR            2373
+#define IDS_IP_BLACKLIST_SAVE_ERROR            2374
+
 /* Название страны: база + (первая буква - 'A') * 26 + вторая буква - 'A'. */
 #define IDS_GEOIP_COUNTRY_BASE                 3000
 

@@ -39,9 +39,10 @@ void TestBlacklistIndex() {
 }
 
 struct BlacklistFileGuard {
-    const std::filesystem::path path{DomainBlacklist::Path()};
+    const bool ip;
+    const std::filesystem::path path;
     std::optional<std::string> original;
-    const bool enabled = DomainBlacklist::Enabled();
+    const bool enabled;
 
     std::string Read() const {
         std::ifstream file(path, std::ios::binary);
@@ -53,7 +54,9 @@ struct BlacklistFileGuard {
         file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
         Check(file.good(), "cannot write blacklist test file");
     }
-    BlacklistFileGuard() {
+    explicit BlacklistFileGuard(bool ipList = false)
+        : ip(ipList), path(ip ? IpBlacklist::Path() : DomainBlacklist::Path()),
+          enabled(ip ? IpBlacklist::Enabled() : DomainBlacklist::Enabled()) {
         if (std::filesystem::exists(path)) original = Read();
     }
     ~BlacklistFileGuard() {
@@ -64,10 +67,15 @@ struct BlacklistFileGuard {
             std::error_code error;
             std::filesystem::remove(path, error);
         }
-        std::wstring text;
-        size_t invalidLine = 0;
-        DomainBlacklist::Reload(text, invalidLine);
-        DomainBlacklist::SetEnabled(enabled);
+        if (ip) {
+            IpBlacklist::Reload();
+            IpBlacklist::SetEnabled(enabled);
+        } else {
+            std::wstring text;
+            size_t invalidLine = 0;
+            DomainBlacklist::Reload(text, invalidLine);
+            DomainBlacklist::SetEnabled(enabled);
+        }
     }
 };
 
@@ -318,6 +326,277 @@ void TestDomainBlacklist() {
     Check(std::filesystem::remove(file.path) &&
           DomainBlacklist::Reload(text, invalidLine) == ERROR_SUCCESS && text.empty() &&
           !DomainBlacklist::IsBlocked(L"example.com"), "missing blacklist was not treated as empty");
+}
+
+void TestIpBlacklistFiles() {
+    BlacklistFileGuard file(true);
+    Check(file.path.filename() == L"blacklist_ip.txt", "incorrect IP blacklist path");
+    const std::wstring source = L"# список адресов\n198.51.100.0/25\r\n198.51.100.128/25\n"
+        L"198.51.100.20\n203.0.113.5-203.0.113.12\n2001:db8::/65\n2001:db8:0:0:8000::/65\n"
+        L"2001:db9::5-2001:db9::c\ninvalid line\n";
+    const std::string utf8 = WideToUtf8(source);
+    std::string le = "\xFF\xFE", be = "\xFE\xFF";
+    for (wchar_t c : source) {
+        le += static_cast<char>(c & 255); le += static_cast<char>(c >> 8);
+        be += static_cast<char>(c >> 8); be += static_cast<char>(c & 255);
+    }
+    for (const auto& bytes : {utf8, std::string("\xEF\xBB\xBF") + utf8, le, be}) {
+        file.Write(bytes);
+        std::wstring text;
+        Check(IpBlacklist::Reload(&text) == ERROR_SUCCESS && text == source,
+              "IP blacklist editor did not preserve Unicode text");
+        Check(IpBlacklist::SetEnabled(true) &&
+              Settings::GetBool(Settings::Key::kIpBlacklistEnabled, false),
+              "IP blacklist setting was not saved");
+        for (const wchar_t* address : {L"198.51.100.0", L"198.51.100.20", L"198.51.100.255",
+                 L"203.0.113.5", L"203.0.113.12", L"2001:db8::", L"2001:db8::20",
+                 L"2001:db8::ffff:ffff:ffff:ffff", L"2001:db9::5", L"2001:db9::c"})
+            Check(IpBlacklist::IsBlocked(Ip(address)), "IP blacklist lost an address or range boundary");
+        for (const wchar_t* address : {L"198.51.99.255", L"198.51.101.0", L"203.0.113.4",
+                 L"203.0.113.13", L"2001:db7::1", L"2001:db8:0:1::", L"2001:db9::4", L"2001:db9::d"})
+            Check(!IpBlacklist::IsBlocked(Ip(address)), "IP blacklist matched outside an imported range");
+        Check(IpBlacklist::Save(text) == ERROR_SUCCESS && file.Read() == bytes,
+              "IP blacklist save changed its encoding or contents");
+        Check(IpBlacklist::Reload() == ERROR_SUCCESS && IpBlacklist::IsBlocked(Ip(L"198.51.100.20")) &&
+              IpBlacklist::IsBlocked(Ip(L"2001:db8::20")), "headless IP file importer differs from the editor");
+    }
+    Check(IpBlacklist::SetEnabled(false) && !IpBlacklist::IsBlocked(Ip(L"198.51.100.20")),
+          "disabled IP blacklist still blocks traffic");
+    Check(IpBlacklist::SetEnabled(true), "cannot enable IP blacklist");
+    for (bool ipv6 : {false, true}) {
+        file.Write(ipv6 ? "::/0\n" : "0.0.0.0/0\n");
+        Check(IpBlacklist::Reload() == ERROR_SUCCESS &&
+              IpBlacklist::IsBlocked(Ip(L"198.51.100.20")) == !ipv6 &&
+              IpBlacklist::IsBlocked(Ip(L"2001:db8::20")) == ipv6,
+              "an empty IP-family index behaved as an unrestricted address condition");
+    }
+    std::string large;
+    for (unsigned i = 0; i < 8192; ++i)
+        large += "10." + std::to_string(i / 256) + "." + std::to_string(i % 256) + ".10\n";
+    file.Write(large);
+    Check(IpBlacklist::Reload() == ERROR_SUCCESS, "large IP blacklist failed to load");
+    const IpAddr last = Ip(L"10.31.255.10"), outside = Ip(L"10.31.255.11");
+    for (int i = 0; i < 2000; ++i)
+        Check(IpBlacklist::IsBlocked(last) && !IpBlacklist::IsBlocked(outside),
+              "binary IP blacklist lookup returned a wrong result");
+    HANDLE held = CreateFileW(file.path.c_str(), GENERIC_READ, 0, nullptr,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    Check(held != INVALID_HANDLE_VALUE, "cannot lock IP blacklist test file");
+    const DWORD reloadError = IpBlacklist::Reload();
+    const DWORD saveError = IpBlacklist::Save(L"203.0.113.1\n");
+    CloseHandle(held);
+    Check(reloadError != ERROR_SUCCESS && saveError != ERROR_SUCCESS &&
+          IpBlacklist::IsBlocked(last) && file.Read() == large,
+          "an IP blacklist I/O error replaced the active index or file");
+    Check(std::filesystem::remove(file.path), "cannot remove IP blacklist test file");
+    std::wstring text = L"old contents";
+    Check(IpBlacklist::Reload(&text) == ERROR_SUCCESS && text.empty() &&
+          !IpBlacklist::IsBlocked(last) && !IpBlacklist::IsBlocked(Ip(L"2001:db8::20")),
+          "missing IP blacklist retained stale addresses");
+    Check(IpBlacklist::Save(L"") == ERROR_SUCCESS && file.Read().empty(),
+          "IP blacklist editor could not create an empty file");
+}
+
+struct IpBlacklistMatchProbe {
+    static inline size_t calls = 0;
+    static void Match() { ++calls; }
+};
+
+template <class Fixed>
+void TestIpBlacklistDriver(IngestMode mode, FirewallPolicy policy) {
+    constexpr bool ndis = requires(Fixed e) { e.id; };
+    const auto source = ndis ? TrafficSource::Ndis : TrafficSource::Host;
+    Check(IpBlacklist::SetEnabled(false), "cannot reset IP blacklist flag");
+    RuleStore rules;
+    Rule allow;
+    allow.scope = RuleScope::Global;
+    allow.conds = CondNone;
+    allow.action = RuleAction::Allow;
+    rules.Add(allow);
+    const auto adapter = FilterTestInterface();
+    allow.scope = RuleScope::Interface;
+    allow.appPath = adapter.name;
+    rules.Add(allow);
+    auto ingest = IngestTestAccess::Create(source);
+    ingest->Attach(&rules, nullptr, mode, policy);
+    DriverVerdictSession session;
+    if constexpr (ndis) ndisCaptureSession = &session;
+    else captureSession = &session;
+    sentVerdicts.clear();
+    ndisVerdicts.clear();
+    ingest->BeginDriverSession(session.Begin());
+    const size_t hostClears = driverCacheClears, guestClears = ndisDriverCacheClears;
+    uint64_t id = 0;
+    for (uint8_t proto : {uint8_t{6}, uint8_t{17}})
+    for (uint8_t direction : {uint8_t{0}, uint8_t{1}}) {
+        Fixed event{};
+        event.interface_index = adapter.number;
+        event.direction = direction;
+        event.protocol = proto;
+        event.payload_layer = 3;
+        event.local_port = 41000;
+        event.remote_port = 12345;
+        if constexpr (!ndis) event.process_id = GetCurrentProcessId();
+        const auto local = Ip(sizeof(event.local_ip) == 4 ? L"192.0.2.10" : L"2001:db8:1::10");
+        const auto remote = Ip(sizeof(event.remote_ip) == 4 ? L"198.51.100.20" : L"2001:db8::20");
+        const auto outside = Ip(sizeof(event.remote_ip) == 4 ? L"203.0.113.20" : L"2001:db9::20");
+        std::copy_n(local.b, sizeof(event.local_ip), event.local_ip);
+        std::copy_n(remote.b, sizeof(event.remote_ip), event.remote_ip);
+        const auto receive = [&](bool blocked) {
+            ++id;
+            if constexpr (ndis) {
+                event.id = id;
+                ingest->HandleNdis(event, nullptr, 0);
+                Check(ndisVerdicts.size() == id && ndisVerdicts.back().first == id &&
+                      ndisVerdicts.back().second == (blocked
+                        ? firewallxndisfilter::Client::Verdict::Block
+                        : firewallxndisfilter::Client::Verdict::PermanentAccept) && sentVerdicts.empty(),
+                      "NDIS IP blacklist returned a wrong verdict or used the host transport");
+            } else {
+                event.external_connection_id = id;
+                IngestOptimization::Receive(*ingest, event, {});
+                Check(sentVerdicts.size() == id && sentVerdicts.back() == std::pair{id, blocked
+                        ? pmkext::Verdict::Block : pmkext::Verdict::PermanentAccept} && ndisVerdicts.empty(),
+                      "host IP blacklist returned a wrong verdict or used the NDIS transport");
+            }
+        };
+        const bool policyBlock = policy == FirewallPolicy::BlockAll;
+        Check(IpBlacklist::SetEnabled(false), "cannot disable IP blacklist for cache warmup");
+        receive(policyBlock);
+        receive(policyBlock);
+        Check(IpBlacklist::SetEnabled(true), "cannot enable IP blacklist over an allow cache");
+        IpBlacklistMatchProbe::calls = 0;
+        IngestWorkProbe::beforePolicyMatch = IpBlacklistMatchProbe::Match;
+        receive(true);
+        IngestWorkProbe::beforePolicyMatch = nullptr;
+        Check(IpBlacklistMatchProbe::calls == 0,
+              "IP blacklist did not run before interface rules and policy matching");
+        std::copy_n(outside.b, sizeof(event.remote_ip), event.remote_ip);
+        receive(policyBlock);
+        std::copy_n(remote.b, sizeof(event.remote_ip), event.remote_ip);
+        Check(IpBlacklist::SetEnabled(false), "cannot disable IP blacklist after a block");
+        receive(policyBlock);
+    }
+    Check(ingest->waiting() == 0 && ingest->calls() == ingest->answered(),
+          "IP blacklist lost a driver verdict obligation");
+    Check(driverCacheClears == hostClears && ndisDriverCacheClears == guestClears,
+          "IP blacklist flag unexpectedly cleared driver caches");
+    ingest->EndDriverSession(session.End());
+    if constexpr (ndis) ndisCaptureSession = nullptr;
+    else captureSession = nullptr;
+}
+
+void TestIpBlacklistPending() {
+    for (TrafficSource source : {TrafficSource::Host, TrafficSource::Ndis})
+    for (bool once : {false, true}) {
+        Check(IpBlacklist::SetEnabled(false), "cannot disable IP blacklist before parking");
+        RuleStore rules;
+        auto ingest = IngestTestAccess::Create(source);
+        ingest->Attach(&rules, nullptr);
+        DriverVerdictSession session;
+        if (source == TrafficSource::Ndis) ndisCaptureSession = &session;
+        else captureSession = &session;
+        sentVerdicts.clear();
+        ndisVerdicts.clear();
+        ingest->BeginDriverSession(session.Begin());
+        AskRequest request = Request(L"C:\\Apps\\ip-blacklist-pending.exe", Proto::Udp, 12345);
+        request.key.source = source;
+        AskRequestId pending = IngestTestAccess::Park(*ingest, session, request, {1});
+        pending.source = source;
+        Check(IpBlacklist::SetEnabled(true), "cannot enable IP blacklist for pending traffic");
+        if (once) Check(ingest->AnswerOnce(pending, RuleAction::Allow), "cannot answer IP blacklist pending");
+        else Check(ingest->FlushVerdicts() == 1, "IP blacklist did not settle pending without a rule");
+        if (source == TrafficSource::Ndis)
+            Check(ndisVerdicts.size() == 1 && ndisVerdicts.front().second ==
+                    firewallxndisfilter::Client::Verdict::Block && sentVerdicts.empty(),
+                  "pending NDIS traffic bypassed the IP blacklist");
+        else Check(sentVerdicts.size() == 1 && sentVerdicts.front().second == pmkext::Verdict::Block &&
+                   ndisVerdicts.empty(), "one-shot or pending host traffic bypassed the IP blacklist");
+        Check(!ingest->IsPending(pending) && ingest->waiting() == 0,
+              "IP blacklist left a settled request in pending");
+        ingest->EndDriverSession(session.End());
+        captureSession = nullptr;
+        ndisCaptureSession = nullptr;
+    }
+}
+
+void TestServiceIpBlacklist() {
+    BlacklistFileGuard file(true);
+    file.Write("198.51.100.0/24\n2001:db8::/64\n");
+    Check(IpBlacklist::SetEnabled(false) && Settings::SetBool(Settings::Key::kIpBlacklistEnabled, true),
+          "cannot simulate an IP blacklist setting saved by another process");
+    const FirewallPolicy savedPolicy = FirewallPolicySetting::Load();
+    Check(FirewallPolicySetting::Save(FirewallPolicy::AllowAll), "cannot save service IP test policy");
+    RuleStore rules;
+    auto host = IngestTestAccess::Create();
+    host->Attach(&rules, nullptr, IngestMode::Service, FirewallPolicy::AllowAll);
+    Check(IpBlacklist::Enabled() && IpBlacklist::IsBlocked(Ip(L"198.51.100.20")) &&
+          IpBlacklist::IsBlocked(Ip(L"2001:db8::20")),
+          "standalone service did not load the enabled IP blacklist without GUI");
+    Ingest& guest = Ingest::ForSource(TrafficSource::Ndis);
+    IngestTestAccess::ResetSessionState(guest);
+    DriverVerdictSession hostSession, guestSession;
+    captureSession = &hostSession;
+    ndisCaptureSession = &guestSession;
+    sentVerdicts.clear();
+    ndisVerdicts.clear();
+    host->BeginDriverSession(hostSession.Begin());
+    guest.BeginDriverSession(guestSession.Begin());
+    auto hostEvent = IngestOptimization::Event<pmkext::ConnectionFixedV4>(12345, 17);
+    auto guestEvent = NdisEvent();
+    guestEvent.remote_port = 12345;
+    uint64_t id = 0;
+    const auto receive = [&](bool blocked) {
+        hostEvent.external_connection_id = guestEvent.id = ++id;
+        host->HandleV4(hostEvent, nullptr, 0);
+        guest.HandleNdis(guestEvent, nullptr, 0);
+        Check(sentVerdicts.size() == id && ndisVerdicts.size() == id &&
+              sentVerdicts.back().second == (blocked ? pmkext::Verdict::Block : pmkext::Verdict::PermanentAccept) &&
+              ndisVerdicts.back().second == (blocked ? firewallxndisfilter::Client::Verdict::Block
+                                                   : firewallxndisfilter::Client::Verdict::PermanentAccept),
+              "standalone service returned a wrong IP blacklist verdict for a driver");
+    };
+    receive(true);
+    Check(Settings::SetBool(Settings::Key::kIpBlacklistEnabled, false) &&
+          host->ReloadServiceRules(L":memory:") && !IpBlacklist::Enabled(),
+          "service retained the IP blacklist flag after GUI disconnect");
+    receive(false);
+    file.Write("203.0.113.0/24\n2001:db9::/64\n");
+    Check(Settings::SetBool(Settings::Key::kIpBlacklistEnabled, true) &&
+          host->ReloadServiceRules(L":memory:") && IpBlacklist::Enabled(),
+          "service did not reload the IP blacklist after GUI disconnect");
+    receive(false);
+    const auto remote = Ip(L"203.0.113.20");
+    std::copy_n(remote.b, sizeof(hostEvent.remote_ip), hostEvent.remote_ip);
+    std::copy_n(remote.b, sizeof(guestEvent.remote_ip), guestEvent.remote_ip);
+    receive(true);
+    Check(std::filesystem::remove(file.path) && host->ReloadServiceRules(L":memory:"),
+          "missing IP blacklist prevented service handoff");
+    receive(false);
+    host->EndDriverSession(hostSession.End());
+    guest.EndDriverSession(guestSession.End());
+    captureSession = nullptr;
+    ndisCaptureSession = nullptr;
+    Check(FirewallPolicySetting::Save(savedPolicy), "cannot restore policy after service IP tests");
+}
+
+void TestIpBlacklist() {
+    TestIpBlacklistFiles();
+    BlacklistFileGuard file(true);
+    file.Write("198.51.100.0/25\n198.51.100.128/25\n2001:db8::/64\n");
+    Check(IpBlacklist::Reload() == ERROR_SUCCESS, "cannot load IP blacklist event fixture");
+    for (IngestMode mode : {IngestMode::Desktop, IngestMode::Service})
+    for (FirewallPolicy policy : {FirewallPolicy::BlockAll, FirewallPolicy::Block,
+            FirewallPolicy::Learning, FirewallPolicy::Allow, FirewallPolicy::AllowAll}) {
+        TestIpBlacklistDriver<pmkext::ConnectionFixedV4>(mode, policy);
+        TestIpBlacklistDriver<pmkext::ConnectionFixedV6>(mode, policy);
+        TestIpBlacklistDriver<firewallxndisfilter::Client::ConnectionV4>(mode, policy);
+        TestIpBlacklistDriver<firewallxndisfilter::Client::ConnectionV6>(mode, policy);
+    }
+    TestIpBlacklistPending();
+    TestServiceIpBlacklist();
+    FlowStore::Instance().Enable(true);
+    FlowStore::Instance().Reset();
 }
 
 } // безымянное пространство имён

@@ -432,6 +432,11 @@ public:
     // но не привязка к приложению/интерфейсу.
     static bool MatchesRuleConditions(const Rule& rule, const MatchQuery& q);
 
+    // Общий поиск по адресам. prepared=true — отсортированные непересекающиеся
+    // IP/CIDR (как после AddressImport); пустой список означает любой адрес.
+    static bool MatchAddrs(const std::vector<AddrItem>& v, const IpAddr& a,
+                           bool prepared);
+
     // Для списка соединений: копирует только поля, которые действительно
     // отображаются, без строк и векторов условий полного Rule. Monitor передаёт
     // includeName=false и получает имя лениво лишь для раскрытой строки.
@@ -548,8 +553,6 @@ private:
     // В хранилище обычные IP/CIDR упорядочены и не пересекаются, макросы
     // и GeoIP идут в конце того же вектора. Заготовки проверяются перебором.
     static void PrepareAddrs(std::vector<AddrItem>& v);
-    static bool MatchAddrs(const std::vector<AddrItem>& v, const IpAddr& a,
-                           bool prepared);
     static bool MatchPorts(const std::vector<PortItem>& v, uint16_t p);
     static bool MatchIcmp(const std::vector<IcmpTypeItem>& v, int type, int code);
     // hosted — сервисы, которые обслуживает процесс

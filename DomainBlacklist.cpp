@@ -1,4 +1,5 @@
 #include "DomainBlacklist.h"
+#include "AddressImport.h"
 #include "Settings.h"
 #include <algorithm>
 #include <atomic>
@@ -7,7 +8,6 @@
 #include <shared_mutex>
 #include <winnls.h>
 
-namespace DomainBlacklist {
 namespace {
 
 // ASCII обрабатывается без системного преобразования и выделения памяти.
@@ -46,20 +46,8 @@ size_t Normalize(std::wstring_view domain, std::array<wchar_t, 256>& out) {
 
 enum class Encoding { Utf8, Utf8Bom, Utf16Le, Utf16Be };
 
-struct Runtime {
-    std::shared_mutex mutex;
-    Index index;
-    Encoding encoding = Encoding::Utf8;
-    std::atomic<bool> enabled{ Settings::GetBool(Settings::Key::kDomainBlacklistEnabled, false) };
-};
-
-Runtime& State() {
-    static Runtime state;
-    return state;
-}
-
-DWORD ReadText(std::wstring& text, Encoding& encoding) {
-    const HANDLE file = CreateFileW(Path().c_str(), GENERIC_READ,
+DWORD ReadText(const std::wstring& path, std::wstring& text, Encoding& encoding) {
+    const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
         FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) {
@@ -118,7 +106,7 @@ DWORD ReadText(std::wstring& text, Encoding& encoding) {
     return ERROR_SUCCESS;
 }
 
-DWORD WriteText(std::wstring_view text, Encoding encoding) {
+DWORD WriteText(const std::wstring& path, std::wstring_view text, Encoding encoding) {
     if (text.size() > static_cast<size_t>(INT_MAX)) return ERROR_FILE_TOO_LARGE;
     std::string bytes;
     if (encoding == Encoding::Utf16Le || encoding == Encoding::Utf16Be) {
@@ -158,13 +146,31 @@ DWORD WriteText(std::wstring_view text, Encoding encoding) {
         if (error == ERROR_SUCCESS && !FlushFileBuffers(file)) error = GetLastError();
         CloseHandle(file);
     }
-    if (error == ERROR_SUCCESS && !MoveFileExW(temporary, Path().c_str(),
+    if (error == ERROR_SUCCESS && !MoveFileExW(temporary, path.c_str(),
             MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) error = GetLastError();
     if (error != ERROR_SUCCESS) DeleteFileW(temporary);
     return error;
 }
 
 } // безымянное пространство имён
+
+namespace DomainBlacklist {
+namespace {
+
+struct Runtime {
+    std::shared_mutex mutex;
+    Index index;
+    Encoding encoding = Encoding::Utf8;
+    std::atomic<bool> enabled{ Settings::GetBool(Settings::Key::kDomainBlacklistEnabled, false) };
+};
+
+Runtime& State() {
+    static Runtime state;
+    return state;
+}
+
+} // безымянное пространство имён
+
 bool Index::Parse(std::wstring_view text, size_t& invalidLine) {
     Index next;
     invalidLine = 0;
@@ -236,7 +242,7 @@ DWORD Reload(std::wstring& text, size_t& invalidLine) {
     invalidLine = 0;
     std::wstring loaded;
     Encoding encoding;
-    const DWORD error = ReadText(loaded, encoding);
+    const DWORD error = ReadText(Path(), loaded, encoding);
     if (error != ERROR_SUCCESS) return error;
     Index next;
     // Даже ошибочный список нужен редактору, чтобы пользователь мог его исправить.
@@ -257,7 +263,7 @@ DWORD Save(std::wstring_view text, size_t& invalidLine) {
         std::shared_lock lock(state.mutex);
         encoding = state.encoding;
     }
-    const DWORD error = WriteText(text, encoding);
+    const DWORD error = WriteText(Path(), text, encoding);
     if (error == ERROR_SUCCESS) {
         std::unique_lock lock(state.mutex);
         state.index = std::move(next);
@@ -266,3 +272,100 @@ DWORD Save(std::wstring_view text, size_t& invalidLine) {
 }
 
 } // пространство имён DomainBlacklist
+
+namespace IpBlacklist {
+namespace {
+
+struct Index {
+    std::vector<AddrItem> ipv4, ipv6;
+
+    explicit Index(std::vector<AddrItem> items = {}) {
+        // Парсер уже объединил пересечения и соседние подсети и упорядочил семьи.
+        const auto first6 = std::partition_point(items.begin(), items.end(),
+            [](const AddrItem& item) { return item.addr.family == AF_INET; });
+        ipv6.assign(first6, items.end());
+        items.erase(first6, items.end());
+        items.shrink_to_fit();
+        ipv4 = std::move(items);
+    }
+
+    bool Contains(const IpAddr& address) const {
+        if (address.family != AF_INET && address.family != AF_INET6) return false;
+        const auto& items = address.family == AF_INET6 ? ipv6 : ipv4;
+        return !items.empty() && RuleStore::MatchAddrs(items, address, true);
+    }
+};
+
+struct Runtime {
+    std::shared_mutex mutex;
+    Index index;
+    Encoding encoding = Encoding::Utf8;
+    std::atomic<bool> enabled{ Settings::GetBool(Settings::Key::kIpBlacklistEnabled, false) };
+};
+
+Runtime& State() {
+    static Runtime state;
+    return state;
+}
+
+} // безымянное пространство имён
+
+std::wstring Path() { return ModuleDirFile(L"blacklist_ip.txt"); }
+
+bool Enabled() { return State().enabled.load(std::memory_order_relaxed); }
+
+bool SetEnabled(bool enabled) {
+    if (!Settings::SetBool(Settings::Key::kIpBlacklistEnabled, enabled)) return false;
+    State().enabled.store(enabled, std::memory_order_relaxed);
+    return true;
+}
+
+bool IsBlocked(const IpAddr& address) {
+    auto& state = State();
+    if (!state.enabled.load(std::memory_order_relaxed)) return false;
+    std::shared_lock lock(state.mutex);
+    return state.index.Contains(address);
+}
+
+DWORD Reload(std::wstring* text) {
+    auto& state = State();
+    state.enabled.store(Settings::GetBool(Settings::Key::kIpBlacklistEnabled, false),
+                        std::memory_order_relaxed);
+    std::vector<AddrItem> items;
+    Encoding encoding = Encoding::Utf8;
+    std::wstring loaded;
+    if (text) {
+        const DWORD error = ReadText(Path(), loaded, encoding);
+        if (error != ERROR_SUCCESS) return error;
+        items = AddressImport::Parse(WideToUtf8(loaded));
+    } else {
+        const DWORD error = AddressImport::LoadFile(Path(), items);
+        if (error != ERROR_SUCCESS && error != ERROR_FILE_NOT_FOUND) return error;
+    }
+    Index next(std::move(items));
+    {
+        std::unique_lock lock(state.mutex);
+        state.index = std::move(next);
+        if (text) state.encoding = encoding;
+    }
+    if (text) *text = std::move(loaded);
+    return ERROR_SUCCESS;
+}
+
+DWORD Save(const std::wstring& text) {
+    Index next(AddressImport::Parse(WideToUtf8(text)));
+    auto& state = State();
+    Encoding encoding;
+    {
+        std::shared_lock lock(state.mutex);
+        encoding = state.encoding;
+    }
+    const DWORD error = WriteText(Path(), text, encoding);
+    if (error == ERROR_SUCCESS) {
+        std::unique_lock lock(state.mutex);
+        state.index = std::move(next);
+    }
+    return error;
+}
+
+} // пространство имён IpBlacklist

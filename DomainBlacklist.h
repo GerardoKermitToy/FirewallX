@@ -35,3 +35,18 @@ DWORD Reload(std::wstring& text, size_t& invalidLine);
 DWORD Save(std::wstring_view text, size_t& invalidLine);
 
 } // пространство имён DomainBlacklist
+
+namespace IpBlacklist {
+
+std::wstring Path();
+bool Enabled();
+bool SetEnabled(bool enabled);
+bool IsBlocked(const IpAddr& address);
+
+// Использует AddressImport и отдельные агрегированные индексы IPv4/IPv6.
+// Без text файл читается без выделения памяти под текст редактора.
+// Отсутствующий файл означает пустой список; ошибка сохраняет прежний индекс.
+DWORD Reload(std::wstring* text = nullptr);
+DWORD Save(const std::wstring& text);
+
+} // пространство имён IpBlacklist

@@ -104,7 +104,7 @@ struct Probe {
             Check(systemBackground && buttonStyle == CDRF_DODEFAULT,
                   "settings close button has custom accent styling");
             HWND tabs = GetDlgItem(settings, 600);
-            Check(TabCtrl_GetItemCount(tabs) == 4, "blacklist or interface tab missing");
+            Check(TabCtrl_GetItemCount(tabs) == 5, "IP blacklist or interface tab missing");
             const std::wstring autoText = LoadStringRes(IDS_SETTINGS_AUTO_CREATE_RULES);
             HWND autoLabel = FindWindowExW(settings, nullptr, L"Static", autoText.c_str());
             Check(autoLabel && IsWindowVisible(autoLabel), "automatic rule setting is missing");
@@ -154,8 +154,46 @@ struct Probe {
             Check(editor && IsWindowVisible(editor) &&
                   (GetWindowLongPtrW(editor, GWL_STYLE) & ES_MULTILINE),
                   "blacklist editor is missing or single-line");
+            TabCtrl_SetCurSel(tabs, 4);
+            SendMessageW(settings, WM_NOTIFY, 600, reinterpret_cast<LPARAM>(&changed));
+            HWND ipLabel = FindWindowExW(settings, nullptr, L"Static",
+                LoadStringRes(IDS_IP_BLACKLIST_ENABLE).c_str());
+            Check(ipLabel && IsWindowVisible(ipLabel) && !IsWindowVisible(blacklistLabel) &&
+                  !IsWindowVisible(editor), "IP blacklist tab overlaps the domain blacklist");
+            const int ipLabelId = GetDlgCtrlID(ipLabel);
+            HWND ipCheck = GetDlgItem(settings, ipLabelId - 1);
+            HWND ipEditor = GetDlgItem(settings, ipLabelId + 3);
+            HWND ipSave = GetDlgItem(settings, ipLabelId + 4);
+            HWND ipReload = GetDlgItem(settings, ipLabelId + 5);
+            Check(IsWindowVisible(ipEditor) && IsWindowVisible(ipSave) && IsWindowVisible(ipReload) &&
+                  (GetWindowLongPtrW(ipEditor, GWL_STYLE) & ES_MULTILINE) &&
+                  Text(GetDlgItem(settings, ipLabelId + 2)).find(L"blacklist_ip.txt") != std::wstring::npos,
+                  "IP blacklist editor or file path is missing");
+            const bool ipEnabled = IpBlacklist::Enabled();
+            const size_t beforeIpChanges = changes;
+            Check((SendMessageW(ipCheck, BM_GETCHECK, 0, 0) == BST_CHECKED) == ipEnabled,
+                  "IP blacklist checkbox does not reflect its saved state");
+            SendMessageW(ipCheck, BM_CLICK, 0, 0);
+            Check(IpBlacklist::Enabled() != ipEnabled &&
+                  Settings::GetBool(Settings::Key::kIpBlacklistEnabled, ipEnabled) != ipEnabled,
+                  "IP blacklist checkbox did not apply its state");
+            SendMessageW(ipCheck, BM_CLICK, 0, 0);
+            Check(IpBlacklist::Enabled() == ipEnabled && changes == beforeIpChanges + 2,
+                  "IP blacklist toggle did not restore its state or notify pending processing");
+            changes = beforeIpChanges;
+            const std::wstring originalIpText = Text(ipEditor);
+            // WM_SETTEXT многострочного EDIT не посылает EN_CHANGE; заменяем
+            // выделение так же, как при обычном редактировании пользователем.
+            SendMessageW(ipEditor, EM_SETSEL, 0, -1);
+            SendMessageW(ipEditor, EM_REPLACESEL, TRUE,
+                         reinterpret_cast<LPARAM>(L"198.51.100.0/24\r\n2001:db8::/64"));
+            Check(IsWindowEnabled(ipSave), "editing the IP blacklist did not enable Save");
+            SetWindowTextW(ipEditor, originalIpText.c_str());
             TabCtrl_SetCurSel(tabs, inheritanceOnly ? 1 : 2);
             SendMessageW(settings, WM_NOTIFY, 600, reinterpret_cast<LPARAM>(&changed));
+            Check(!IsWindowVisible(ipLabel) && !IsWindowVisible(ipCheck) &&
+                  !IsWindowVisible(ipEditor) && !IsWindowVisible(ipSave) && !IsWindowVisible(ipReload),
+                  "IP blacklist controls remained visible on another tab");
             Check(!IsWindowVisible(blacklistLabel) && !IsWindowVisible(blacklistCheck) &&
                   !IsWindowVisible(editor) && !IsWindowVisible(save) && !IsWindowVisible(reload),
                   "blacklist controls remained visible on another tab");

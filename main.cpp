@@ -1366,6 +1366,12 @@ LRESULT App::WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 : LoadStringResFmt(IDS_BLACKLIST_READ_ERROR, static_cast<unsigned>(blacklistStatus))) + L"; ";
         }
 
+        const DWORD ipBlacklistStatus = IpBlacklist::Reload();
+        if (ipBlacklistStatus != ERROR_SUCCESS) {
+            warn_ += LoadStringResFmt(IDS_IP_BLACKLIST_READ_ERROR,
+                static_cast<unsigned>(ipBlacklistStatus)) + L"; ";
+        }
+
         // приём событий из чужого потока: правила уже загружены
         Ingest::Instance().Attach(&rules_, h, IngestMode::Desktop, policy_);
         ingestMsg_ = Ingest::Instance().Message();

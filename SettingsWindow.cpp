@@ -44,7 +44,9 @@ protected:
         IDC_CONNECTION_FONT_LABEL, IDC_CONNECTION_FONT_VALUE,
         IDC_CONNECTION_FONT_CHOOSE, IDC_CONNECTION_FONT_RESET,
         IDC_BLACKLIST_ENABLE, IDC_BLACKLIST_ENABLE_LABEL, IDC_BLACKLIST_NOTE,
-        IDC_BLACKLIST_FILE, IDC_BLACKLIST_TEXT, IDC_BLACKLIST_SAVE, IDC_BLACKLIST_RELOAD
+        IDC_BLACKLIST_FILE, IDC_BLACKLIST_TEXT, IDC_BLACKLIST_SAVE, IDC_BLACKLIST_RELOAD,
+        IDC_IP_BLACKLIST_ENABLE, IDC_IP_BLACKLIST_ENABLE_LABEL, IDC_IP_BLACKLIST_NOTE,
+        IDC_IP_BLACKLIST_FILE, IDC_IP_BLACKLIST_TEXT, IDC_IP_BLACKLIST_SAVE, IDC_IP_BLACKLIST_RELOAD
     };
 
     void OnInit() override {
@@ -76,6 +78,9 @@ protected:
             std::wstring blacklist = LoadStringRes(IDS_SETTINGS_TAB_BLACKLIST);
             item.pszText = blacklist.data();
             TabCtrl_InsertItem(tabs_, 3, &item);
+            std::wstring ipBlacklist = LoadStringRes(IDS_SETTINGS_TAB_IP_BLACKLIST);
+            item.pszText = ipBlacklist.data();
+            TabCtrl_InsertItem(tabs_, 4, &item);
         }
 
         RECT content{ 0, 0, w, tabH };
@@ -303,40 +308,45 @@ protected:
         by += m.btnH() + m.gapS();
         Button(LoadStringRes(IDS_BTN_CLEANUP), bx, by, btnW, m.btnH(), IDC_CLEANUP);
 
-        const int blacklistY = cy + m.gap();
-        Add(L"BUTTON", L"", WS_TABSTOP | BS_AUTOCHECKBOX, 0,
-            netEventsX, blacklistY, m.checkH(), m.checkH(), IDC_BLACKLIST_ENABLE);
-        Label(LoadStringRes(IDS_BLACKLIST_ENABLE), netEventsLabelX,
-              blacklistY + std::max(0, (m.checkH() - m.labelH()) / 2),
-              netEventsLabelW, m.labelH(), IDC_BLACKLIST_ENABLE_LABEL, SS_NOTIFY);
-        SetChecked(IDC_BLACKLIST_ENABLE, DomainBlacklist::Enabled());
-        const std::wstring blacklistNote = LoadStringRes(IDS_BLACKLIST_NOTE);
-        const int noteY = blacklistY + m.checkH() + m.gap();
-        const int noteH = TextHeight(blacklistNote, netEventsW);
-        Note(blacklistNote, netEventsX, noteY, netEventsW, noteH, IDC_BLACKLIST_NOTE);
-        const int pathY = noteY + noteH + m.gap();
-        Note(LoadStringResFmt(IDS_BLACKLIST_FILE_FMT, DomainBlacklist::Path().c_str()),
-             netEventsX, pathY, netEventsW, m.labelH(), IDC_BLACKLIST_FILE);
-        AddToolTip(Item(IDC_BLACKLIST_FILE), DomainBlacklist::Path());
-        const int editorY = pathY + m.labelH() + m.gapS();
-        const int saveY = cy + ch - m.gap() - m.btnH();
-        HWND blacklistEdit = Add(L"EDIT", L"",
-            WS_TABSTOP | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE |
-            ES_AUTOVSCROLL | ES_AUTOHSCROLL | ES_WANTRETURN,
-            WS_EX_NOINHERITLAYOUT, netEventsX, editorY,
-            netEventsW, std::max(m.editH(), saveY - m.gap() - editorY), IDC_BLACKLIST_TEXT);
-        Ui::KeepLeftToRight(blacklistEdit);
-        StyleField(blacklistEdit);
-        SendMessageW(blacklistEdit, EM_SETLIMITTEXT, INT_MAX - 1, 0);
-        Button(LoadStringRes(IDS_BLACKLIST_RELOAD), netEventsX, saveY,
-               2 * m.btnW(), m.btnH(), IDC_BLACKLIST_RELOAD);
-        Button(LoadStringRes(IDS_BLACKLIST_SAVE), netEventsX + netEventsW - 2 * m.btnW(),
-               saveY, 2 * m.btnW(), m.btnH(), IDC_BLACKLIST_SAVE);
-        Enable(IDC_BLACKLIST_SAVE, false);
+        // Обе вкладки используют одинаковые редакторы, не меняя остальные настройки.
+        for (bool ip : {false, true}) {
+            const int offset = ip ? IDC_IP_BLACKLIST_ENABLE - IDC_BLACKLIST_ENABLE : 0;
+            const std::wstring blacklistPath = ip ? IpBlacklist::Path() : DomainBlacklist::Path();
+            const int blacklistY = cy + m.gap();
+            Add(L"BUTTON", L"", WS_TABSTOP | BS_AUTOCHECKBOX, 0,
+                netEventsX, blacklistY, m.checkH(), m.checkH(), IDC_BLACKLIST_ENABLE + offset);
+            Label(LoadStringRes(ip ? IDS_IP_BLACKLIST_ENABLE : IDS_BLACKLIST_ENABLE), netEventsLabelX,
+                  blacklistY + std::max(0, (m.checkH() - m.labelH()) / 2),
+                  netEventsLabelW, m.labelH(), IDC_BLACKLIST_ENABLE_LABEL + offset, SS_NOTIFY);
+            SetChecked(IDC_BLACKLIST_ENABLE + offset, (ip ? IpBlacklist::Enabled() : DomainBlacklist::Enabled()));
+            const std::wstring blacklistNote = LoadStringRes(ip ? IDS_IP_BLACKLIST_NOTE : IDS_BLACKLIST_NOTE);
+            const int noteY = blacklistY + m.checkH() + m.gap();
+            const int noteH = TextHeight(blacklistNote, netEventsW);
+            Note(blacklistNote, netEventsX, noteY, netEventsW, noteH, IDC_BLACKLIST_NOTE + offset);
+            const int pathY = noteY + noteH + m.gap();
+            Note(LoadStringResFmt(IDS_BLACKLIST_FILE_FMT, blacklistPath.c_str()),
+                 netEventsX, pathY, netEventsW, m.labelH(), IDC_BLACKLIST_FILE + offset);
+            AddToolTip(Item(IDC_BLACKLIST_FILE + offset), blacklistPath);
+            const int editorY = pathY + m.labelH() + m.gapS();
+            const int saveY = cy + ch - m.gap() - m.btnH();
+            HWND blacklistEdit = Add(L"EDIT", L"",
+                WS_TABSTOP | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE |
+                ES_AUTOVSCROLL | ES_AUTOHSCROLL | ES_WANTRETURN,
+                WS_EX_NOINHERITLAYOUT, netEventsX, editorY,
+                netEventsW, std::max(m.editH(), saveY - m.gap() - editorY), IDC_BLACKLIST_TEXT + offset);
+            Ui::KeepLeftToRight(blacklistEdit);
+            StyleField(blacklistEdit);
+            SendMessageW(blacklistEdit, EM_SETLIMITTEXT, INT_MAX - 1, 0);
+            Button(LoadStringRes(IDS_BLACKLIST_RELOAD), netEventsX, saveY,
+                   2 * m.btnW(), m.btnH(), IDC_BLACKLIST_RELOAD + offset);
+            Button(LoadStringRes(IDS_BLACKLIST_SAVE), netEventsX + netEventsW - 2 * m.btnW(),
+                   saveY, 2 * m.btnW(), m.btnH(), IDC_BLACKLIST_SAVE + offset);
+            Enable(IDC_BLACKLIST_SAVE + offset, false);
+        }
 
         const int countY = listY + listH + m.gapS();
         Label(L"", cx, countY, cw, m.labelH(), IDC_COUNT);
-        for (int id = IDC_FILTER_LABEL; id <= IDC_BLACKLIST_RELOAD; ++id) {
+        for (int id = IDC_FILTER_LABEL; id <= IDC_IP_BLACKLIST_RELOAD; ++id) {
             HWND control = Item(id);
             wchar_t cls[32]{};
             GetClassNameW(control, cls, static_cast<int>(std::size(cls)));
@@ -363,39 +373,47 @@ protected:
     }
 
     bool OnCommand(int id, int code) override {
-        if (id == IDC_BLACKLIST_ENABLE_LABEL && code == STN_CLICKED) {
-            SendMessageW(Item(IDC_BLACKLIST_ENABLE), BM_CLICK, 0, 0);
+        const bool ipBlacklist = id >= IDC_IP_BLACKLIST_ENABLE && id <= IDC_IP_BLACKLIST_RELOAD;
+        const int offset = ipBlacklist ? IDC_IP_BLACKLIST_ENABLE - IDC_BLACKLIST_ENABLE : 0;
+        const int blacklistId = id - offset;
+        if (blacklistId == IDC_BLACKLIST_ENABLE_LABEL && code == STN_CLICKED) {
+            SendMessageW(Item(IDC_BLACKLIST_ENABLE + offset), BM_CLICK, 0, 0);
             return true;
         }
-        if (id == IDC_BLACKLIST_ENABLE && code == BN_CLICKED) {
-            const bool wanted = Checked(IDC_BLACKLIST_ENABLE);
-            if (!DomainBlacklist::SetEnabled(wanted)) {
-                SetChecked(IDC_BLACKLIST_ENABLE, !wanted);
+        if (blacklistId == IDC_BLACKLIST_ENABLE && code == BN_CLICKED) {
+            const bool wanted = Checked(IDC_BLACKLIST_ENABLE + offset);
+            if (!(ipBlacklist ? IpBlacklist::SetEnabled(wanted) : DomainBlacklist::SetEnabled(wanted))) {
+                SetChecked(IDC_BLACKLIST_ENABLE + offset, !wanted);
                 const std::wstring message = LoadStringResFmt(
                     IDS_BLACKLIST_SETTING_ERROR, Settings::lastError().c_str());
                 Ui::ShowMessage(hwnd(), message.c_str(), LoadStringRes(IDS_SETTINGS_TITLE).c_str(),
                                 MB_ICONWARNING | MB_OK);
             } else {
-                changed = true;
+                if (ipBlacklist) StoreChanged();
+                else changed = true;
             }
             return true;
         }
-        if (id == IDC_BLACKLIST_TEXT && code == EN_CHANGE) {
-            Enable(IDC_BLACKLIST_SAVE, true);
+        if (blacklistId == IDC_BLACKLIST_TEXT && code == EN_CHANGE) {
+            Enable(IDC_BLACKLIST_SAVE + offset, true);
             return true;
         }
-        if (id == IDC_BLACKLIST_SAVE && code == BN_CLICKED) {
+        if (blacklistId == IDC_BLACKLIST_SAVE && code == BN_CLICKED) {
             size_t invalidLine = 0;
-            const DWORD error = DomainBlacklist::Save(Text(IDC_BLACKLIST_TEXT), invalidLine);
-            if (error != ERROR_SUCCESS) BlacklistError(error, invalidLine, IDS_BLACKLIST_SAVE_ERROR);
+            const DWORD error = ipBlacklist
+                ? IpBlacklist::Save(Text(IDC_BLACKLIST_TEXT + offset))
+                : DomainBlacklist::Save(Text(IDC_BLACKLIST_TEXT + offset), invalidLine);
+            if (error != ERROR_SUCCESS) BlacklistError(error, invalidLine,
+                ipBlacklist ? IDS_IP_BLACKLIST_SAVE_ERROR : IDS_BLACKLIST_SAVE_ERROR);
             else {
-                Enable(IDC_BLACKLIST_SAVE, false);
-                changed = true;
+                Enable(IDC_BLACKLIST_SAVE + offset, false);
+                if (ipBlacklist) StoreChanged();
+                else changed = true;
             }
             return true;
         }
-        if (id == IDC_BLACKLIST_RELOAD && code == BN_CLICKED) {
-            LoadBlacklist();
+        if (blacklistId == IDC_BLACKLIST_RELOAD && code == BN_CLICKED) {
+            if (LoadBlacklist(ipBlacklist) && ipBlacklist) StoreChanged();
             return true;
         }
 
@@ -815,7 +833,7 @@ private:
     std::vector<AppEntry> shown_;
     HWND tooltip_ = nullptr;
     std::deque<std::wstring> tooltipTexts_;
-    bool blacklistLoaded_ = false;
+    bool blacklistLoaded_[2]{};
 
     void BlacklistError(DWORD error, size_t invalidLine, UINT messageId) {
         const std::wstring message = invalidLine
@@ -825,10 +843,11 @@ private:
                         MB_ICONWARNING | MB_OK);
     }
 
-    void LoadBlacklist() {
+    bool LoadBlacklist(bool ip = false) {
         std::wstring text;
         size_t invalidLine = 0;
-        const DWORD error = DomainBlacklist::Reload(text, invalidLine);
+        const int offset = ip ? IDC_IP_BLACKLIST_ENABLE - IDC_BLACKLIST_ENABLE : 0;
+        const DWORD error = ip ? IpBlacklist::Reload(&text) : DomainBlacklist::Reload(text, invalidLine);
         if (error == ERROR_SUCCESS || invalidLine) {
             // Стандартный EDIT Windows требует CRLF для отображения переноса.
             std::wstring editText;
@@ -837,11 +856,13 @@ private:
                 if (text[i] == L'\n' && (i == 0 || text[i - 1] != L'\r')) editText += L'\r';
                 editText += text[i];
             }
-            SetText(IDC_BLACKLIST_TEXT, editText);
-            Enable(IDC_BLACKLIST_SAVE, invalidLine != 0);
-            blacklistLoaded_ = true;
+            SetText(IDC_BLACKLIST_TEXT + offset, editText);
+            Enable(IDC_BLACKLIST_SAVE + offset, invalidLine != 0);
+            blacklistLoaded_[ip] = true;
         }
-        if (error != ERROR_SUCCESS) BlacklistError(error, invalidLine, IDS_BLACKLIST_READ_ERROR);
+        if (error != ERROR_SUCCESS) BlacklistError(error, invalidLine,
+            ip ? IDS_IP_BLACKLIST_READ_ERROR : IDS_BLACKLIST_READ_ERROR);
+        return error == ERROR_SUCCESS;
     }
 
     void AddToolTip(HWND item, const std::wstring& text) {
@@ -970,7 +991,11 @@ private:
         for (int id = IDC_BLACKLIST_ENABLE; id <= IDC_BLACKLIST_RELOAD; ++id) {
             if (HWND item = Item(id)) ShowWindow(item, index == 3 ? SW_SHOW : SW_HIDE);
         }
-        if (index == 3 && !blacklistLoaded_) LoadBlacklist();
+        for (int id = IDC_IP_BLACKLIST_ENABLE; id <= IDC_IP_BLACKLIST_RELOAD; ++id) {
+            if (HWND item = Item(id)) ShowWindow(item, index == 4 ? SW_SHOW : SW_HIDE);
+        }
+        if (index == 3 && !blacklistLoaded_[0]) LoadBlacklist();
+        if (index == 4 && !blacklistLoaded_[1]) LoadBlacklist(true);
 
         const int ids[] = { IDC_FILTER_LABEL, IDC_FILTER, IDC_LIST, IDC_RULES,
                             IDC_ADD, IDC_DEL, IDC_CLEANUP, IDC_COUNT };

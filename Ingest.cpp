@@ -2006,6 +2006,7 @@ bool Ingest::ReloadServiceRules(const std::wstring& path) {
     std::wstring blacklistText;
     size_t blacklistInvalidLine = 0;
     DomainBlacklist::Reload(blacklistText, blacklistInvalidLine);
+    IpBlacklist::Reload();
     const FirewallPolicy policy = FirewallPolicySetting::Load();
     if (source_ == TrafficSource::Ndis) net::SharedNetworkInterfaces().Refresh();
 #ifdef FIREWALLX_TEST_VERDICTS
@@ -2092,6 +2093,7 @@ void Ingest::Attach(RuleStore* rules, HWND ui, IngestMode mode,
             std::wstring text;
             size_t invalidLine = 0;
             DomainBlacklist::Reload(text, invalidLine);
+            IpBlacklist::Reload();
         }
         ForSource(TrafficSource::Ndis).Attach(rules, ui, mode, policy);
     }
@@ -2455,7 +2457,8 @@ size_t Ingest::Fire(std::vector<Answer>& out) {
     for (Answer& answer : out) {
         bool ruleVerdictLogged = false;
         for (PendingRequest& pending : answer.requests) {
-            pmkext::Verdict verdict = answer.once
+            const bool ipBlacklistBlocked = IpBlacklist::IsBlocked(answer.flow.key.remote);
+            pmkext::Verdict verdict = ipBlacklistBlocked ? pmkext::Verdict::Block : answer.once
                 ? (answer.action == RuleAction::Allow
                     ? pmkext::Verdict::PermanentAccept : pmkext::Verdict::PermanentDrop)
                 : VerdictOf(
@@ -2465,7 +2468,7 @@ size_t Ingest::Fire(std::vector<Answer>& out) {
 
             // Одноразовое разрешение остаётся permanent-verdict, но уже
             // доступный в этом callback домен всё равно проверяется по списку.
-            const bool inspectDomain = InspectDomains() &&
+            const bool inspectDomain = !ipBlacklistBlocked && InspectDomains() &&
                 (!answer.once || DomainBlacklist::Enabled());
             TlsVerdictPlan tlsPlan;
             if (inspectDomain &&
@@ -2499,8 +2502,8 @@ size_t Ingest::Fire(std::vector<Answer>& out) {
             }
 
             std::shared_ptr<const std::wstring> domainLabel = quicPlan.domainLabel;
-            bool blacklistBlocked = false;
-            if (InspectDomains()) {
+            bool blacklistBlocked = ipBlacklistBlocked;
+            if (!ipBlacklistBlocked && InspectDomains()) {
                 const auto tlsDomainLabel = ParseTlsDomainLabel(
                     tlsPlan,
                     pending.tlsPayload.empty()
@@ -2840,6 +2843,8 @@ void Ingest::Ingress(Incoming in, uint64_t packetBytes) {
     // в Learning, такой несистемный процесс ниже получит Drop без создания
     // опасного глобального правила из окна запроса.
 
+    // До кеша разрешений, политик и правил интерфейсов для обоих источников.
+    const bool ipBlacklistBlocked = IpBlacklist::IsBlocked(in.flow.key.remote);
     bool            answerNow = false;
     pmkext::Verdict verdict = pmkext::Verdict::Undecided;
     bool            needNotify = false;
@@ -2962,7 +2967,12 @@ void Ingest::Ingress(Incoming in, uint64_t packetBytes) {
         }
 
         matchPolicy = policy_.load(std::memory_order_relaxed);
-        if (rules_ && FirewallPolicies::UsesRules(matchPolicy)) {
+        if (ipBlacklistBlocked) {
+            verdict = pmkext::Verdict::Block;
+            ++answered_;
+            answerNow = true;
+        }
+        if (!answerNow && rules_ && FirewallPolicies::UsesRules(matchPolicy)) {
             const bool cacheOn = SyncRulesLocked() && !verdicts_.empty() &&
                 (source_ != TrafficSource::Host || !in.flow.appPath().empty() || !rules_->preferredInterfaceConds());
 
@@ -3153,8 +3163,8 @@ void Ingest::Ingress(Incoming in, uint64_t packetBytes) {
         }
 
         std::shared_ptr<const std::wstring> domainLabel = quicPlan.domainLabel;
-        bool blacklistBlocked = false;
-        if (InspectDomains()) {
+        bool blacklistBlocked = ipBlacklistBlocked;
+        if (!ipBlacklistBlocked && InspectDomains()) {
             const auto tlsDomainLabel = ParseTlsDomainLabel(
                 tlsPlan, in.tcpPayload, in.tcpPayloadLen);
             if (tlsDomainLabel) domainLabel = tlsDomainLabel;
@@ -3441,7 +3451,8 @@ bool Ingest::AnswerOnce(AskRequestId id, RuleAction action) {
 
         PendingGroup& group = it->second;
         Answer answer;
-        if (rules_) {
+        if (IpBlacklist::IsBlocked(group.flow.key.remote)) action = RuleAction::Block;
+        else if (rules_) {
             uint64_t version = 0;
             answer.preferredInterfaceBlocked =
                 rules_->PreferredInterfaceBlocked(group.flow.ToQuery(), version);
@@ -3534,8 +3545,15 @@ size_t Ingest::FlushVerdicts() {
         if constexpr (kLogDesktopRuleVerdicts) {
             if (logThis) matchedName = &matchedRuleName;
         }
-        const auto decision = FirewallPolicies::Evaluate(
-            activePolicy, activeRules, pair.second.ToQuery(), matchedName);
+        FirewallPolicies::Decision decision;
+        if (IpBlacklist::IsBlocked(pair.second.key.remote)) {
+            decision.decided = true;
+            decision.action = RuleAction::Block;
+            decision.rulesVersion = activeRules ? activeRules->version() : 0;
+        } else {
+            decision = FirewallPolicies::Evaluate(
+                activePolicy, activeRules, pair.second.ToQuery(), matchedName);
+        }
         if (decision.decided) {
             PendingVerdict result;
             result.id = pair.first;

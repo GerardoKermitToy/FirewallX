@@ -179,7 +179,9 @@ void TestNewResources() {
                         IDS_INTERFACE_FILTER_UNAVAILABLE, IDS_INTERFACE_FILTER_INDEX_FMT,
                         IDS_INTERFACE_FILTER_IP_FMT, IDS_INTERFACE_FILTER_GATEWAY_FMT,
                         IDS_INTERFACE_FILTER_DNS_FMT, IDS_INTERFACE_FILTER_EMPTY,
-                        IDS_APP_INTERFACE_BLOCK_OTHERS, IDS_APP_INTERFACE_OTHER_BLOCKED})
+                        IDS_APP_INTERFACE_BLOCK_OTHERS, IDS_APP_INTERFACE_OTHER_BLOCKED,
+                        IDS_SETTINGS_TAB_IP_BLACKLIST, IDS_IP_BLACKLIST_ENABLE,
+                        IDS_IP_BLACKLIST_NOTE, IDS_IP_BLACKLIST_READ_ERROR, IDS_IP_BLACKLIST_SAVE_ERROR})
             Check(HasString(id, languages[i].winLangId), "missing action translation");
         for (UINT id = IDS_PRESET_OTHER; id <= IDS_PRESET_BRAVE_UPDATE; ++id)
             Check(HasString(id, languages[i].winLangId), "missing preset translation");
@@ -7529,7 +7531,9 @@ struct IngestTestAccess {
         ingest.driverSession_ = 0;
         ingest.newestDriverSession_ = 0;
     }
-    static std::unique_ptr<Ingest> Create() { return std::unique_ptr<Ingest>(new Ingest); }
+    static std::unique_ptr<Ingest> Create(TrafficSource source = TrafficSource::Host) {
+        return std::unique_ptr<Ingest>(new Ingest(source));
+    }
 
     static void ReservePending(Ingest& ingest) {
         std::lock_guard<std::mutex> lock(ingest.mtx_);
@@ -9148,6 +9152,19 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string(argv[1]) == "--payload-only") {
             TestRuleEditorPayload();
             std::cout << "Rule payload tests passed\n";
+            WSACleanup();
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--ip-blacklist-only") {
+            TestNewResources();
+            TestIpBlacklist();
+            std::cout << "IP blacklist tests passed\n";
+            WSACleanup();
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--ip-blacklist-service-only") {
+            TestServiceIpBlacklist();
+            std::cout << "Standalone service IP blacklist tests passed\n";
             WSACleanup();
             return 0;
         }

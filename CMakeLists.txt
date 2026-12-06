@@ -652,6 +652,10 @@ if(FIREWALLX_BUILD_TESTS)
     add_test(NAME ask_actions COMMAND ask_actions_tests --ctest-main)
     add_test(NAME ndis_service_policy COMMAND ask_actions_tests --ndis-service-policy-only)
     set_tests_properties(ndis_service_policy PROPERTIES TIMEOUT 30 LABELS "no-driver")
+    add_test(NAME ip_blacklist COMMAND ask_actions_tests --ip-blacklist-only)
+    add_test(NAME ip_blacklist_service COMMAND ask_actions_tests --ip-blacklist-service-only)
+    set_tests_properties(ip_blacklist ip_blacklist_service
+        PROPERTIES TIMEOUT 60 LABELS "no-driver" RESOURCE_LOCK firewallx_ui)
     add_test(NAME domain_blacklist_service COMMAND ask_actions_tests --blacklist-service-only)
     set_tests_properties(domain_blacklist_service
         PROPERTIES TIMEOUT 30 LABELS "no-driver" RESOURCE_LOCK firewallx_ui)
