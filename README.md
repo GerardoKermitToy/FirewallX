@@ -8,12 +8,11 @@
 
 **A personal firewall for Windows 11 Enterprise 26H2+**
 
-Interactive Firewall shows which applications access the network, where they
-connect, and how much data they transfer. Allow or block connections, respond to
-requests from new applications, and create your own access rules. The program
-supports IPv4 and IPv6 and can also filter transit packets on compatible
-physical and virtual Ethernet adapters, including suitable Hyper-V, WSL, and
-Windows Sandbox adapters.
+Interactive Firewall displays application network connections and lets you
+allow or block them with rules. It supports IPv4/IPv6, interactive prompts,
+domain and IP blacklists, and filtering by country and autonomous system.
+An optional driver filters transit traffic, including on compatible Hyper-V,
+WSL, and Windows Sandbox adapters.
 
 [Features](#features) · [Screenshots](#screenshots) ·
 [Firewall modes](#firewall-modes) · [Drivers](#drivers) ·
@@ -24,401 +23,204 @@ Windows Sandbox adapters.
 
 ### Network monitoring
 
-- A real-time connection list grouped by process.
-- Local and remote addresses, ports, protocol, connection direction, and PID.
-- Data sent and received, transfer rates, and total traffic counters.
-- Domain names when they can be determined from DNS, mDNS, LLMNR, HTTP, or
-  SNI in TLS and QUIC connections.
-- Country flags next to remote addresses, with autonomous system numbers (ASNs)
-  and organisation names shown when hovering over a flag; uses local GeoIP databases.
-- Information on whether a connection was allowed or blocked and which rule matched.
-- Search by process, path, domain, address, port, protocol, and PID; sorting and
-  display of idle connections.
-- Copy a selected row (`Ctrl+C`) or all displayed rows.
-- Terminate a process, close eligible IPv4 TCP connections, and interrupt active
-  IPv4/IPv6 UDP flows through the main driver. Closing IPv6 TCP connections and
-  listening sockets is not supported. Interrupting a connection does not create
-  a blocking rule; the application can reconnect.
-- Double-click a connection to open the matching rule's group and select that rule.
+- Real-time connections grouped by process: addresses, ports, protocol,
+  direction, PID, data transferred, and transfer rates.
+- Domain names from DNS, mDNS, LLMNR, HTTP, TLS, and QUIC; country flags, ASNs,
+  and organisation names from local GeoIP databases.
+- Allow/block reasons and the matching rule.
+- Search, sorting, idle connections, and copying rows (`Ctrl+C`).
+- Terminate processes and interrupt IPv4 TCP connections or active IPv4/IPv6 UDP
+  flows. IPv6 TCP and listening sockets are not supported; interrupting a
+  connection does not prevent the application from reconnecting.
 
-### Flexible access rules
+### Access rules
 
-- **Application rules** — individual permissions and blocks for programs.
-- **Global rules** — a general policy for the host's network activity.
-- **Interface rules** — separate rule sets for selected network adapters.
-- **Post-application rules** — additional rules checked last.
-- Three rule actions: **Allow**, **Block**, and **Block without notification**
-  (`Drop`, silent packet dropping).
-- Conditions based on direction, IP protocol, IPv4/IPv6 addresses and subnets,
-  local and remote ports, ICMP types, Windows services, and network interface.
-  Service names support the `*` wildcard, for example `WpnUserService_*`.
-- Country and autonomous system (ASN) conditions for local or remote addresses,
-  with separate IPv4 and IPv6 choices, localised country names, and ASN search.
-- An additional condition based on WFP flags for host events: a rule matches if
-  all selected flags are present. This condition does not match
-  FirewallXNdisFilter traffic or events without this data.
-- Port ranges and dynamic address groups: DNS servers, gateways, the local
-  network, the computer's addresses, broadcast addresses, and multicast addresses.
-  Every address macro has `_IPV4` and `_IPV6` variants.
-- `LOCAL_ADDRESSES` covers all local ranges (private/ULA, CGNAT, loopback,
-  link-local and site-local), not just the connected subnets.
-  `GLOBAL_ADDRESSES` covers publicly routable ranges. Both exclude multicast
-  and also have separate IPv4 and IPv6 variants.
-- Configurable inheritance of parent application rules by child processes.
-- Preset rule sets. Suitable sets are suggested based on the application,
-  service, and event. **Rules → Generate rules from templates** creates rules
-  for signed programs and services found on the computer, as well as system IGMP traffic.
-- Edit, copy, enable, and disable rules, change their priority, and clean up
-  rules for applications that no longer exist.
-- Drag an `.exe` file onto the main window to open its application rule editor,
-  even when the application is not running.
+- Application rules, global rules, interface rules, and post-application rules.
+- Actions: allow, block, and block without notification.
+- Conditions for direction, protocol, addresses and subnets, ports, ICMP types,
+  Windows services, interfaces, country, and ASN. WFP flags are available for host traffic.
+- Dynamic address groups: DNS servers, gateways, local and public networks,
+  the computer's addresses, broadcast, and multicast, with IPv4 and IPv6 variants.
+- Child-process inheritance, preset rule sets, and rules for installed signed
+  programs through **Rules → Generate rules from templates**.
+- Edit, copy, reprioritise, and clean up outdated rules. Double-click a connection
+  to open its matching rule; drag an `.exe` onto the main window to open its rules.
 
-For host traffic, interface rules are checked first, followed by global rules,
-application rules, and post-application rules. If no rule matches, the selected
+For host traffic, the order is: IP blacklist → interface rules → global rules →
+application rules → post-application rules. If nothing matches, the selected
 firewall mode applies.
 
-### GeoIP: countries and autonomous systems
+Application rules can select a preferred interface for new TCP/UDP connections
+and restrict other interfaces. If the selected interface is unavailable or cannot
+be applied, the application's activity is blocked. The setting applies to the
+EXE path and can change Windows routing.
 
-GeoIP works offline, using `geoip/geoipv4.bin` and `geoip/geoipv6.bin` in a
-`geoip` folder next to `FirewallX.exe`. The two IP families work independently.
-Flags appear on the right of the remote address column; hovering over a flag
-shows the ASN and organisation. A grey flag with a question mark is used when
-only the ASN or organisation is known. If the database or all GeoIP fields for
-an address are unavailable, no flag is displayed. Flags are embedded in the
-program; no additional image files are needed.
+### Learning and automatic rule creation
 
-The rule address picker provides **Country (IPv4)**, **Country (IPv6)**,
-**Autonomous system (IPv4)**, and **Autonomous system (IPv6)** modes. Country
-names follow the interface language. ASN entries include organisation names
-and are sorted by numeric AS number; typing a number or part of an organisation
-name filters the list without regard to case. You can also enter a two-letter
-country code or an ASN manually, including on a computer without GeoIP databases.
+In learning mode, allow or block activity once, save a rule, or choose a preset.
+If the connection's owner cannot be identified unambiguously, unknown activity
+is blocked without a prompt.
 
-These conditions work for both local and remote addresses and are alternatives
-within the same address list, like IP addresses, subnets, and address macros.
-Rules and conditions that need a missing or corrupt database are shown in red;
-the unavailable condition matches no addresses, while other alternatives and
-the other IP family continue to work. Country and ASN lists are created lazily
-and cached only while the address picker is open; closing it releases them.
-The application and standalone service both support GeoIP rules. Restart both
-after adding or replacing databases.
+**Automatic rule creation** is disabled by default. When enabled, the program
+applies a matching preset to a file with a trusted digital signature; otherwise,
+it asks for a decision. This works only in learning mode with the graphical
+interface running. A trusted signature does not guarantee that a program is safe.
 
-The bundled `geoip_converter.exe` converts GeoIP Legacy `.dat` files to the
-required `.bin` format; `.mmdb` files are not supported. It is built together
-with FirewallX and written to a `geoip` subfolder next to the executable for
-the selected build configuration. See the
-[GeoIP setup and converter instructions](geoip/README.md) for source databases,
-conversion options, deployment, and data licences. Building the program does
-not download or convert databases automatically.
+### Address import
 
-### Preferred application interface
+In the rule address picker, select IPv4 entry mode and choose **Load from file**.
+IPv4/IPv6 addresses, CIDR subnets, address/netmask pairs, and ranges are supported.
+The first valid expression on each line is used, and addresses are merged into
+a minimal set of subnets. Import adds to the rule's list; later changes to the
+source file are not monitored.
 
-In the application rule editor, you can select a preferred interface for new
-TCP/UDP connections over IPv4 and IPv6. If the selected interface is unavailable
-or cannot be applied, the application's network activity is blocked, including
-in **Allow all** mode. The setting applies to all instances of an application
-with the same EXE path and can change Windows routing policies. When blocking
-other interfaces is enabled, loopback traffic is treated as an exception.
+### GeoIP
 
-The additional **Block traffic through other interfaces** option also blocks
-activity through other or unidentified interfaces. Loopback traffic is handled
-according to the selected policy and rules. These settings apply to host
-applications, not to FirewallXNdisFilter transit traffic.
+Local databases `geoip/geoipv4.bin` and `geoip/geoipv6.bin` next to `FirewallX.exe`
+provide country and ASN display and rule conditions. Without the corresponding
+database, a GeoIP condition matches no addresses and is marked in red.
+Restart the application and service after replacing databases.
 
-### Interactive control
+The bundled `geoip_converter.exe` is built with the application and converts
+GeoIP Legacy `.dat` files to `.bin`; `.mmdb` is not supported.
+See the [GeoIP instructions](geoip/README.md) for database setup and converter options.
 
-In learning mode, the program asks you to decide what to do with new network
-activity: allow it, block it, or use a preset rule set. You can respond once
-without creating a permanent rule, or save the decision for the application.
-You can also block the activity and terminate the application. If the
-connection's owner cannot be identified unambiguously or the executable path
-of a regular process is unavailable, activity without a matching rule is
-blocked without a prompt.
+### Blacklists
 
-![Example connection permission request in the English interface](docs/img1.png)
+Two independent lists are available in the settings, both disabled by default:
 
-### Automatic rule creation
+| List | File next to `FirewallX.exe` | Format |
+| --- | --- | --- |
+| Domains | `blacklist.txt` | One domain per line. `example.com` matches that name; `*.example.com` matches subdomains at any depth, but not the domain itself. IDNs and comments starting with `#` are supported. |
+| IP | `blacklist_ip.txt` | One IPv4/IPv6 address, subnet, or range per line. Checks the remote address in both directions before ordinary rules. Lines without a valid address are skipped. |
 
-You can enable **Automatic rule creation** in the settings; it is disabled by
-default. It works only in learning mode while the graphical interface is
-running. When only the service is running and the graphical interface is not
-connected, automatic rule creation does not run.
+The domain list checks HTTP `Host` (TCP 80/8080), TLS SNI (TCP 443/8443), and
+QUIC SNI (UDP 443). It does not block DNS queries and cannot check a domain name
+that is hidden or unavailable.
 
-The program automatically applies the first matching rule set to a file with a
-trusted digital signature. A set can contain both allow and block rules. If
-automatic selection is not possible, the pending request is presented to the
-user.
+Both lists work in the application and service, for traffic from either driver.
+The editor supports UTF-8 with or without a BOM and UTF-16 with a BOM. Apply edits
+with **Save**; after editing externally, use **Reload file** or restart the application
+or service. Files are not monitored automatically.
 
-Signature verification does not guarantee that an application is safe and does
-not perform an online certificate revocation check.
+### Interface and background operation
 
-### Domain blacklist
-
-Open the **Blacklist** tab in the settings and select **Enable blacklist** to
-block connections by domain name. The feature is disabled by default. The list
-is stored in `blacklist.txt` next to `FirewallX.exe` and can be edited in that tab.
-
-- One domain per line: `example.com` matches only that name;
-  `*.example.com` matches subdomains at any depth, but not `example.com` itself.
-  Add both entries to block the domain and its subdomains.
-- Comments start with `#`; blank lines are ignored. Matching is case-insensitive,
-  and internationalised domain names (IDNs, including punycode) are supported.
-- Supported file encodings are UTF-8 with or without a BOM and UTF-16 with a BOM.
-  A missing file is treated as an empty list.
-- **Save** applies edits. After changing the file externally, use **Reload file**
-  in the graphical application or restart the application or service that is
-  filtering traffic: there is no automatic file monitoring. An invalid list does
-  not replace the currently active list.
-
-Names are checked in outgoing HTTP `Host` headers (TCP ports 80 and 8080),
-TLS SNI (TCP ports 443 and 8443), and QUIC SNI (UDP port 443). A matching name
-blocks the connection even when rules or the selected mode would otherwise
-allow it, including **Allow all**. DNS queries are not blocked by this list,
-and names obtained only from DNS are not used for blacklist decisions.
-Names hidden by encryption or otherwise unavailable in these fields cannot be
-matched.
-
-**The blacklist works both in the desktop application and in the Windows service
-without a connected graphical interface.** The service loads `blacklist.txt` and
-the saved enabled setting at startup. It reloads both before resuming local
-filtering when the graphical interface disconnects.
-
-### Background operation and interface
-
-- Minimise to the system tray and access pending requests, rules, and firewall
-  modes from the tray icon menu. Closing the main window minimises the program
-  to the tray; use **Exit** to quit.
-- Start automatically in the system tray when signing in to Windows. The
-  `--start-in-tray` option also allows a manual launch without showing the main window.
-- An optional Windows service continues filtering according to saved rules,
-  the selected policy, and the enabled domain blacklist when the graphical
-  interface is not running.
-- A settings window for WFP events and auditing, Windows Firewall, more precise
-  UDP traffic direction detection, and request sounds. Some of these switches
-  change system-wide Windows settings.
-- Modern styling and a classic table, separate font settings for each style,
-  column order, and system scaling.
-- Additional protection for the program process against third-party DLL
-  injection. Attribution settings may require restarting the program or service;
-  scaling and protection changes require restarting the program.
-- Rules and settings are preserved between runs.
-- **34 interface language variants:** Russian, English, Korean, Chinese
-  (Simplified and Traditional), Ukrainian, German, French, Spanish, Arabic,
-  Hindi, Latvian, Lithuanian, Estonian, Romanian, Swedish, Polish, Vietnamese,
-  Portuguese (Portugal and Brazil), Italian, Persian, Japanese, Turkish,
-  Indonesian, Czech, Thai, Hungarian, Greek, Dutch, Bulgarian, Danish,
-  Norwegian Bokmål, and Finnish. Select the language under **View → Language**.
-  Russian is used by default on Russian-language Windows; English is used on
-  other Windows installations.
-
-### Diagnostics
-
-Open **Help → Debug** for a diagnostic window with two tabs:
-
-- **Common** — internal collection, queue, and cache counters, plus system-wide
-  WFP and NDIS driver pool memory usage.
-- **WFP** — log messages and memory statistics received from the main driver.
-
-The diagnostic window currently uses English labels regardless of the selected
-interface language.
+- System tray and automatic startup. Closing the window minimises to the tray;
+  **Exit** quits the program. `--start-in-tray` starts without the main window.
+- Optional Windows service for filtering without the graphical interface.
+- Modern and classic styles, fonts, columns, and scaling.
+- **34 interface language variants**, selected under **View → Language**.
+- Settings for WFP, Windows Firewall, UDP direction detection, and DLL injection
+  protection. Some settings change Windows configuration or require a restart.
+- **Help → Debug**: diagnostic counters, driver memory usage, and WFP logs.
 
 ## Screenshots
 
-The screenshots show the program's English interface.
+The screenshots show the English interface.
 
-### Main window and connection monitoring
+### Permission request
 
-![Connection list grouped by process, with domain names and traffic statistics](docs/img2.png)
+![Connection permission request](docs/img1.png)
+
+### Connection monitoring
+
+![Connections grouped by process, domains, and traffic statistics](docs/img2.png)
 
 ### Application rules
 
-![Application rule list with preferred interface, inheritance, and priority settings](docs/img3.png)
+![Application rules, preferred interface, and inheritance](docs/img3.png)
 
-### Editing an individual rule
+### Rule editor
 
-![Rule condition editor with protocol, Windows service, network interface, and ports](docs/img4.png)
+![Rule conditions](docs/img4.png)
 
-### WSL traffic monitoring
+### WSL traffic
 
-![WSL connections and traffic statistics in the main window](docs/img5.png)
+![WSL connection monitoring](docs/img5.png)
 
 ## Firewall modes
 
+Select a mode from the **Firewall policy** menu.
+
 | Mode | Behaviour |
 | --- | --- |
-| **Block all** | Blocks network connections regardless of rules, except local traffic within this computer unless blocked by the application interface setting. |
-| **Block mode** | Allows only connections explicitly permitted by rules. |
-| **Learning mode** | Applies rules; for new activity without a matching rule, asks for a decision or automatically creates rules if that setting is enabled. Selected by default. |
+| **Block all** | Blocks connections regardless of rules, except traffic within this computer. |
+| **Block mode** | Allows only what rules explicitly permit. |
+| **Learning mode** | Applies rules and asks for a decision on new activity. Selected by default. |
 | **Allow mode** | Allows connections unless prohibited by rules. |
-| **Allow all** | Allows connections regardless of rules, except for blocks associated with the application's preferred interface or the enabled domain blacklist. |
+| **Allow all** | Allows connections regardless of rules. |
 
-Change the mode using the **Firewall policy** menu. In learning mode, certain
-service ICMP/ICMPv6 messages are allowed automatically when no rule matches.
-Application preferred-interface restrictions are checked before the selected
-policy, including in **Allow all** mode.
-
-In learning mode, when only the service is running and the graphical interface
-is not connected, unknown activity without a matching rule is blocked rather
-than prompting the user; the automatic exceptions for service messages remain
-in effect.
+Blacklists and preferred-interface restrictions remain active in every mode,
+including **Allow all**. Learning mode automatically permits certain service
+ICMP/ICMPv6 messages. In this mode, the service without a connected GUI blocks
+other activity without a matching rule.
 
 ## Drivers
 
-The program uses two drivers for different purposes:
-
 | Driver | Purpose | Setup |
 | --- | --- | --- |
-| [Modified Portmaster Windows Kernel Extension](https://github.com/GerardoKermitToy/windows_kext_mod) | The main WFP-based Windows network traffic filtering driver. Associates connections with processes, applies allow and block decisions, and accounts for IPv4/IPv6 traffic. | Place `portmaster-kext.sys` next to `FirewallX.exe`; the program manages loading it. |
-| [FirewallXNdisFilter](https://github.com/GerardoKermitToy/FirewallXNdisFilter) | An optional NDIS filter for transit IPv4/IPv6 traffic on compatible physical and virtual Ethernet adapters. | Install separately using the complete driver package. |
+| [Modified Portmaster Windows Kernel Extension](https://github.com/GerardoKermitToy/windows_kext_mod) | Main WFP filtering and application traffic accounting. | `portmaster-kext.sys` next to `FirewallX.exe`; loading is managed by the program. |
+| [FirewallXNdisFilter](https://github.com/GerardoKermitToy/FirewallXNdisFilter) | Optional transit traffic filtering. | Install the complete driver package separately. |
 
-**The main driver requires a compatible modified build from the project linked
-above.** The original Portmaster driver is not a substitute. Both drivers must
-be signed and allowed to load by your Windows system; building the application
-does not sign or install them.
+A compatible modified Portmaster build is required; the original driver is not
+a substitute. Drivers are built and signed separately from the application.
 
 > [!IMPORTANT]
-> **The Portmaster and FirewallXNdisFilter drivers do not have a Microsoft digital signature.**
-> Instructions for preparing the system and enabling the drivers with
-> **Secure Boot** enabled are available in the
-> [windows_kext_mod repository](https://github.com/GerardoKermitToy/windows_kext_mod).
-> Review the requirements and precautions in those instructions before changing
-> your configuration.
+> The drivers do not have a Microsoft digital signature, but can run
+> **with Secure Boot enabled** after preparing the system as described in the
+> [Portmaster instructions](https://github.com/GerardoKermitToy/windows_kext_mod).
+> Use an isolated virtual machine for experiments.
 
 ### Hyper-V, WSL, and transit traffic
 
-FirewallXNdisFilter filters transit IPv4/IPv6 traffic on compatible physical
-and virtual Ethernet adapters, including suitable Hyper-V, WSL, and Windows
-Sandbox adapters. WireGuard/Wintun adapters are not supported; visibility into
-traffic between virtual machines is not guaranteed. Applications inside guest
-systems and the association of traffic with a particular virtual machine are
-not identified.
+FirewallXNdisFilter works on compatible physical and virtual Ethernet adapters.
+WireGuard/Wintun is not supported; guest applications are not identified, and
+visibility into traffic between virtual machines is not guaranteed.
 
-For this traffic, the rules for the relevant interface and the selected firewall
-mode apply, but global rules, host application rules, and post-application
-rules do not. A packet can be counted more than once if it passes through
-multiple connected adapters.
-
-In the interface rule editor, you can select **Do not filter transit packets on
-this interface**. When the setting is applied successfully, the driver is
-disabled only on the selected adapter; the same packet can still be filtered
-on another connected adapter. Rules for host applications continue to apply.
-Changing the network configuration can briefly interrupt connectivity.
-
-The same editor provides **Reverse traffic direction** for the selected adapter.
-It swaps incoming/outgoing direction and local/remote addresses and ports for
-transit traffic, affecting both rule matching and display, but not host
-application traffic.
-
-> [!IMPORTANT]
-> Packets with a local host address, packets to multicast or broadcast addresses,
-> and certain DHCP replies are not subject to FirewallXNdisFilter transit rules
-> and are not counted by it. Transit filtering may be temporarily unavailable
-> while address information is being updated.
+Transit traffic uses interface rules, the selected mode, and blacklists, but not
+global, host application, or post-application rules. The interface editor can disable
+transit filtering or reverse direction and swap local/remote addresses and ports.
+Disabling the filter on one adapter does not bypass another; a packet can be
+counted more than once.
 
 > [!WARNING]
-> FirewallXNdisFilter is an experimental driver. When the filter is installed
-> and active, the absence of a connected controller blocks transit IP traffic
-> subject to the policy by default, including Internet connection sharing.
-> Local addresses and the bypass cases described above are exceptions. Exiting
-> the program does not remove this driver. Review its project's instructions
+> FirewallXNdisFilter is experimental. Without a connected controller, it blocks
+> transit IP traffic subject to filtering by default. Local host addresses,
+> multicast, broadcast, and some DHCP replies bypass this filtering; it may also
+> be temporarily unavailable during address updates. Exiting the program does
+> not remove the driver. Read [its documentation](https://github.com/GerardoKermitToy/FirewallXNdisFilter)
 > before installation.
-
-Build, signing, and installation instructions are available in the driver
-projects: [Portmaster](https://github.com/GerardoKermitToy/windows_kext_mod#building-and-testing)
-and [FirewallXNdisFilter](https://github.com/GerardoKermitToy/FirewallXNdisFilter#build).
 
 ## Requirements and running
 
-- **OS: Windows 11 Enterprise 26H2, x64.**
-- **Processor: x64 with SSE 4.2 support.**
-- **Administrator privileges** to run the program and manage filtering.
-- A compatible main `portmaster-kext.sys` driver.
+- **Windows 11 Enterprise 26H2, x64**, a processor with **SSE 4.2**.
+- Administrator privileges and a compatible main driver.
 - [Microsoft Visual C++ Redistributable x64](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)
-  to run MSVC builds if the runtime is not already installed.
-- For optional transit traffic filtering, a separately installed compatible
-  FirewallXNdisFilter package.
+  if the MSVC runtime is not already installed.
 
-1. Build the application using the instructions below.
-2. Place a compatible `portmaster-kext.sys` in the same folder as `FirewallX.exe`.
-3. Run `FirewallX.exe` **as administrator**.
-4. Select a firewall mode. For initial setup, use **Learning mode** and preset
-   rule sets.
-5. To filter without keeping the program open, install the service from the
-   **Service → Install service** menu, then select **Service → Start service**
-   to start it immediately. Installation configures the service to start
-   automatically with Windows. Minimising to the tray does not require the service.
+1. Build the program and place `portmaster-kext.sys` next to `FirewallX.exe`.
+2. Run `FirewallX.exe` **as administrator**.
+3. Select **Learning mode** for initial setup.
+4. For operation without the GUI, use **Service → Install service**, then
+   **Service → Start service**. Installation enables automatic service startup with Windows.
 
-The program's rules and settings are stored in `settings.db` next to the
-executable. Keep this file when moving or backing up the program, along with
-`blacklist.txt` if you use the domain blacklist. The blacklist contents are not
-stored in the database. Some settings, including automatic startup, WFP auditing
-and events, Windows Firewall, and routing policies, are stored or applied in
-Windows itself and are not transferred by copying the database alone.
-
-### Testing in a virtual machine
-
-For testing in an isolated virtual machine, you can enable test-signing mode
-for drivers and add the root certificate to the guest Windows trusted store.
-Creating a virtual machine snapshot before changing settings is recommended.
-
-Ensure that `localhost-root-ca.der` is the trusted root certificate in the
-signing chain of the test drivers being used, and place the file in the current
-directory inside the virtual machine. Certificate creation is described in the
-[Portmaster driver instructions](https://github.com/GerardoKermitToy/windows_kext_mod#building-and-testing).
-Open PowerShell **as administrator in the guest Windows system** and run:
-
-```powershell
-bcdedit.exe -set TESTSIGNING ON
-```
-
-```powershell
-certutil -addstore -f "Root" localhost-root-ca.der
-```
-
-Then restart the guest Windows system. These commands do not sign or install
-drivers: use drivers signed with a certificate from the corresponding chain.
-
-> [!WARNING]
-> Test-signing mode relaxes driver signature verification, and adding a root
-> certificate extends system trust to certificates issued by that authority.
-> Use only a verified certificate and limit these settings to a test virtual
-> machine. With Secure Boot enabled, Windows policy may prevent `TESTSIGNING`
-> from being enabled; the Secure Boot requirements and precautions are described
-> in the driver instructions.
+For backups, keep `settings.db`, any `blacklist.txt` and `blacklist_ip.txt` files
+you use, and the databases in the `geoip` folder next to the EXE.
+System-wide Windows settings, including automatic startup and routing, are not
+transferred by copying these files.
 
 ## Building from source
 
-### Prerequisites
+Requires **Visual Studio 2026 / Build Tools** with **Desktop development with C++**,
+the Windows SDK, and **CMake 4.2+** in `PATH`.
 
-- **Visual Studio 2026** or the corresponding Build Tools with the
-  **Desktop development with C++** workload, an MSVC x64 compiler with C++20
-  support, and the Windows SDK.
-- **CMake 4.2 or later**, available in `PATH`. This version is required for the
-  Visual Studio 2026 generator used by the script.
-
-Rust and the WDK are not required to build the application itself. The drivers
-are built separately using the instructions in their repositories and are not
-part of the FirewallX CMake build.
-
-### Quick build
-
-Open PowerShell in the repository root and run [build.bat](build.bat):
+In PowerShell, run [build.bat](build.bat) from the repository root:
 
 ```powershell
-./build.bat
+.\build.bat
 ```
 
-The script creates a Visual Studio project in the `build` directory and builds
-both executables in the **Release x64** configuration:
-
-- **`build/Release/FirewallX.exe`** — the firewall application;
-- **`build/Release/geoip/geoip_converter.exe`** — the GeoIP database converter,
-  in a `geoip` subfolder next to `FirewallX.exe`. Debug builds use
-  `build/Debug/FirewallX.exe` and `build/Debug/geoip/geoip_converter.exe`.
-
-### Manual build
-
-From the repository root, run:
+Or build manually:
 
 ```powershell
 cmake -S . -B build -G "Visual Studio 18 2026" -A x64
@@ -428,12 +230,9 @@ cmake -S . -B build -G "Visual Studio 18 2026" -A x64
 cmake --build build --config Release --parallel
 ```
 
-The output paths are the same as above. Building only the `FirewallX` target
-also builds `geoip_converter`; a separate converter build is not required.
-After building, place the main driver next to `FirewallX.exe` as described in
-the running section. To enable GeoIP, prepare the databases and place their
-`.bin` files in `build/Release/geoip` as described in the
-[GeoIP instructions](geoip/README.md).
+Output: `build/Release/FirewallX.exe` and
+`build/Release/geoip/geoip_converter.exe`. Drivers and GeoIP databases are not
+automatically installed or downloaded.
 
 ## Author and copyright
 
@@ -443,40 +242,14 @@ Copyright © 2026 skrudjmdk.
 
 ## License
 
-The program is distributed under its own
-[FirewallX Attribution License 1.0](LICENSE). The license text is provided in
-English followed by Russian; the English version prevails in case of a
-discrepancy. This is a separate license, not GPLv3. Files in the `flags/`
-directory, including copies embedded in binaries or other files, are excluded
-from this license; no rights in those files are claimed.
+[FirewallX Attribution License 1.0](LICENSE) is a custom licence, not GPLv3.
+Commercial and closed-source projects are permitted subject to all its terms,
+including mandatory graphical attribution of the author and the FirewallX
+repository. It also requires recognising authors who prove possession of the
+certificate's private key and granting them a perpetual licence to developments
+within projects using FirewallX. See `LICENSE` for the full terms and warranty
+disclaimer; the English text prevails in case of discrepancies.
 
-The code may be used, modified, and distributed in any lawful project, including
-**commercial and closed-source projects**, without prior permission, license
-fees, or mandatory royalties. This license does not require publication of the
-source code of derived projects.
-
-**Mandatory condition:** the graphical interface of every project using FirewallX
-code must identify **skrudjmdk** as the author and include the repository
-**https://github.com/GerardoKermitToy/FirewallX** — for example, in an accessible
-“About”, “Credits”, or “Legal information” screen. A separately supplied product
-without a graphical interface requires an accessible graphical attribution
-page, such as a bundled HTML page. An entry only in source code or documentation
-is not sufficient. Copyright notices and the full license text must also be
-retained when redistributing the software.
-
-Borrowing the code also requires recognizing as an author of FirewallX anyone
-who proves possession of the private key corresponding to the certificate in
-the license. Each such author receives a broad perpetual license to the
-borrower's developments that form part of a project or product using FirewallX
-code, including commercial and closed-source developments, to the extent the
-borrower is entitled to license them. Developments outside such projects and
-products are excluded. See the license for the detailed terms.
-
-The program is provided “as is”, without warranties or support obligations.
-The warranty disclaimer and limitation of liability apply to the extent
-permitted by applicable law.
-
-The Portmaster and FirewallXNdisFilter drivers are distributed separately
-under GPLv3; the new license does not apply to them. Third-party component
-licenses remain in effect, including any applicable source disclosure
-obligations.
+Files in `flags/` are excluded from this licence. The Portmaster and
+FirewallXNdisFilter drivers are distributed separately under GPLv3;
+third-party component licences remain in effect.
