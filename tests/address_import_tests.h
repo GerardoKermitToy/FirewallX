@@ -1,6 +1,7 @@
 #pragma once
 #include "../AddressImport.h"
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -34,7 +35,7 @@ inline bool SameValue(const AddrItem& a, const AddrItem& b) {
 inline void SameValues(const std::vector<AddrItem>& a, const std::vector<AddrItem>& b) {
     Require(a.size() == b.size(), "unexpected number of addresses");
     for (size_t i = 0; i < a.size(); ++i)
-        Require(SameValue(a[i], b[i]), "address values or first-occurrence order changed");
+        Require(SameValue(a[i], b[i]), "address values or aggregation order changed");
 }
 
 inline void Expect(std::string_view bytes, std::initializer_list<AddrItem> expected) {
@@ -74,9 +75,9 @@ inline void TestExpressions() {
     Expect("::\r\n0:0:0:0:0:0:0:0/128\r\n[::]/128\n:: - ::", {Item(L"::")});
     Expect("192.168.37.215\n192.168.37.215/32\n192.168.37.222/27\n"
            "192.168.37.192/255.255.255.224\n192.168.37.192 - 192.168.37.223",
-           {Item(L"192.168.37.215"), Item(L"192.168.37.192", 27)});
+           {Item(L"192.168.37.192", 27)});
     Expect("192.0.2.1\r192.0.2.2\n192.0.2.3\r\n192.0.2.4",
-           {Item(L"192.0.2.1"), Item(L"192.0.2.2"), Item(L"192.0.2.3"), Item(L"192.0.2.4")});
+           {Item(L"192.0.2.1"), Item(L"192.0.2.2", 31), Item(L"192.0.2.4")});
     Expect("192.0.2.1 192.0.2.2\n203.0.113.1,203.0.113.2", {Item(L"192.0.2.1"), Item(L"203.0.113.1")});
     Expect("\r\n\r\nnoise with no addresses\n", {});
     Expect({}, {});
@@ -160,6 +161,107 @@ inline void TestRanges() {
     CheckRange("::1-ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe", Ip(L"::1"), Ip(L"ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe"), 254);
 }
 
+inline void TestAggregation() {
+    Expect("192.168.37.192 - 192.168.37.223\n192.168.37.223 - 192.168.37.255",
+           {Item(L"192.168.37.192", 26)});
+    Expect("192.168.37.223 - 192.168.37.255\n192.168.37.192 - 192.168.37.223",
+           {Item(L"192.168.37.192", 26)});
+    Expect("192.168.37.224/27\n192.168.37.192/27", {Item(L"192.168.37.192", 26)});
+    Expect("192.168.37.215\n192.168.37.215/32\n192.168.37.192/26\n192.168.37.224/27",
+           {Item(L"192.168.37.192", 26)});
+    Expect("192.0.2.192/26\n192.0.2.64/26\n192.0.2.128/26\n192.0.2.0/26",
+           {Item(L"192.0.2.0", 24)});
+    Expect("192.0.2.1\n192.0.2.0", {Item(L"192.0.2.0", 31)});
+    Expect("192.0.2.0\n192.0.2.2", {Item(L"192.0.2.0"), Item(L"192.0.2.2")});
+    Expect("192.0.2.64/26\n192.0.2.128/26", {Item(L"192.0.2.64", 26), Item(L"192.0.2.128", 26)});
+    Expect("192.0.2.1-192.0.2.6\n192.0.2.6-192.0.2.14", {Item(L"192.0.2.1", 32),
+        Item(L"192.0.2.2", 31), Item(L"192.0.2.4", 30), Item(L"192.0.2.8", 30),
+        Item(L"192.0.2.12", 31), Item(L"192.0.2.14", 32)});
+    Expect("10.0.1.0-10.0.1.255\n10.0.0.0-10.0.0.255", {Item(L"10.0.0.0", 23)});
+    Expect("255.255.255.255\n128.0.0.0/1\n0.0.0.0/1", {Item(L"0.0.0.0", 0)});
+    Expect("255.255.255.255\n0.0.0.0", {Item(L"0.0.0.0"), Item(L"255.255.255.255")});
+    Expect("255.255.255.255\n255.255.255.254", {Item(L"255.255.255.254", 31)});
+    Expect("192.0.2.1/32\n192.0.2.1", {Item(L"192.0.2.1", 32)});
+    Expect("2001:db8::df-2001:db8::ff\n2001:db8::c0-2001:db8::df",
+           {Item(L"2001:db8::c0", 122)});
+    Expect("2001:db8::c0/122\n2001:db8::40/122\n2001:db8::80/122\n2001:db8::/122",
+           {Item(L"2001:db8::", 120)});
+    Expect("2001:db8::1\n2001:db8::", {Item(L"2001:db8::", 127)});
+    Expect("2001:db8::\n2001:db8::2", {Item(L"2001:db8::"), Item(L"2001:db8::2")});
+    Expect("2001:db8:0:0:8000::/65\n2001:db8::/65", {Item(L"2001:db8::", 64)});
+    Expect("2001:db8:0:1::/64\n2001:db8::/64", {Item(L"2001:db8::", 63)});
+    Expect("2001:db8::1/128\n2001:db8::1", {Item(L"2001:db8::1", 128)});
+    Expect("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff\nffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe",
+           {Item(L"ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe", 127)});
+    Expect("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff\n8000::/1\n::/1", {Item(L"::", 0)});
+    Expect("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff\n::",
+           {Item(L"::"), Item(L"ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff")});
+    Expect("::ffff:192.0.2.1\n192.0.2.1\n::ffff:192.0.2.0/120\n192.0.2.0/24",
+           {Item(L"192.0.2.0", 24), Item(L"::ffff:192.0.2.0", 120)});
+}
+
+inline void TestAggregationCoverage() {
+    uint32_t random = 0x9F38AB12;
+    for (unsigned trial = 0; trial < 24; ++trial) {
+        std::array<std::array<bool, 256>, 2> expected{};
+        std::string input;
+        for (unsigned family = 0; family < 2; ++family) {
+            const IpAddr base = Ip(family ? L"2001:db8::" : L"192.0.2.0");
+            const size_t lastByte = base.len() - 1;
+            for (unsigned i = 0; i < trial * 2 + 1; ++i) {
+                random = random * 1664525u + 1013904223u;
+                unsigned first = (random >> 16) & 255, last = first;
+                IpAddr address = base;
+                address.b[lastByte] = static_cast<uint8_t>(first);
+                input += WideToUtf8(IpToPlainString(address));
+                if (i % 3 == 1) {
+                    const unsigned hostBits = (random >> 8) % 5;
+                    first &= ~((1u << hostBits) - 1);
+                    last = first + (1u << hostBits) - 1;
+                    input += "/" + std::to_string(base.len() * 8 - hostBits);
+                } else if (i % 3 == 2) {
+                    last = std::min(255u, first + ((random >> 8) & 15));
+                    address.b[lastByte] = static_cast<uint8_t>(last);
+                    input += "-" + WideToUtf8(IpToPlainString(address));
+                }
+                input += '\n';
+                for (unsigned value = first; value <= last; ++value) expected[family][value] = true;
+            }
+        }
+        const auto blocks = AddressImport::Parse(input);
+        std::string repeated;
+        for (size_t i = 0; i < blocks.size(); ++i) {
+            const auto& block = blocks[i];
+            repeated += WideToUtf8(block.Text()) + '\n';
+            const auto prefix = [](const AddrItem& item) {
+                return item.prefix < 0 ? static_cast<int>(item.addr.len() * 8) : item.prefix;
+            };
+            if (i) {
+                Require(blocks[i - 1].addr.Cmp(block.addr) < 0, "aggregated subnets are not sorted");
+                Require(prefix(block) != prefix(blocks[i - 1]) || prefix(block) == 0 ||
+                    !IpMatchesPrefix(block.addr, blocks[i - 1].addr, prefix(block) - 1),
+                    "aggregated subnets still contain mergeable siblings");
+            }
+            const unsigned family = block.addr.family == AF_INET6 ? 1u : 0u;
+            Require(prefix(block) >= (family ? 120 : 24) &&
+                IpMatchesPrefix(block.addr, Ip(family ? L"2001:db8::" : L"192.0.2.0"), family ? 120 : 24),
+                "aggregation added addresses outside the imported ranges");
+        }
+        for (unsigned family = 0; family < 2; ++family) {
+            IpAddr address = Ip(family ? L"2001:db8::" : L"192.0.2.0");
+            for (unsigned value = 0; value < 256; ++value) {
+                address.b[address.len() - 1] = static_cast<uint8_t>(value);
+                const auto matches = std::count_if(blocks.begin(), blocks.end(), [&](const AddrItem& block) {
+                    return block.Matches(address);
+                });
+                Require(matches == (expected[family][value] ? 1 : 0),
+                        "aggregation lost an address, added an address or retained an overlap");
+            }
+        }
+        SameValues(AddressImport::Parse(repeated), blocks);
+    }
+}
+
 inline std::string WideBytes(std::u32string_view text, unsigned width, bool bigEndian, bool bom) {
     std::string result;
     const auto unit = [&](uint32_t value) {
@@ -178,8 +280,8 @@ inline std::string WideBytes(std::u32string_view text, unsigned width, bool bigE
 }
 
 inline void TestEncodings() {
-    const auto expected = std::vector<AddrItem>{Item(L"192.0.2.128", 25), Item(L"2001:db8::", 64),
-                                               Item(L"192.0.2.7", 32), Item(L"192.0.2.8", 32)};
+    const auto expected = std::vector<AddrItem>{Item(L"192.0.2.7", 32), Item(L"192.0.2.8", 32),
+                                               Item(L"192.0.2.128", 25), Item(L"2001:db8::", 64)};
     const std::u32string text = U"Мусор 192.0.2.129/25\r\n[2001:db8::9]/ffff:ffff:ffff:ffff::\r"
                                 U"192.0.2.7 – 192.0.2.8\n";
     for (const unsigned width : {2u, 4u}) {
@@ -359,19 +461,36 @@ inline void TestStress() {
     const auto start = std::chrono::steady_clock::now();
     const auto parsed = AddressImport::Parse(bytes);
     const auto elapsed = std::chrono::steady_clock::now() - start;
-    Require(parsed.size() == count, "large import lost unique addresses or retained duplicates");
-    for (unsigned i = 0; i < count; ++i)
-        Require(parsed[i].prefix == -1 && parsed[i].addr.family == AF_INET && parsed[i].addr.b[0] == 10 &&
-                parsed[i].addr.b[1] == 0 && parsed[i].addr.b[2] == i / 256 && parsed[i].addr.b[3] == i % 256,
-                "large import reordered first occurrences");
-    // Хеширование обычно занимает доли секунды; запас допускает Debug/медленную
-    // машину, но отсекает миллиарды сравнений прежнего квадратичного алгоритма.
-    Require(elapsed < std::chrono::seconds(8), "large import regressed to quadratic deduplication");
+    SameValues(parsed, {Item(L"10.0.0.0", 17), Item(L"10.0.128.0", 19), Item(L"10.0.160.0", 20),
+        Item(L"10.0.176.0", 21), Item(L"10.0.184.0", 23), Item(L"10.0.186.0", 24), Item(L"10.0.187.0", 25)});
+    // Соседние адреса сворачиваются в подсети без перебора всего адресного пространства.
+    Require(elapsed < std::chrono::seconds(8), "large import regressed to quadratic aggregation");
+
+    bytes.clear();
+    for (unsigned i = count; i > 0; --i) {
+        const unsigned value = (i - 1) * 2;
+        const auto line = "10." + std::to_string(value >> 16) + "." + std::to_string((value >> 8) & 255) +
+            "." + std::to_string(value & 255) + "\n";
+        bytes += line + line;
+    }
+    const auto sparseStart = std::chrono::steady_clock::now();
+    const auto sparse = AddressImport::Parse(bytes);
+    Require(sparse.size() == count, "sparse import lost addresses, bridged gaps or retained duplicates");
+    for (unsigned i = 0; i < count; ++i) {
+        const unsigned value = i * 2;
+        Require(sparse[i].prefix == -1 && sparse[i].addr.family == AF_INET && sparse[i].addr.b[0] == 10 &&
+            sparse[i].addr.b[1] == (value >> 16) && sparse[i].addr.b[2] == ((value >> 8) & 255) &&
+            sparse[i].addr.b[3] == (value & 255), "sparse import changed addresses or sorting");
+    }
+    Require(std::chrono::steady_clock::now() - sparseStart < std::chrono::seconds(8),
+            "sparse import regressed to quadratic aggregation");
 }
 
 }
 
 inline void Run() {
+    Detail::TestAggregation();
+    Detail::TestAggregationCoverage();
     Detail::TestExpressions();
     Detail::TestRejectedExpressions();
     Detail::TestRanges();

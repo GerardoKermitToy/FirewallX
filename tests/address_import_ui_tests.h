@@ -6,7 +6,7 @@ namespace {
 
 struct AddressImportProbe {
     static inline AddressImportProbe* active = nullptr;
-    HWND dialog = nullptr;
+    HWND dialog = nullptr, picker = nullptr;
     std::wstring path;
     std::string error;
     bool load = false, cancelPicker = false, cancelEditor = false, done = false;
@@ -131,6 +131,27 @@ struct AddressImportProbe {
         }
         return TRUE;
     }
+    void SetPickerName(const std::wstring& value) const {
+        SendMessageW(picker, CDM_SETCONTROLTEXT, edt1, reinterpret_cast<LPARAM>(value.c_str()));
+        HWND name = GetDlgItem(picker, cmb13);
+        if (name) {
+            wchar_t type[64]{};
+            GetClassNameW(name, type, static_cast<int>(std::size(type)));
+            if (wcscmp(type, WC_COMBOBOXEXW) == 0) {
+                if (HWND edit = reinterpret_cast<HWND>(SendMessageW(name, CBEM_GETEDITCONTROL, 0, 0)))
+                    name = edit;
+            }
+            SetWindowTextW(name, value.c_str());
+        }
+        if (HWND edit = GetDlgItem(picker, edt1)) SetWindowTextW(edit, value.c_str());
+    }
+    std::wstring PickerName() const {
+        HWND name = GetDlgItem(picker, cmb13);
+        if (!name) name = GetDlgItem(picker, edt1);
+        wchar_t value[32768]{};
+        GetWindowTextW(name, value, static_cast<int>(std::size(value)));
+        return value;
+    }
     static BOOL CALLBACK DescribeControl(HWND window, LPARAM) {
         wchar_t type[64]{}, text[512]{};
         GetClassNameW(window, type, static_cast<int>(std::size(type)));
@@ -146,6 +167,10 @@ struct AddressImportProbe {
         auto& p = *active;
         if (GetTickCount64() - p.started > 12000) {
             p.Check(false, "address file picker automation timed out");
+            if (p.picker) {
+                std::cerr << "expected import file: " << WideToUtf8(p.path)
+                          << "\nactual picker name: " << WideToUtf8(p.PickerName()) << '\n';
+            }
             HWND popup = nullptr;
             EnumThreadWindows(GetCurrentThreadId(), FindPicker, reinterpret_cast<LPARAM>(&popup));
             if (popup) {
@@ -201,35 +226,45 @@ struct AddressImportProbe {
             return;
         }
         if (p.stage == 1) {
-            HWND picker = nullptr;
-            EnumThreadWindows(GetCurrentThreadId(), FindPicker, reinterpret_cast<LPARAM>(&picker));
-            if (!picker) return;
+            EnumThreadWindows(GetCurrentThreadId(), FindPicker, reinterpret_cast<LPARAM>(&p.picker));
+            if (!p.picker) return;
             p.InspectPaint(GetDlgItem(p.dialog, 175));
-            p.stage = 2;
             if (p.cancelPicker) {
-                PostMessageW(picker, WM_COMMAND, IDCANCEL, 0);
+                p.stage = 4;
+                PostMessageW(p.picker, WM_COMMAND, IDCANCEL, 0);
             } else {
-                SendMessageW(picker, CDM_SETCONTROLTEXT, edt1,
-                             reinterpret_cast<LPARAM>(p.path.c_str()));
-                HWND name = GetDlgItem(picker, cmb13);
-                if (name) {
-                    wchar_t type[64]{};
-                    GetClassNameW(name, type, static_cast<int>(std::size(type)));
-                    if (wcscmp(type, WC_COMBOBOXEXW) == 0) {
-                        if (HWND edit = reinterpret_cast<HWND>(SendMessageW(name, CBEM_GETEDITCONTROL, 0, 0)))
-                            name = edit;
-                    }
-                    SetWindowTextW(name, p.path.c_str());
-                }
-                if (HWND edit = GetDlgItem(picker, edt1)) SetWindowTextW(edit, p.path.c_str());
-                PostMessageW(picker, WM_COMMAND, IDOK, 0);
+                // Shell может ещё восстанавливать прежнюю папку после создания окна.
+                // Сначала явно переходим в каталог, а имя задаём после завершения перехода.
+                p.stage = 2;
+                p.SetPickerName(std::filesystem::path(p.path).parent_path().wstring() + L"\\");
+                PostMessageW(p.picker, WM_COMMAND, IDOK, 0);
             }
             return;
         }
-        if (p.stage == 2 && IsWindowEnabled(p.dialog)) {
+        if (p.stage == 2) {
+            // После перехода в каталог диалог очищает поле имени файла.
+            // CDM_GETFOLDERPATH в современном варианте окна не возвращает путь.
+            if (!p.PickerName().empty()) return;
+            p.SetPickerName(std::filesystem::path(p.path).filename().wstring());
+            p.stage = 3;
+            return;
+        }
+        if (p.stage == 3) {
+            if (p.PickerName() != std::filesystem::path(p.path).filename().wstring()) return;
+            p.stage = 4;
+            PostMessageW(p.picker, WM_COMMAND, IDOK, 0);
+            return;
+        }
+        if (p.stage == 4 && IsWindowEnabled(p.dialog)) {
             p.InspectPaint(GetDlgItem(p.dialog, 175));
-            p.Check(ListView_GetItemCount(GetDlgItem(p.dialog, 169)) == (p.cancelPicker ? 2 : 6),
-                    "file import did not merge and deduplicate the address list");
+            p.Check(ListView_GetItemCount(GetDlgItem(p.dialog, 169)) == (p.cancelPicker ? 2 : 5),
+                    "file import did not aggregate the address list");
+            if (!p.cancelPicker) {
+                wchar_t text[128]{};
+                ListView_GetItemText(GetDlgItem(p.dialog, 169), 3, 0, text, static_cast<int>(std::size(text)));
+                p.Check(std::wstring_view(text) == L"192.168.37.192/26",
+                        "overlapping imported ranges are not displayed as one /26 subnet");
+            }
             KillTimer(nullptr, timer);
             p.done = true;
             if (!p.cancelPicker && !p.cancelEditor && CurrentUiLang() == UiLang::Russian) {
@@ -274,7 +309,8 @@ void AddressImportEditors() {
     {
         std::ofstream stream(file, std::ios::binary);
         stream << "192.168.37.215\n192.168.37.215/27\n192.168.37.215/255.255.255.224\n"
-               << "192.168.37.192 - 192.168.37.223\n081.122.089.112 - 081.122.089.119 , 000 ,\n"
+               << "192.168.37.192 - 192.168.37.223\n192.168.37.223 - 192.168.37.255\n"
+               << "081.122.089.112 - 081.122.089.119 , 000 ,\n"
                << "[2001:db8::1]\n2001:0DB8:0000:0000:0000:0000:0000:0001/128\n2001:db8::1/64";
         Require(stream.good(), "cannot create address import UI fixture");
     }
@@ -302,10 +338,18 @@ void AddressImportEditors() {
         Require(probe.done && probe.error.empty(), probe.error.empty()
             ? "address import file picker probe did not run" : probe.error.c_str());
         Require(accepted != probe.cancelEditor, "address import editor return value is wrong");
-        Require(items.size() == (probe.cancelEditor ? 3u : probe.cancelPicker ? 2u : 6u),
+        Require(items.size() == (probe.cancelEditor ? 3u : probe.cancelPicker ? 2u : 5u),
                 "address file import result is wrong");
         if (probe.cancelEditor) Require(items == before, "cancelled import changed the caller's addresses");
-        else Require(items[0] == host && items[1] == other, "import reordered existing addresses");
+        else {
+            Require(items[0] == host && items[1] == other, "import reordered existing addresses");
+            if (!probe.cancelPicker) {
+                AddrItem network;
+                Require(ParseIpAddr(L"192.168.37.192", network.addr), "invalid aggregated subnet fixture");
+                network.prefix = 26;
+                Require(items[3] == network, "file import did not retain the aggregated /26 subnet");
+            }
+        }
     }
     std::filesystem::remove(file);
     SetUiLang(original);

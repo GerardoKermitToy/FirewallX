@@ -109,6 +109,36 @@ void AppendRange(IpAddr first, const IpAddr& last, std::vector<AddrItem>& out) {
     }
 }
 
+void AggregateAddresses(std::vector<AddrItem>& items) {
+    const auto prefix = [](const AddrItem& item) {
+        return item.prefix < 0 ? static_cast<int>(item.addr.len() * 8) : item.prefix;
+    };
+    // Широкая подсеть идёт раньше вложенных. Для одинаковых записей сохраняем
+    // первое представление одиночного адреса: без маски либо с /32 или /128.
+    std::stable_sort(items.begin(), items.end(), [&](const AddrItem& a, const AddrItem& b) {
+        const int order = a.addr.Cmp(b.addr);
+        return order < 0 || (order == 0 && prefix(a) < prefix(b));
+    });
+    size_t count = 0;
+    for (const AddrItem item : items) {
+        if (count && prefix(items[count - 1]) <= prefix(item) &&
+            IpMatchesPrefix(item.addr, items[count - 1].addr, prefix(items[count - 1]))) continue;
+        items[count++] = item;
+        // Две соседние половины сворачиваются в родителя. Повторяем до упора,
+        // но не объединяем через пропуски, между IP-семьями или через конец /0.
+        while (count > 1) {
+            auto& left = items[count - 2];
+            const auto& right = items[count - 1];
+            const int bits = prefix(left);
+            if (!bits || bits != prefix(right) || !IpMatchesPrefix(right.addr, left.addr, bits - 1)) break;
+            left.prefix = bits - 1;
+            ApplyPrefix(left.addr, left.prefix, false);
+            --count;
+        }
+    }
+    items.resize(count);
+}
+
 struct Token {
     std::string_view text;
     size_t end = 0;
@@ -344,7 +374,7 @@ std::vector<AddrItem> Parse(std::string_view bytes) {
         else line.push_back('\x01');
     }
     ParseLine(line, result);
-    DeduplicateAddresses(result);
+    AggregateAddresses(result);
     return result;
 }
 
