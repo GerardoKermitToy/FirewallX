@@ -1380,6 +1380,7 @@ LRESULT App::WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         monitor_.SetRuleStore(&rules_);
         monitor_.SetPolicy(policy_);
         monitor_.SetBandwidthRequest(portmaster_request_bandwidth_stats);
+        DriverTraffic::Open();
         monitor_.Start(warn_, h, kMsgMonitorReady);
         RefreshServiceState();
         SyncMenu();

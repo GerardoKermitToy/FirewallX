@@ -18,6 +18,26 @@ enum BytesSource : uint8_t {
     BytesDriver = 2,
 };
 
+// Только драйверные приращения; общие для окна и службы, независимо от FlowStore.
+namespace DriverTraffic {
+struct Totals {
+    uint64_t sent = 0, recv = 0;
+};
+DWORD Open(const wchar_t* mappingName = nullptr);
+Totals Read() noexcept;
+void Add(uint64_t sent, uint64_t recv) noexcept;
+
+template <class Entry>
+void AddBandwidthBatch(const Entry* entries, uint32_t count, bool reverse = false) noexcept {
+    uint64_t sent = 0, recv = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        sent += entries[i].transmitted_bytes;
+        recv += entries[i].received_bytes;
+    }
+    Add(reverse ? recv : sent, reverse ? sent : recv);
+}
+}
+
 #pragma pack(push, 1)
 struct BandwidthEntryV4 {
     uint8_t local_ip[4];
@@ -392,16 +412,17 @@ public:
     void AddBandwidth(const FlowKey& key, uint64_t sent, uint64_t recv);
     // KextClient передаёт bandwidth уже массивом. Весь массив применяется под
     // одним замком и с одной отметкой времени вместо lock/unlock на каждую строку.
+    // accountTraffic ставит только получатель устройства, не повторный pipe-разбор.
     void AddBandwidthBatch(uint8_t protocol,
                            const pmkext::BandwidthValueV4* entries,
-                           uint32_t count);
+                           uint32_t count, bool accountTraffic = false);
     void AddBandwidthBatch(uint8_t protocol,
                            const pmkext::BandwidthValueV6* entries,
-                           uint32_t count);
+                           uint32_t count, bool accountTraffic = false);
     void AddNdisBandwidthBatch(uint8_t protocol,
-                                const firewallxndisfilter::Client::BandwidthV4* entries, uint32_t count, uint32_t interfaceIndex = 0);
+                                const firewallxndisfilter::Client::BandwidthV4* entries, uint32_t count, uint32_t interfaceIndex = 0, bool accountTraffic = false);
     void AddNdisBandwidthBatch(uint8_t protocol,
-                                const firewallxndisfilter::Client::BandwidthV6* entries, uint32_t count, uint32_t interfaceIndex = 0);
+                                const firewallxndisfilter::Client::BandwidthV6* entries, uint32_t count, uint32_t interfaceIndex = 0, bool accountTraffic = false);
     // Возвращает поколение строки либо 0, когда отображаемый учёт выключен.
     uint64_t NoteConnection(const FlowKey& key, const ConnEvent& event);
     // Создаёт/обновляет строку и сразу помечает её заблокированной под одним
@@ -489,7 +510,7 @@ private:
         const FlowKey& key, DWORD pid, uint64_t generation);
     ConnectionRecord* NdisConnectionLocked(const FlowKey& key, bool newAttempt = false);
     template <class Value>
-    void AddNdisBandwidth(uint8_t protocol, const Value* entries, uint32_t count, uint32_t interfaceIndex);
+    void AddNdisBandwidth(uint8_t protocol, const Value* entries, uint32_t count, uint32_t interfaceIndex, bool accountTraffic);
     uint64_t NextGenerationLocked();
     ProcessConnections& GroupLocked(TrafficGroupKey group);
     ConnectionOwnerIndexEntry& OwnerLocked(const FlowKey& key,

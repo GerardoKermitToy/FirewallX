@@ -149,11 +149,13 @@ void ConnectionEvent(void* context, const Connection* connection,
     Events().HandleNdis(*connection, payload, size);
 }
 
-template <class Bandwidth>
+template <class Bandwidth, bool fromDriver>
 void BandwidthEvent(void* context, uint8_t protocol, uint32_t interface_index,
                     const Bandwidth* entries, uint32_t count) noexcept {
     auto* route = static_cast<ServiceRoute*>(context);
     if (route) {
+        const bool reverse = net::SharedNetworkInterfaces().ReverseNdisTraffic(interface_index);
+        DriverTraffic::AddBandwidthBatch(entries, count, reverse);
         constexpr uint8_t type = sizeof(Bandwidth) == sizeof(Client::BandwidthV4) ? 5 : 6;
         RecordHeader(route->record, type, 9 + sizeof(Bandwidth) * count);
         uint8_t* body = route->record.data() + 5;
@@ -164,22 +166,24 @@ void BandwidthEvent(void* context, uint8_t protocol, uint32_t interface_index,
         std::memcpy(body + 9, entries, sizeof(Bandwidth) * count);
         if (ForwardRecord(route)) return;
     }
-    FlowStore::Instance().AddNdisBandwidthBatch(protocol, entries, count, interface_index);
+    FlowStore::Instance().AddNdisBandwidthBatch(protocol, entries, count, interface_index,
+                                                fromDriver && !route);
 }
 
+template <bool fromDriver>
 Client::Callbacks Callbacks(ServiceRoute* route = nullptr) {
     Client::Callbacks callbacks;
     callbacks.context = route;
     callbacks.on_connection_v4 = ConnectionEvent<Client::ConnectionV4>;
     callbacks.on_connection_v6 = ConnectionEvent<Client::ConnectionV6>;
-    callbacks.on_bandwidth_v4 = BandwidthEvent<Client::BandwidthV4>;
-    callbacks.on_bandwidth_v6 = BandwidthEvent<Client::BandwidthV6>;
+    callbacks.on_bandwidth_v4 = BandwidthEvent<Client::BandwidthV4, fromDriver>;
+    callbacks.on_bandwidth_v6 = BandwidthEvent<Client::BandwidthV6, fromDriver>;
     return callbacks;
 }
 
 RPC_STATUS ReceiveRecord(void*, const byte* data, unsigned long size) noexcept {
     if (!data) [[unlikely]] return ERROR_INVALID_DATA;
-    return Client::DispatchRecord({ data, size }, Callbacks());
+    return Client::DispatchRecord({ data, size }, Callbacks<false>());
 }
 
 struct ProxySession {
@@ -394,7 +398,7 @@ void RunDirect(bool service) {
             Events().BeginDriverSession(session);
             const bool started = !route || route->server.Start() == ERROR_SUCCESS;
             if (started) {
-                ReaderContext reader{ &client, Callbacks(route ? &*route : nullptr) };
+                ReaderContext reader{ &client, Callbacks<true>(route ? &*route : nullptr) };
                 const HANDLE thread = CreateThread(nullptr, 0, ReadEvents, &reader, 0, nullptr);
                 if (thread) {
                     g_ready.store(true, std::memory_order_release);

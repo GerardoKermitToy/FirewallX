@@ -113,6 +113,7 @@ struct Snapshot {
     SnapshotArray<ProcItem> procs;
     // Все соединения снимка принадлежат одному массиву; ProcItem хранит диапазон.
     SnapshotArray<ConnItem> conns;
+    // Общие накопительные байты обоих драйверов, а не сумма строк снимка.
     uint64_t totalSent = 0, totalRecv = 0;
     size_t connCount = 0;
     size_t hiddenCount = 0;

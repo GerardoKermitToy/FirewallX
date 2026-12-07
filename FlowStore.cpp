@@ -1,4 +1,5 @@
 #include "FlowStore.h"
+#include "AppInfo.h"
 #include "MacroAddr.h"
 #include "SystemInfo.h"
 #include "StorageMaintenance.h"
@@ -8,8 +9,71 @@
 #include <cstdio>
 #include <cstring>
 #include <iterator>
+#include <sddl.h>
 #include <unordered_set>
 #include <utility>
+
+namespace DriverTraffic {
+namespace {
+struct alignas(8) Shared {
+    volatile LONG64 sent = 0, recv = 0;
+};
+struct Memory {
+    HANDLE mapping = nullptr;
+    std::atomic<Shared*> shared{ nullptr };
+    ~Memory() {
+        if (Shared* view = shared.load()) UnmapViewOfFile(view);
+        if (mapping) CloseHandle(mapping);
+    }
+};
+Memory& State() { static Memory memory; return memory; }
+}
+
+DWORD Open(const wchar_t* mappingName) {
+    static std::mutex mutex;
+    std::lock_guard lock(mutex);
+    auto& memory = State();
+    if (memory.shared.load()) return ERROR_SUCCESS;
+    if (!mappingName) mappingName = AppInfo::kTrafficTotalsMapping;
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:P(A;;GA;;;SY)(A;;GA;;;BA)", SDDL_REVISION_1, &descriptor, nullptr))
+        return GetLastError();
+    SECURITY_ATTRIBUTES security{ sizeof(security), descriptor, FALSE };
+    // Общая память без файла: существующие значения повторно не инициализируем.
+    HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, &security,
+        PAGE_READWRITE, 0, sizeof(Shared), mappingName);
+    DWORD error = mapping ? ERROR_SUCCESS : GetLastError();
+    LocalFree(descriptor);
+    if (error) return error;
+    auto* shared = static_cast<Shared*>(MapViewOfFile(
+        mapping, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(Shared)));
+    if (!shared) {
+        error = GetLastError();
+        CloseHandle(mapping);
+        return error;
+    }
+    memory.mapping = mapping;
+    memory.shared.store(shared);
+    return ERROR_SUCCESS;
+}
+
+Totals Read() noexcept {
+    Shared* shared = State().shared.load();
+    if (!shared) return {};
+    return {
+        static_cast<uint64_t>(InterlockedCompareExchange64(&shared->sent, 0, 0)),
+        static_cast<uint64_t>(InterlockedCompareExchange64(&shared->recv, 0, 0))
+    };
+}
+
+void Add(uint64_t sent, uint64_t recv) noexcept {
+    Shared* shared = State().shared.load();
+    if (!shared) return;
+    if (sent) InterlockedExchangeAdd64(&shared->sent, static_cast<LONG64>(sent));
+    if (recv) InterlockedExchangeAdd64(&shared->recv, static_cast<LONG64>(recv));
+}
+}
 
 namespace {
 
@@ -1007,10 +1071,13 @@ void FlowStore::AddBandwidth(const FlowKey& key, uint64_t sent,
 
 void FlowStore::AddBandwidthBatch(
     uint8_t protocol, const pmkext::BandwidthValueV4* entries,
-    uint32_t count) {
+    uint32_t count, bool accountTraffic) {
+    if (!entries && count) return;
     const Proto proto = ProtoFromNumber(protocol);
-    if ((!entries && count) || !enabled_.load(std::memory_order_relaxed) ||
-        !ProtoInOsTables(proto)) return;
+    if (!enabled_.load(std::memory_order_relaxed) || !ProtoInOsTables(proto)) {
+        if (accountTraffic) DriverTraffic::AddBandwidthBatch(entries, count);
+        return;
+    }
 
     std::lock_guard<std::mutex> lock(mtx_);
     const ULONGLONG now = GetTickCount64();
@@ -1018,8 +1085,11 @@ void FlowStore::AddBandwidthBatch(
     const TrafficPeriod period = bandwidthPollManaged_
         ? bandwidthPoll_ : TrafficPeriod{ bandwidthTick_[category], now };
     bandwidthTick_[category] = now;
+    uint64_t sent = 0, recv = 0;
     for (uint32_t index = 0; index < count; ++index) {
         const pmkext::BandwidthValueV4& entry = entries[index];
+        sent += entry.transmitted_bytes;
+        recv += entry.received_bytes;
         const FlowKey key = MakeFlowKey(
             proto, IpFromRaw(entry.local_ip), IpFromRaw(entry.remote_ip),
             entry.local_port, entry.remote_port);
@@ -1027,14 +1097,18 @@ void FlowStore::AddBandwidthBatch(
             key, entry.transmitted_bytes, entry.received_bytes, now,
             &period);
     }
+    if (accountTraffic) DriverTraffic::Add(sent, recv);
 }
 
 void FlowStore::AddBandwidthBatch(
     uint8_t protocol, const pmkext::BandwidthValueV6* entries,
-    uint32_t count) {
+    uint32_t count, bool accountTraffic) {
+    if (!entries && count) return;
     const Proto proto = ProtoFromNumber(protocol);
-    if ((!entries && count) || !enabled_.load(std::memory_order_relaxed) ||
-        !ProtoInOsTables(proto)) return;
+    if (!enabled_.load(std::memory_order_relaxed) || !ProtoInOsTables(proto)) {
+        if (accountTraffic) DriverTraffic::AddBandwidthBatch(entries, count);
+        return;
+    }
 
     std::lock_guard<std::mutex> lock(mtx_);
     const ULONGLONG now = GetTickCount64();
@@ -1042,8 +1116,11 @@ void FlowStore::AddBandwidthBatch(
     const TrafficPeriod period = bandwidthPollManaged_
         ? bandwidthPoll_ : TrafficPeriod{ bandwidthTick_[category], now };
     bandwidthTick_[category] = now;
+    uint64_t sent = 0, recv = 0;
     for (uint32_t index = 0; index < count; ++index) {
         const pmkext::BandwidthValueV6& entry = entries[index];
+        sent += entry.transmitted_bytes;
+        recv += entry.received_bytes;
         const FlowKey key = MakeFlowKey(
             proto, IpFromRaw(entry.local_ip), IpFromRaw(entry.remote_ip),
             entry.local_port, entry.remote_port);
@@ -1051,6 +1128,7 @@ void FlowStore::AddBandwidthBatch(
             key, entry.transmitted_bytes, entry.received_bytes, now,
             &period);
     }
+    if (accountTraffic) DriverTraffic::Add(sent, recv);
 }
 
 bool FlowStore::MarkConnectionForRemovalLocked(const FlowKey& key, DWORD pid,
@@ -2094,9 +2172,16 @@ FlowStore::ConnectionRecord* FlowStore::NdisConnectionLocked(
 }
 
 template <class Value>
-void FlowStore::AddNdisBandwidth(uint8_t protocol, const Value* entries, uint32_t count, uint32_t interfaceIndex) {
-    if ((!entries && count) || !enabled_.load(std::memory_order_relaxed)) return;
+void FlowStore::AddNdisBandwidth(uint8_t protocol, const Value* entries, uint32_t count, uint32_t interfaceIndex, bool accountTraffic) {
+    if (!entries && count) return;
+    const bool enabled = enabled_.load(std::memory_order_relaxed);
+    if (!enabled && !accountTraffic) return;
     const bool reverse = net::SharedNetworkInterfaces().ReverseNdisTraffic(interfaceIndex);
+    if (!enabled) {
+        if (accountTraffic) DriverTraffic::AddBandwidthBatch(entries, count, reverse);
+        return;
+    }
+    uint64_t totalSent = 0, totalRecv = 0;
     const ULONGLONG now = GetTickCount64();
     std::lock_guard<std::mutex> lock(mtx_);
     std::shared_ptr<const std::wstring> interfaceName;
@@ -2119,6 +2204,8 @@ void FlowStore::AddNdisBandwidth(uint8_t protocol, const Value* entries, uint32_
         }
         const uint64_t sent = reverse ? entry.received_bytes : entry.transmitted_bytes;
         const uint64_t recv = reverse ? entry.transmitted_bytes : entry.received_bytes;
+        totalSent += sent;
+        totalRecv += recv;
         details.sent += sent;
         details.recv += recv;
         details.periodSent += sent;
@@ -2132,16 +2219,17 @@ void FlowStore::AddNdisBandwidth(uint8_t protocol, const Value* entries, uint32_
         details.lastChangedAt = now;
         connection->lastActivity = now;
     }
+    if (accountTraffic) DriverTraffic::Add(totalSent, totalRecv);
 }
 
 void FlowStore::AddNdisBandwidthBatch(uint8_t protocol,
-    const firewallxndisfilter::Client::BandwidthV4* entries, uint32_t count, uint32_t interfaceIndex) {
-    AddNdisBandwidth(protocol, entries, count, interfaceIndex);
+    const firewallxndisfilter::Client::BandwidthV4* entries, uint32_t count, uint32_t interfaceIndex, bool accountTraffic) {
+    AddNdisBandwidth(protocol, entries, count, interfaceIndex, accountTraffic);
 }
 
 void FlowStore::AddNdisBandwidthBatch(uint8_t protocol,
-    const firewallxndisfilter::Client::BandwidthV6* entries, uint32_t count, uint32_t interfaceIndex) {
-    AddNdisBandwidth(protocol, entries, count, interfaceIndex);
+    const firewallxndisfilter::Client::BandwidthV6* entries, uint32_t count, uint32_t interfaceIndex, bool accountTraffic) {
+    AddNdisBandwidth(protocol, entries, count, interfaceIndex, accountTraffic);
 }
 
 void FlowStore::ResetHost() {

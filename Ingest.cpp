@@ -259,6 +259,19 @@ void DeactivateDriverSession(uint64_t session) noexcept {
     if (ended) Ingest::Instance().EndDriverSession(ended);
 }
 
+// Получатель устройства прибавляет байты; pipe-клиент только обновляет строки.
+template <bool accountTraffic>
+void SetBandwidthCallbacks(pmkext::KextClient& driver) {
+    driver.onBandwidthStatsV4 = [](uint8_t protocol,
+        const pmkext::BandwidthValueV4* entries, uint32_t count) noexcept {
+        FlowStore::Instance().AddBandwidthBatch(protocol, entries, count, accountTraffic);
+    };
+    driver.onBandwidthStatsV6 = [](uint8_t protocol,
+        const pmkext::BandwidthValueV6* entries, uint32_t count) noexcept {
+        FlowStore::Instance().AddBandwidthBatch(protocol, entries, count, accountTraffic);
+    };
+}
+
 // После рукопожатия pipe передаёт запись драйвера без собственной оболочки;
 // здесь проверяется только штатный пятибайтовый заголовок потока драйвера.
 RPC_STATUS ReceiveDriverRecord(
@@ -381,6 +394,7 @@ ProxySessionResult RunProxySession(pmkext::KextClient* driver,
     ProxySessionContext session{ driver, &client };
     client.SetConnectionCallback(ProxyConnectionChanged, &session);
     client.SetReceiveCallback(ReceiveDriverRecord, driver);
+    SetBandwidthCallbacks<false>(*driver);
 
     if (g_proxyWake) ResetEvent(g_proxyWake);
     const RPC_STATUS status = client.Start();
@@ -536,6 +550,7 @@ void RunDesktopDriver(pmkext::KextClient* driver, bool& startupSignalled) {
     // UI запросит фоновый снимок уже существующих соединений, не дожидаясь
     // следующего секундного такта.
     Ingest::Instance().SourceChanged();
+    SetBandwidthCallbacks<true>(*driver);
 
     if (!driver->startReadLoop() || !driver->ioctlStartProcessMonitoring()) {
         const DWORD error = driver->lastError();
@@ -657,6 +672,12 @@ bool ForwardDriverRecord(
     const uint8_t* record,
     uint32_t recordSize) noexcept {
     auto* const proxy = static_cast<ServiceProxyContext*>(context);
+    // Bandwidth разбираем и учитываем здесь даже при пересылке; второй раз
+    // локально его не диспетчеризуем. Pipe-клиент только обновит свои строки.
+    const auto type = static_cast<pmkext::InfoType>(record[0]);
+    const bool bandwidth = type == pmkext::InfoType::BandwidthStatsV4 ||
+                           type == pmkext::InfoType::BandwidthStatsV6;
+    if (bandwidth) proxy->driver->dispatchOne(type, record + 5, recordSize - 5);
     AcquireSRWLockExclusive(&proxy->processLock);
     bool forwarded = false;
     if (!proxy->processLocally) {
@@ -671,7 +692,7 @@ bool ForwardDriverRecord(
         }
     }
     ReleaseSRWLockExclusive(&proxy->processLock);
-    return forwarded;
+    return forwarded || bandwidth;
 }
 
 void RunServiceLoop(pmkext::KextClient* driver, ServiceProxyContext& proxy) {
@@ -691,6 +712,11 @@ void RunServiceLoop(pmkext::KextClient* driver, ServiceProxyContext& proxy) {
         Ingest::Instance().ExpireSniAssemblies();
         FlowStore::Instance().Maintain();
         pmkext::ProcessTable::Instance().maintain();
+        // Без desktop нет Monitor, но накопительные байты должны обновляться.
+        AcquireSRWLockShared(&proxy.processLock);
+        const bool local = proxy.processLocally;
+        ReleaseSRWLockShared(&proxy.processLock);
+        if (local) driver->sendGetBandwidthStats();
         if ((++ticks % 60) == 0) [[unlikely]] driver->sendCleanEndedConnections();
     }
 }
@@ -766,6 +792,7 @@ void RunServiceDriver(pmkext::KextClient* driver, bool& startupSignalled) {
     Ingest::Instance().SetAppInterfacesActive(!proxy.clientConnected);
     ReleaseSRWLockExclusive(&proxy.processLock);
 
+    SetBandwidthCallbacks<true>(*driver);
     driver->onRawRecord = ForwardDriverRecord;
     driver->onRawRecordContext = &proxy;
     if (!driver->startReadLoop() || !driver->ioctlStartProcessMonitoring()) {
@@ -1205,6 +1232,12 @@ void portmaster_prepare_desktop_exit(bool serviceInstalled) {
 
 void portmaster_start(HWND failureWindow, UINT failureMessage,
                       pmkext::KextClient::LogLineCallback onLogLine) {
+    const DWORD totalsError = DriverTraffic::Open();
+    if (totalsError != ERROR_SUCCESS) {
+        g_driverStartError.store(totalsError, std::memory_order_release);
+        NotifyDriverStartFailure(failureWindow, failureMessage, totalsError);
+        return;
+    }
     firewallxndisfilter_start();
     AcquireSRWLockShared(&g_driverLock);
     const bool alreadyStarted = g_driver != nullptr;
@@ -1237,18 +1270,6 @@ void portmaster_start(HWND failureWindow, UINT failureMessage,
     };
     driver->onProcessCreated = [](const pmkext::ProcessCreated*, uint32_t) noexcept {
         Ingest::Instance().ProcessEventsChanged();
-    };
-    driver->onBandwidthStatsV4 = [](
-        uint8_t protocol,
-        const pmkext::BandwidthValueV4* stats,
-        uint32_t count) noexcept {
-        FlowStore::Instance().AddBandwidthBatch(protocol, stats, count);
-    };
-    driver->onBandwidthStatsV6 = [](
-        uint8_t protocol,
-        const pmkext::BandwidthValueV6* stats,
-        uint32_t count) noexcept {
-        FlowStore::Instance().AddBandwidthBatch(protocol, stats, count);
     };
     driver->onConnectionEndV4 = [](
         const pmkext::ConnectionEndV4* connection) noexcept {

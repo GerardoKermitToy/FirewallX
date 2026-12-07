@@ -62,6 +62,8 @@ inline const wchar_t* AuthorUrl() noexcept {
 // user_version, поэтому смена версии схемы правил настройки не затрагивает.
 // ---------------------------------------------------------------------------
 inline constexpr wchar_t kSettingsDb[] = L"settings.db";
+inline constexpr wchar_t kTrafficTotalsMapping[] =
+    FIREWALLX_WIDEN("Global\\" FIREWALLX_PRODUCT ".TrafficTotals.v1");
 
 // Прежнее имя той же константы. Отдельной базы правил больше нет; имя
 // оставлено, чтобы точки вызова не разошлись с этим определением.

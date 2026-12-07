@@ -406,6 +406,67 @@ struct StorageTestAccess {
         }
     }
 
+    static void TestDriverTraffic() {
+        ScopedSnapshotTables tables;
+        Monitor monitor;
+        monitor.estatsOk_ = false;
+        monitor.SetShowPassive(true);
+        auto& store = FlowStore::Instance();
+        const auto before = DriverTraffic::Read();
+        store.Enable(false);
+        pmkext::BandwidthValueV4 host{};
+        const uint8_t local[] = { 10, 0, 0, 1 }, remote[] = { 11, 0, 0, 1 };
+        std::memcpy(host.local_ip, local, sizeof(local));
+        std::memcpy(host.remote_ip, remote, sizeof(remote));
+        host.local_port = 40000;
+        host.remote_port = 443;
+        host.transmitted_bytes = 0x100000000ull + 100;
+        host.received_bytes = 200;
+        store.AddBandwidthBatch(6, &host, 1, true);
+        firewallxndisfilter::Client::BandwidthV6 ndis{};
+        ndis.transmitted_bytes = 300;
+        ndis.received_bytes = 400;
+        store.AddNdisBandwidthBatch(17, &ndis, 1, 0, true);
+        store.Enable(true);
+        auto totals = DriverTraffic::Read();
+        CheckStorage(totals.sent == before.sent + 0x100000000ull + 400 &&
+                     totals.recv == before.recv + 600,
+                     "driver totals did not accumulate both sources without a display store");
+
+        FlowStore::SystemSnapshot system;
+        FlowStore::SystemTcpConnection row;
+        row.key = MakeFlowKey(Proto::Tcp, IpAddr::Raw4(local),
+                             IpAddr::Raw4(remote), 40000, 443);
+        row.pid = GetCurrentProcessId();
+        row.state = MIB_TCP_STATE_ESTAB;
+        row.sent = row.recv = 10000000;
+        row.countersRead = true;
+        system.tcpV4.push_back(row);
+        system.tcpV4Valid = true;
+        store.ReplaceSystemSnapshot(system);
+        store.AddBandwidthBatch(6, &host, 1, true);
+        totals = DriverTraffic::Read();
+        CheckStorage(totals.sent == before.sent + 0x200000000ull + 500 &&
+                     totals.recv == before.recv + 800,
+                     "display-mode bandwidth did not update the shared counters");
+        store.AddBandwidthBatch(6, &host, 1, false);
+        CheckStorage(DriverTraffic::Read().sent == totals.sent,
+                     "forwarded bandwidth was counted a second time");
+        Snapshot snapshot;
+        monitor.BuildSnapshot(snapshot, true);
+        CheckStorage(!snapshot.conns.empty() && snapshot.conns[0].sent == row.sent &&
+                     snapshot.conns[0].bytesFrom == BytesEstats,
+                     "system counter fixture did not reach the connection row");
+        CheckStorage(snapshot.totalSent == totals.sent && snapshot.totalRecv == totals.recv,
+                     "system bytes changed cumulative driver totals");
+        store.ResetHost();
+        store.Reset();
+        monitor.SetShowPassive(false);
+        monitor.BuildSnapshot(snapshot, false);
+        CheckStorage(snapshot.totalSent == totals.sent && snapshot.totalRecv == totals.recv,
+                     "reset or passive/tray filtering changed cumulative totals");
+    }
+
     static void TestMonitor() {
         Monitor monitor;
         constexpr size_t count = 20000;
@@ -761,8 +822,46 @@ struct StorageTestAccess {
     }
 };
 
-int main() {
+int main(int argc, char* argv[]) {
     try {
+        const bool child = argc == 2;
+        const std::string name = child ? argv[1] : "Local\\FirewallX.TrafficTotals.test." +
+            std::to_string(GetCurrentProcessId());
+        const std::wstring mappingName(name.begin(), name.end());
+        // Тестовый объект с обычным DACL доступен дочернему процессу без повышения прав.
+        HANDLE testMapping = child ? nullptr : CreateFileMappingW(INVALID_HANDLE_VALUE,
+            nullptr, PAGE_READWRITE, 0, sizeof(uint64_t) * 2, mappingName.c_str());
+        CheckStorage(child || testMapping, "could not create isolated counter mapping");
+        CheckStorage(DriverTraffic::Open(mappingName.c_str()) == ERROR_SUCCESS,
+                     "could not open shared traffic counters");
+        if (child) {
+            for (int i = 0; i < 10000; ++i) DriverTraffic::Add(3, 7);
+            return 0;
+        }
+        wchar_t executable[MAX_PATH]{};
+        CheckStorage(GetModuleFileNameW(nullptr, executable, MAX_PATH) != 0,
+                     "could not locate counter test executable");
+        std::wstring command = L"\"" + std::wstring(executable) + L"\" " + mappingName;
+        STARTUPINFOW startup{ sizeof(startup) };
+        PROCESS_INFORMATION process{};
+        CheckStorage(CreateProcessW(executable, command.data(), nullptr, nullptr, FALSE,
+                                   CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process) != FALSE,
+                     "could not start shared counter writer");
+        for (int i = 0; i < 10000; ++i) DriverTraffic::Add(5, 11);
+        const DWORD waited = WaitForSingleObject(process.hProcess, 10000);
+        DWORD code = 1;
+        GetExitCodeProcess(process.hProcess, &code);
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+        const auto totals = DriverTraffic::Read();
+        CloseHandle(testMapping);
+        CheckStorage(waited == WAIT_OBJECT_0 && code == 0 &&
+                     totals.sent == 80000 && totals.recv == 180000,
+                     "concurrent processes lost updates or reset shared traffic");
+        CheckStorage(DriverTraffic::Open(mappingName.c_str()) == ERROR_SUCCESS &&
+                     DriverTraffic::Read().sent == totals.sent,
+                     "reopening shared memory reset cumulative traffic");
+        StorageTestAccess::TestDriverTraffic();
         SetUiLang(UiLang::English);
         TestHashStorage();
         TestHashVariants();

@@ -648,8 +648,6 @@ void Monitor::BuildSnapshot(Snapshot& out, bool buildDisplay) {
     // Snapshot возвращается worker-у после O(1)-обмена с UI. Массивы имеют
     // точный текущий размер, без запаса ёмкости и отдельных массивов на процесс.
     out.displayReady = buildDisplay;
-    out.totalSent = 0;
-    out.totalRecv = 0;
     out.connCount = 0;
     out.hiddenCount = 0;
     out.driverOnlyFlows = 0;
@@ -891,11 +889,12 @@ void Monitor::BuildSnapshot(Snapshot& out, bool buildDisplay) {
                 node.conns.begin(), node.conns.end(),
                 [](const ConnItem& connection) { return connection.finished; });
         }
-        out.totalSent += node.sent;
-        out.totalRecv += node.recv;
         out.connCount += node.conns.size();
     }
 
+    const auto totals = DriverTraffic::Read();
+    out.totalSent = totals.sent;
+    out.totalRecv = totals.recv;
     PruneCaches(cacheRuleMatches);
 
     if (buildDisplay) {
