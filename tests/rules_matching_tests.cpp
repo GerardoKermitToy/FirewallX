@@ -2727,6 +2727,11 @@ void TestServiceRefreshNotifications() {
 int main(int argc, char** argv) {
     if (argc == 7 && std::strcmp(argv[1], "--socks-desktop-holder") == 0)
         return SocksProxyTests::RunShutdownChild();
+    if (argc == 2 && std::strcmp(argv[1], "--service-control-only") == 0) {
+        ServiceShutdownTests::RunRemoval();
+        std::cout << "Service control tests passed\n";
+        return 0;
+    }
     SocksProxyTests::Run();
     ServiceShutdownTests::Run();
     if (argc == 2 && std::strcmp(argv[1], "--socks-only") == 0) {

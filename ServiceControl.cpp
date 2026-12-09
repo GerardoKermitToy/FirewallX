@@ -395,9 +395,11 @@ bool ServiceStop(std::wstring& error) {
     SERVICE_STATUS_PROCESS ssp{};
     DWORD need = 0;
     bool ok = true;
-    if (QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO,
-                             reinterpret_cast<LPBYTE>(&ssp), sizeof(ssp), &need) &&
-        ssp.dwCurrentState != SERVICE_STOPPED) {
+    if (!QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO,
+                              reinterpret_cast<LPBYTE>(&ssp), sizeof(ssp), &need)) {
+        error = FormatWinError(GetLastError());
+        ok = false;
+    } else if (ssp.dwCurrentState != SERVICE_STOPPED) {
         SERVICE_STATUS st{};
         if (!ControlService(svc, SERVICE_CONTROL_STOP, &st)) {
             const DWORD err = GetLastError();
@@ -440,10 +442,9 @@ bool ServiceStart(std::wstring& error) {
 bool ServiceRemove(std::wstring& error) {
     error.clear();
 
-    // остановка перед удалением: иначе служба уйдёт в состояние
-    // «помечена на удаление» и исчезнет только после перезагрузки
-    std::wstring ignored;
-    ServiceStop(ignored);
+    // Удаляем только после подтверждённой остановки, иначе работающая служба
+    // останется помеченной на удаление.
+    if (!ServiceStop(error)) return false;
 
     SC_HANDLE scm = OpenManager(SC_MANAGER_CONNECT, error);
     if (!scm) return false;

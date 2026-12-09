@@ -83,8 +83,77 @@ struct FlowStore {
     static FlowStore& Instance() { static FlowStore value; return value; }
     void Enable(bool) {}
 };
+
+// Модель удаления службы: все обращения к SCM и ожидания остаются внутри теста.
+struct RemovalProbe {
+    DWORD state = SERVICE_RUNNING;
+    bool completesStop = true;
+    unsigned failQueryCall = 0, queries = 0;
+    DWORD deleteError = ERROR_SUCCESS;
+    unsigned stopCalls = 0, deleteCalls = 0, handles = 0;
+    DWORD waited = 0;
+    static inline RemovalProbe* active = nullptr;
+};
+
+SC_HANDLE WINAPI OpenScm(LPCWSTR, LPCWSTR, DWORD) {
+    ++RemovalProbe::active->handles;
+    return reinterpret_cast<SC_HANDLE>(1);
+}
+SC_HANDLE WINAPI OpenSvcHandle(SC_HANDLE, LPCWSTR, DWORD) {
+    ++RemovalProbe::active->handles;
+    return reinterpret_cast<SC_HANDLE>(2);
+}
+BOOL WINAPI CloseScmHandle(SC_HANDLE) {
+    auto& probe = *RemovalProbe::active;
+    Check(probe.handles != 0, "service handle closed twice");
+    --probe.handles;
+    return TRUE;
+}
+BOOL WINAPI QueryState(SC_HANDLE, SC_STATUS_TYPE, LPBYTE output, DWORD, LPDWORD needed) {
+    auto& probe = *RemovalProbe::active;
+    if (++probe.queries == probe.failQueryCall) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    if (probe.state == SERVICE_STOP_PENDING && probe.completesStop)
+        probe.state = SERVICE_STOPPED;
+    auto* status = reinterpret_cast<SERVICE_STATUS_PROCESS*>(output);
+    *status = SERVICE_STATUS_PROCESS{};
+    status->dwCurrentState = probe.state;
+    *needed = sizeof(*status);
+    return TRUE;
+}
+BOOL WINAPI Control(SC_HANDLE, DWORD control, LPSERVICE_STATUS) {
+    auto& probe = *RemovalProbe::active;
+    Check(control == SERVICE_CONTROL_STOP, "unexpected service control");
+    ++probe.stopCalls;
+    if (probe.state == SERVICE_START_PENDING) {
+        SetLastError(ERROR_SERVICE_CANNOT_ACCEPT_CTRL);
+        return FALSE;
+    }
+    probe.state = SERVICE_STOP_PENDING;
+    return TRUE;
+}
+BOOL WINAPI MarkForDeletion(SC_HANDLE) {
+    auto& probe = *RemovalProbe::active;
+    ++probe.deleteCalls;
+    Check(probe.state == SERVICE_STOPPED, "service deletion preceded confirmed stop");
+    if (probe.deleteError != ERROR_SUCCESS) {
+        SetLastError(probe.deleteError);
+        return FALSE;
+    }
+    return TRUE;
+}
+void WINAPI Wait(DWORD milliseconds) { RemovalProbe::active->waited += milliseconds; }
 } // namespace ServiceShutdownTests
 
+#define OpenSCManagerW ServiceShutdownTests::OpenScm
+#define OpenServiceW ServiceShutdownTests::OpenSvcHandle
+#define CloseServiceHandle ServiceShutdownTests::CloseScmHandle
+#define QueryServiceStatusEx ServiceShutdownTests::QueryState
+#define ControlService ServiceShutdownTests::Control
+#define DeleteService ServiceShutdownTests::MarkForDeletion
+#define Sleep ServiceShutdownTests::Wait
 #define RegisterServiceCtrlHandlerExW ServiceShutdownTests::Register
 #define SetServiceStatus ServiceShutdownTests::Report
 #define CreateEventW ServiceShutdownTests::CreateStopEvent
@@ -116,9 +185,61 @@ struct FlowStore {
 #undef CreateEventW
 #undef SetServiceStatus
 #undef RegisterServiceCtrlHandlerExW
+#undef Sleep
+#undef DeleteService
+#undef ControlService
+#undef QueryServiceStatusEx
+#undef CloseServiceHandle
+#undef OpenServiceW
+#undef OpenSCManagerW
 
 namespace ServiceShutdownTests {
+void RunRemoval() {
+    struct Case {
+        const char* name;
+        DWORD state;
+        bool completesStop;
+        unsigned failQueryCall;
+        DWORD deleteError;
+        std::wstring expectedError;
+        unsigned stopCalls, deleteCalls;
+    };
+    const std::wstring denied = FormatWinError(ERROR_ACCESS_DENIED);
+    const Case cases[] = {
+        {"normal_stop", SERVICE_RUNNING, true, 0, ERROR_SUCCESS, L"", 1, 1},
+        {"already_stopped", SERVICE_STOPPED, true, 0, ERROR_SUCCESS, L"", 0, 1},
+        {"startup_stop_rejected", SERVICE_START_PENDING, false, 0, ERROR_SUCCESS,
+         FormatWinError(ERROR_SERVICE_CANNOT_ACCEPT_CTRL), 1, 0},
+        {"stop_timeout", SERVICE_RUNNING, false, 0, ERROR_SUCCESS,
+         LoadStringRes(IDS_SVCERR_TIMEOUT), 1, 0},
+        {"initial_status_failed", SERVICE_RUNNING, true, 1, ERROR_SUCCESS, denied, 0, 0},
+        {"wait_status_failed", SERVICE_RUNNING, true, 2, ERROR_SUCCESS, denied, 1, 0},
+        {"delete_denied", SERVICE_RUNNING, true, 0, ERROR_ACCESS_DENIED, denied, 1, 1},
+        {"already_deleting", SERVICE_RUNNING, true, 0, ERROR_SERVICE_MARKED_FOR_DELETE,
+         LoadStringRes(IDS_SVCERR_ALREADY_DELETING), 1, 1}
+    };
+    for (const auto& test : cases) {
+        RemovalProbe probe;
+        probe.state = test.state;
+        probe.completesStop = test.completesStop;
+        probe.failQueryCall = test.failQueryCall;
+        probe.deleteError = test.deleteError;
+        RemovalProbe::active = &probe;
+        std::wstring error = L"previous error";
+        const bool removed = FirewallX::ServiceRemove(error);
+        Check(removed == test.expectedError.empty() && error == test.expectedError, test.name);
+        Check(probe.stopCalls == test.stopCalls && probe.deleteCalls == test.deleteCalls,
+              "service removal issued unexpected SCM calls");
+        Check(probe.handles == 0, "service removal leaked SCM handles");
+        if (!test.completesStop && test.state == SERVICE_RUNNING)
+            Check(probe.waited >= FirewallX::kWaitTotalMs, "service removal did not wait for stop");
+        RemovalProbe::active = nullptr;
+        std::cout << test.name << ": OK\n";
+    }
+}
+
 void Run() {
+    RunRemoval();
     for (DWORD control : {SERVICE_CONTROL_STOP, SERVICE_CONTROL_SHUTDOWN}) {
         for (bool preserve : {false, true}) {
             for (unsigned failure = 0; failure != 4; ++failure) {
