@@ -187,6 +187,176 @@ void TestBlockOtherInterfacesIngest() {
     flows.Enable(wasEnabled);
 }
 
+void TestSocksInterfaceIngest() {
+    FlowStore& flows = FlowStore::Instance();
+    const bool wasEnabled = flows.enabled();
+    flows.Enable(true);
+    const auto self = ProcessImagePathRef(GetCurrentProcessId());
+    Check(self && !self->text.empty(), "cannot resolve SOCKS ingest test process");
+    DriverVerdictSession session;
+    captureSession = &session;
+    const auto cacheClears = driverCacheClears;
+    for (auto mode : {IngestMode::Desktop, IngestMode::Service})
+    for (auto policy : {FirewallPolicy::BlockAll, FirewallPolicy::Block, FirewallPolicy::Learning,
+                        FirewallPolicy::Allow, FirewallPolicy::AllowAll})
+    for (auto proto : {Proto::Tcp, Proto::Udp})
+    for (bool ipv6 : {false, true})
+    for (auto dir : {Dir::Out, Dir::In})
+    for (bool wire : {false, true}) {
+        flows.Reset();
+        sentVerdicts.clear();
+        RuleStore rules;
+        Rule allow;
+        allow.scope = RuleScope::Global;
+        allow.conds = CondNone;
+        allow.action = RuleAction::Allow;
+        rules.Add(allow);
+        auto ingest = IngestTestAccess::Create();
+        ingest->Attach(&rules, nullptr, mode, policy);
+        ingest->BeginDriverSession(session.Begin());
+        // Проверяем matcher и реальные обработчики wire-событий, не запускаем
+        // прокси и не меняем маршруты/драйверные политики компьютера.
+        rules.SetAppInterfacesActive(false);
+        rules.SetAppInterfaceHandler([](const auto&, uint64_t) { return true; }, [] { return true; });
+        rules.SetAppSourceHandler([](const auto&, const auto&) { return ERROR_SUCCESS; });
+        AskRequest request = Request(self->text, proto, 5555);
+        request.dir = dir;
+        if (ipv6) {
+            request.key.local = Ip(L"2001:db8::10");
+            request.key.remote = Ip(L"2001:db8::20");
+        }
+        const auto remote = request.key.remote;
+        const auto loopback = Ip(ipv6 ? L"::1" : L"127.12.34.56");
+        const auto receive = [&](uint64_t id, uint32_t index, pmkext::Verdict expected,
+                                 bool forced, bool omitPath = false) {
+            request.interfaceIndex = index;
+            flows.Reset();
+            const auto before = sentVerdicts.size();
+            if (!wire) {
+                IngestTestAccess::ReceivePacket(*ingest, session, request, id, {}, 3, -1, -1, omitPath);
+            } else {
+                const auto handle = [&](auto event) {
+                    event.external_connection_id = id;
+                    event.process_id = request.pid;
+                    event.protocol = ProtoNumber(proto);
+                    event.direction = dir == Dir::In ? 1 : 0;
+                    event.interface_index = index;
+                    event.payload_layer = 3;
+                    event.local_port = request.key.lport;
+                    event.remote_port = request.key.rport;
+                    std::memcpy(event.local_ip, request.key.local.b, sizeof(event.local_ip));
+                    std::memcpy(event.remote_ip, request.key.remote.b, sizeof(event.remote_ip));
+                    if constexpr (std::is_same_v<decltype(event), pmkext::ConnectionFixedV4>)
+                        ingest->HandleV4(event, nullptr, 0);
+                    else
+                        ingest->HandleV6(event, nullptr, 0);
+                };
+                if (ipv6) handle(pmkext::ConnectionFixedV6{});
+                else handle(pmkext::ConnectionFixedV4{});
+            }
+            const bool correct = sentVerdicts.size() == before + 1 && sentVerdicts.back() == std::pair{id, expected};
+            if (!correct)
+                std::cerr << "SOCKS ingest: mode=" << static_cast<int>(mode)
+                          << " policy=" << static_cast<int>(policy) << " proto=" << static_cast<unsigned>(ProtoNumber(proto))
+                          << " ipv6=" << ipv6 << " dir=" << static_cast<int>(dir) << " wire=" << wire
+                          << " id=" << id << " expected=" << static_cast<int>(expected)
+                          << " actual=" << (sentVerdicts.size() > before ? static_cast<int>(sentVerdicts.back().second) : -1) << '\n';
+            Check(correct, "SOCKS interface restriction was bypassed by a wire event, policy or cached verdict");
+            if (forced) CheckPreferredInterfaceFlow(request, mode, true);
+        };
+        const auto baseline = policy == FirewallPolicy::BlockAll
+            ? pmkext::Verdict::Block : pmkext::Verdict::PermanentAccept;
+        receive(1, 0, baseline, false);
+        AppSocksSetting setting;
+        setting.appPath = self->text;
+        setting.endpoint = L"fx-ingest-" + std::to_wstring(GetCurrentProcessId()) + L".example:1080";
+        setting.enabled = true;
+        setting.ipv6 = ipv6;
+        SocksProxy::Addresses addresses;
+        addresses.v4 = {10, 24, 5, 6};
+        if (ipv6) addresses.v6[0] = 0xfd;
+        std::wstring error;
+        Check(rules.SetSocksProxy(setting, &addresses, error), "cannot enable SOCKS ingest fixture");
+        receive(2, 0, pmkext::Verdict::Block, true);
+        receive(3, 0, pmkext::Verdict::Block, true);
+        receive(4, 1, baseline, false);
+        request.key.remote = loopback;
+        receive(5, 0, pmkext::Verdict::PermanentAccept, false);
+        const auto snapshot = net::SharedNetworkInterfaces().GetSnapshot();
+        uint64_t nextId = 6;
+        for (const auto& adapter : snapshot->interfaces)
+            for (const auto& address : adapter.unicast) {
+                if (!adapter.up || address.address.family != remote.family) continue;
+                request.key.remote = address.address;
+                receive(nextId++, 0, pmkext::Verdict::PermanentAccept, false);
+            }
+        request.key.remote = remote;
+        receive(nextId++, 0, pmkext::Verdict::Block, true,
+                policy == FirewallPolicy::BlockAll || policy == FirewallPolicy::AllowAll);
+        setting.enabled = false;
+        Check(rules.SetSocksProxy(setting, nullptr, error), "cannot disable SOCKS ingest fixture");
+        receive(nextId++, 0, baseline, false);
+        Check(ingest->waiting() == 0 && ingest->calls() == ingest->answered() && driverCacheClears == cacheClears,
+              "SOCKS ingest test left obligations or cleared the driver cache");
+        ingest->EndDriverSession(session.End());
+    }
+    captureSession = nullptr;
+    flows.Reset();
+    flows.Enable(wasEnabled);
+}
+
+void TestSocksInterfacePending() {
+    DriverVerdictSession session;
+    captureSession = &session;
+    for (bool ipv6 : {false, true})
+    for (unsigned exception : {0u, 1u, 2u})
+    for (bool answerOnce : {false, true}) {
+        sentVerdicts.clear();
+        RuleStore rules;
+        auto ingest = IngestTestAccess::Create();
+        ingest->Attach(&rules, nullptr);
+        ingest->BeginDriverSession(session.Begin());
+        rules.SetAppInterfacesActive(false);
+        rules.SetAppInterfaceHandler([](const auto&, uint64_t) { return true; }, [] { return true; });
+        rules.SetAppSourceHandler([](const auto&, const auto&) { return ERROR_SUCCESS; });
+        AskRequest request = Request(L"C:\\Apps\\socks-interface-pending.exe", Proto::Tcp, 5555);
+        request.interfaceIndex = exception == 1 ? 1 : 0;
+        if (ipv6) request.key.remote = Ip(L"2001:db8::20");
+        if (exception == 2) request.key.remote = Ip(ipv6 ? L"::1" : L"127.12.34.56");
+        IngestTestAccess::ReceivePacket(*ingest, session, request, 100, {});
+        std::vector<AskRequest> pending;
+        ingest->TakePending(pending);
+        Check(pending.size() == 1 && sentVerdicts.empty(), "SOCKS test did not park its request");
+        AppSocksSetting setting;
+        setting.appPath = request.appPath;
+        setting.endpoint = L"fx-pending-" + std::to_wstring(GetCurrentProcessId()) + L".example:1080";
+        setting.enabled = true;
+        setting.ipv6 = ipv6;
+        SocksProxy::Addresses addresses;
+        addresses.v4 = {10, 24, 5, 6};
+        if (ipv6) addresses.v6[0] = 0xfd;
+        std::wstring error;
+        Check(rules.SetSocksProxy(setting, &addresses, error), "cannot enable pending SOCKS restriction");
+        if (answerOnce) {
+            Check(ingest->AnswerOnce(pending.front().id, RuleAction::Allow) && sentVerdicts.size() == 1 &&
+                  sentVerdicts.front().second == (exception ? pmkext::Verdict::PermanentAccept : pmkext::Verdict::PermanentDrop),
+                  "one-shot answer bypassed SOCKS or blocked an exception");
+        } else if (exception) {
+            Check(ingest->FlushVerdicts() == 0 && sentVerdicts.empty() &&
+                  ingest->AnswerOnce(pending.front().id, RuleAction::Allow),
+                  "SOCKS settled an exception instead of leaving it to ordinary rules");
+        } else {
+            Check(ingest->FlushVerdicts() == 1 && sentVerdicts.size() == 1 &&
+                  sentVerdicts.front().second == pmkext::Verdict::Block,
+                  "pending request bypassed the enabled SOCKS restriction");
+        }
+        Check(ingest->waiting() == 0 && ingest->calls() == ingest->answered(),
+              "pending SOCKS test left an unanswered request");
+        ingest->EndDriverSession(session.End());
+    }
+    captureSession = nullptr;
+}
+
 void TestBlockOtherInterfacesWireEvents() {
     FlowStore& flows = FlowStore::Instance();
     const bool wasEnabled = flows.enabled();

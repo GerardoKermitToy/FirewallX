@@ -808,6 +808,21 @@ void RuleStore::SyncInterfacesLocked() const {
     const auto snapshot = watcher.GetSnapshot();
     if (!snapshot) return;
     bool changed = SyncAppInterfacesLocked(snapshot);
+    // SOCKS зависит также от MY_COMPUTER: смена собственных IP должна
+    // сбросить кеш решений даже при неизменных индексах туннеля.
+    if (!appSocksInterfaces_.empty()) {
+        const auto macroVersion = AddrMacros::Version();
+        changed |= socksMacroVersion_ != macroVersion;
+        socksMacroVersion_ = macroVersion;
+    }
+    for (auto& [hash, bucket] : appSocksInterfaces_) {
+        (void)hash;
+        for (auto& value : bucket) {
+            const auto resolved = ResolveInterfaceFilter(value.filter.name, snapshot);
+            changed |= value.filter.index != resolved.index || value.filter.ipv6Index != resolved.ipv6Index;
+            value.filter = resolved;
+        }
+    }
     for (auto& group : interfaces_) {
         const auto match = snapshot->FindByName(group.name);
         const uint32_t index = match.active ? match.active->number : 0;
@@ -1025,7 +1040,7 @@ void RuleStore::UpdateAppInterfacesUsedLocked() {
             return !value.setting.interfaceName.empty();
         });
     });
-    appInterfacesUsed_.store(used, std::memory_order_relaxed);
+    appInterfacesUsed_.store(used || !appSocksInterfaces_.empty(), std::memory_order_relaxed);
 }
 
 void RuleStore::ApplyAppInterfacesLocked() const {
@@ -1148,6 +1163,9 @@ bool RuleStore::SetPreferredInterface(const std::wstring& appPath, const std::ws
                                       std::optional<bool> blockOtherInterfaces) {
     if (appPath.empty()) return false;
     std::lock_guard lock(mtx_);
+    if (!name.empty() && std::any_of(appSocks_.begin(), appSocks_.end(), [&](const auto& value) {
+            return value.enabled && EqualNoCase(value.appPath, appPath);
+        })) return false;
     const uint64_t hash = HashTextNoCase(appPath);
     auto found = appInterfaces_.find(hash);
     AppInterfacePreference* existing = nullptr;
@@ -1207,6 +1225,7 @@ void RuleStore::SetAppInterfacesActive(bool active) {
         for (auto& value : bucket) value.applied = false;
     }
     if (active) SyncAppInterfacesLocked(net::SharedNetworkInterfaces().GetSnapshot());
+    SyncSocksLocked();
 }
 
 RuleStore::AppInterfaceBlock RuleStore::PreferredInterfaceBlockedLocked(const MatchQuery& query) const {
@@ -1217,9 +1236,22 @@ RuleStore::AppInterfaceBlock RuleStore::PreferredInterfaceBlockedLocked(const Ma
     const auto path = known ? std::wstring_view(*known->text) : query.appPath;
     const uint64_t hash = known ? known->hash :
         (query.preparedAppPath ? query.appPathHash : HashTextNoCase(path));
+    const auto folded = known ? std::wstring_view(known->folded) : query.foldedAppPath;
+    const auto socks = appSocksInterfaces_.find(hash);
+    if (socks != appSocksInterfaces_.end()) {
+        for (const auto& value : socks->second) {
+            const bool same = known || query.preparedAppPath ? value.foldedPath == folded :
+                EqualNoCase(value.foldedPath, path);
+            if (!same) continue;
+            // Сначала проверяем Wintun-интерфейс; блок — только при всех трёх условиях.
+            // Исключения возвращают соединение обычным правилам, а не разрешают его.
+            return !value.filter.Matches(query) && query.interfaceIndex != 1 &&
+                   !AddrMacros::Matches(AddrMacro::MyComputer, query.remoteAddr)
+                ? AppInterfaceBlock::OtherInterface : AppInterfaceBlock::None;
+        }
+    }
     const auto found = appInterfaces_.find(hash);
     if (found != appInterfaces_.end()) {
-        const auto folded = known ? std::wstring_view(known->folded) : query.foldedAppPath;
         for (const auto& value : found->second) {
             const bool same = known || query.preparedAppPath ? value.foldedPath == folded :
                 EqualNoCase(value.setting.appPath, path);
@@ -1535,9 +1567,10 @@ void RuleStore::SaveLocked(bool rebuildIndex) {
     if (rebuildIndex) RebuildIndexLocked();
     UpdateAppInterfacesUsedLocked();
     ++version_;
+    SyncSocksLocked();
     if (!db_) return;
     std::wstring err;
-    if (!db_->SaveAll(rules_, err, InheritanceSettingsLocked(), AppInterfaceSettingsLocked())) dbErr_ = err;
+    if (!db_->SaveAll(rules_, err, InheritanceSettingsLocked(), AppInterfaceSettingsLocked(), appSocks_)) dbErr_ = err;
     else dbErr_.clear();
 }
 
@@ -1572,9 +1605,17 @@ bool RuleStore::AttachDatabase(const std::wstring& path, std::wstring& error) {
         dbErr_ = error;
         return false;
     }
+    std::vector<AppSocksSetting> socks;
+    if (!db_->LoadAppSocks(socks, error)) {
+        db_.reset();
+        dbErr_ = error;
+        return false;
+    }
+    LoadSocksLocked(std::move(socks));
     LoadInheritanceLocked(std::move(inheritance));
     rules_ = std::move(loaded);
     LoadAppInterfacesLocked(std::move(appInterfaces));
+    SyncSocksLocked();
     nextId_ = maxId + 1;
     NormalizeLocked();
     RebuildIndexLocked();
@@ -1596,7 +1637,9 @@ bool RuleStore::LoadOnce(const std::wstring& path, std::wstring& error) {
     const auto failClosed = [&]() {
         rules_.clear();
         LoadInheritanceLocked({});
+        LoadSocksLocked({});
         LoadAppInterfacesLocked({});
+        SyncSocksLocked();
         nextId_ = 1;
         RebuildIndexLocked();
         dbErr_ = error;
@@ -1615,9 +1658,13 @@ bool RuleStore::LoadOnce(const std::wstring& path, std::wstring& error) {
     if (!db.LoadInheritance(inheritance, error)) return failClosed();
     std::vector<AppInterfaceSetting> appInterfaces;
     if (!db.LoadAppInterfaces(appInterfaces, error)) return failClosed();
+    std::vector<AppSocksSetting> socks;
+    if (!db.LoadAppSocks(socks, error)) return failClosed();
+    LoadSocksLocked(std::move(socks));
     LoadInheritanceLocked(std::move(inheritance));
     rules_  = std::move(loaded);
     LoadAppInterfacesLocked(std::move(appInterfaces));
+    SyncSocksLocked();
     nextId_ = maxId + 1;
     NormalizeLocked();
     RebuildIndexLocked();
@@ -1837,7 +1884,8 @@ void RuleStore::RemoveApp(const std::wstring& appPath) {
             if (values.empty()) inheritance_.erase(bucket);
         }
         const bool interfaceRemoved = RemoveAppInterfaceLocked(appPath);
-        if (changes.empty() && !settingsRemoved && !interfaceRemoved) return;
+        const bool socksRemoved = RemoveSocksProxyLocked(appPath);
+        if (changes.empty() && !settingsRemoved && !interfaceRemoved && !socksRemoved) return;
         if (settingsRemoved) InheritanceChangedLocked();
         ApplyAppInterfacesLocked();
         rules_.erase(std::remove_if(rules_.begin(), rules_.end(), match), rules_.end());
@@ -1876,7 +1924,10 @@ size_t RuleStore::RemoveMissingApps() {
             else ++it;
         }
         size_t interfacesRemoved = 0;
-        for (const auto& path : missing) interfacesRemoved += RemoveAppInterfaceLocked(path) ? 1u : 0u;
+        for (const auto& path : missing) {
+            interfacesRemoved += RemoveAppInterfaceLocked(path) ? 1u : 0u;
+            interfacesRemoved += RemoveSocksProxyLocked(path) ? 1u : 0u;
+        }
         if (changes.empty() && !settingsRemoved && !interfacesRemoved) return 0;
         if (settingsRemoved) InheritanceChangedLocked();
         settingsRemoved += interfacesRemoved;
@@ -2203,6 +2254,16 @@ std::vector<AppEntry> RuleStore::Apps() const {
             }
         }
     }
+    for (const auto& setting : appSocks_) {
+        if (std::none_of(apps.begin(), apps.end(), [&](const auto& app) {
+                return EqualNoCase(app.path, setting.appPath);
+            })) {
+            AppEntry app;
+            app.path = setting.appPath;
+            app.name = PathBaseUpper(app.path);
+            apps.push_back(std::move(app));
+        }
+    }
     std::sort(apps.begin(), apps.end(), [](const AppEntry& a, const AppEntry& b) {
         return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
     });
@@ -2279,12 +2340,13 @@ void RuleStore::Clear() {
     Changes changes;
     {
         std::lock_guard<std::mutex> lk(mtx_);
-        if (rules_.empty() && inheritance_.empty() && appInterfaces_.empty()) return;
+        if (rules_.empty() && inheritance_.empty() && appInterfaces_.empty() && appSocks_.empty()) return;
         for (const Rule& x : rules_)
             changes.push_back(Change{ RuleChange::Removed, x });
         rules_.clear();
         LoadInheritanceLocked({});
         LoadAppInterfacesLocked({});
+        while (!appSocks_.empty()) RemoveSocksProxyLocked(appSocks_.back().appPath);
         SaveLocked();               // внутри — RebuildIndexLocked
     }
     Fire(changes);

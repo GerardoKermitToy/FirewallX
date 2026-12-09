@@ -143,7 +143,10 @@ protected:
     // диалогом (см. NotifyFromChild).
     virtual bool OnNotify(LPNMHDR hdr, LRESULT& res) { (void)hdr; (void)res; return false; }
     virtual bool OnOk() { return true; }
-    virtual void OnCancel() {}
+    // Разрешение отмены общее для кнопки, Esc и системного закрытия окна.
+    virtual bool CanCancel() const { return true; }
+    // false оставляет диалог открытым до завершения отката или исправления ошибки.
+    virtual bool OnCancel() { return true; }
 
     void SetHeader(const std::wstring& title, const std::wstring& desc);
 

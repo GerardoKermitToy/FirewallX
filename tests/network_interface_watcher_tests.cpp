@@ -1131,6 +1131,7 @@ int main() {
         TestInterfaceFilterPersistence();
         TestAppInterfacePreferences();
         TestBlockOtherInterfaces();
+        TestSocksOtherInterfaces();
         TestBlockOtherInterfacesDatabase();
         TestAppInterfaceRemovalResets();
         TestAppInterfacePreferenceDatabase();

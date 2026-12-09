@@ -2660,8 +2660,18 @@ void TestServiceRefreshNotifications() {
 #include "geoip_rules_tests.h"
 #include "address_import_tests.h"
 #include "rule_db_storage_tests.h"
+#include "socks_proxy_tests.h"
+#include "service_shutdown_tests.h"
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 7 && std::strcmp(argv[1], "--socks-desktop-holder") == 0)
+        return SocksProxyTests::RunShutdownChild();
+    SocksProxyTests::Run();
+    ServiceShutdownTests::Run();
+    if (argc == 2 && std::strcmp(argv[1], "--socks-only") == 0) {
+        std::cout << "SOCKS proxy tests passed\n";
+        return 0;
+    }
     RuleDbStorageTests::Run();
     AddressImportTests::Run();
     TestGeoIpCatalogs();

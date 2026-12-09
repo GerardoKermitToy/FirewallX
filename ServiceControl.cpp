@@ -68,10 +68,12 @@ void ReportStatus(DWORD state, DWORD exitCode, DWORD waitHint) {
     if (g_ssh) SetServiceStatus(g_ssh, &g_status);
 }
 
-DWORD WINAPI HandlerEx(DWORD ctrl, DWORD, LPVOID, LPVOID) {
+DWORD WINAPI HandlerEx(DWORD ctrl, DWORD, LPVOID, LPVOID context) {
     switch (ctrl) {
-    case SERVICE_CONTROL_STOP:
     case SERVICE_CONTROL_SHUTDOWN:
+        if (context) static_cast<SocksProxy::ProcessLifetime*>(context)->PreserveProxies();
+        [[fallthrough]];
+    case SERVICE_CONTROL_STOP:
         ReportStatus(SERVICE_STOP_PENDING, NO_ERROR, 3000);
         if (g_stopEvent) SetEvent(g_stopEvent);
         return NO_ERROR;
@@ -83,22 +85,18 @@ DWORD WINAPI HandlerEx(DWORD ctrl, DWORD, LPVOID, LPVOID) {
     }
 }
 
-void WINAPI ServiceMain(DWORD, LPWSTR*) {
-    g_ssh = RegisterServiceCtrlHandlerExW(AppInfo::kServiceName, &HandlerEx, nullptr);
-    if (!g_ssh) return;
-
-    ReportStatus(SERVICE_START_PENDING, NO_ERROR, 5000);
-
+DWORD RunService() {
     const DWORD protectionStatus = ProcessProtectionOptions::ApplySaved();
     if (protectionStatus != ERROR_SUCCESS) {
-        ReportStatus(SERVICE_STOPPED, protectionStatus, 0);
-        return;
+        ReportStatus(SERVICE_STOP_PENDING, NO_ERROR, 3000);
+        return protectionStatus;
     }
 
     g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!g_stopEvent) {
-        ReportStatus(SERVICE_STOPPED, GetLastError(), 0);
-        return;
+        const DWORD error = GetLastError();
+        ReportStatus(SERVICE_STOP_PENDING, NO_ERROR, 3000);
+        return error;
     }
 
     // При старте и после каждого отключения desktop-клиента правила читаются
@@ -145,14 +143,12 @@ void WINAPI ServiceMain(DWORD, LPWSTR*) {
         DWORD error = portmaster_last_error();
         if (error == ERROR_SUCCESS || error == ERROR_IO_PENDING)
             error = ERROR_SERVICE_REQUEST_TIMEOUT;
+        ReportStatus(SERVICE_STOP_PENDING, NO_ERROR, 3000);
         portmaster_stop();
         Ingest::Instance().Detach();
         ServiceInfo::Shutdown();
         AddrMacros::Shutdown();
-        CloseHandle(g_stopEvent);
-        g_stopEvent = nullptr;
-        ReportStatus(SERVICE_STOPPED, error, 0);
-        return;
+        return error;
     }
     ReportStatus(SERVICE_RUNNING, NO_ERROR, 0);
 
@@ -170,9 +166,26 @@ void WINAPI ServiceMain(DWORD, LPWSTR*) {
     ServiceInfo::Shutdown();
     AddrMacros::Shutdown();
 
-    CloseHandle(g_stopEvent);
+    return NO_ERROR;
+}
+
+void WINAPI ServiceMain(DWORD, LPWSTR*) {
+    SocksProxy::ProcessLifetime socksLifetime(SocksProxy::Owner::Service);
+    g_ssh = RegisterServiceCtrlHandlerExW(AppInfo::kServiceName, &HandlerEx, &socksLifetime);
+    if (!g_ssh) {
+        socksLifetime.PreserveProxies();
+        return;
+    }
+
+    ReportStatus(SERVICE_START_PENDING, NO_ERROR, 5000);
+
+    // Сначала завершаем transport/runtime, затем отправляем Stop прокси, кроме
+    // завершения Windows. После SERVICE_STOPPED SCM вправе завершить процесс.
+    const DWORD error = RunService();
+    socksLifetime.Finish();
+    if (g_stopEvent) CloseHandle(g_stopEvent);
     g_stopEvent = nullptr;
-    ReportStatus(SERVICE_STOPPED, NO_ERROR, 0);
+    ReportStatus(SERVICE_STOPPED, error, 0);
 }
 
 // --------------------------------------------------------- работа с SCM

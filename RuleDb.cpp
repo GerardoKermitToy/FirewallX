@@ -82,6 +82,13 @@ const char* kAppInterfaceBlockSchema =
     " app_path TEXT PRIMARY KEY NOT NULL"
     ");";
 
+const char* kAppSocksSchema =
+    "CREATE TABLE IF NOT EXISTS app_socks ("
+    " app_path TEXT PRIMARY KEY NOT NULL,"
+    " endpoint TEXT NOT NULL, username TEXT NOT NULL, password TEXT NOT NULL,"
+    " ipv6 INTEGER NOT NULL, enabled INTEGER NOT NULL"
+    ");";
+
 const char* kInsert =
     "INSERT INTO rules (id, scope, priority, name, auto_name, app_path, app_name,"
     " enabled, conds, ip_proto, dir, action,"
@@ -142,7 +149,8 @@ bool EnsureSchema(sqlite3* db, std::wstring& error) {
         if (!RunSql(db, "DROP TABLE rules;", error)) return false;
     }
     if (!RunSql(db, kSchema, error) || !RunSql(db, kInheritanceSchema, error) ||
-        !RunSql(db, kAppInterfaceSchema, error) || !RunSql(db, kAppInterfaceBlockSchema, error)) return false;
+        !RunSql(db, kAppInterfaceSchema, error) || !RunSql(db, kAppInterfaceBlockSchema, error) ||
+        !RunSql(db, kAppSocksSchema, error)) return false;
 
     // PRAGMA параметров не принимает, поэтому подставляем константу.
     char pragma[64]{};
@@ -339,6 +347,20 @@ bool RuleDb::Open(const std::wstring& path, std::wstring& error) {
     return true;
 }
 
+bool RuleDb::OpenReadOnly(const std::wstring& path, std::wstring& error) {
+    Close();
+    error.clear();
+    const std::string utf8 = WideToUtf8(path);
+    const int rc = sqlite3_open_v2(utf8.c_str(), &db_, SQLITE_OPEN_READONLY, nullptr);
+    if (rc != SQLITE_OK) {
+        error = db_ ? LastError() : Utf8ToWide(sqlite3_errstr(rc));
+        Close();
+        return false;
+    }
+    sqlite3_busy_timeout(db_, 2000);
+    return true;
+}
+
 void RuleDb::Close() {
     if (db_) { sqlite3_close(db_); db_ = nullptr; }
 }
@@ -473,14 +495,42 @@ bool RuleDb::LoadAppInterfaces(std::vector<AppInterfaceSetting>& out, std::wstri
     return false;
 }
 
+bool RuleDb::LoadAppSocks(std::vector<AppSocksSetting>& out, std::wstring& error) {
+    out.clear();
+    if (!db_) { error = LoadStringRes(IDS_DBERR_RULES_CLOSED); return false; }
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db_, "SELECT app_path, endpoint, username, password, ipv6, enabled FROM app_socks;",
+                           -1, &st, nullptr) != SQLITE_OK) {
+        error = LastError();
+        return false;
+    }
+    int rc;
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+        AppSocksSetting setting;
+        setting.appPath = ColumnText(st, 0);
+        setting.endpoint = ColumnText(st, 1);
+        setting.username = ColumnText(st, 2);
+        setting.ipv6 = sqlite3_column_int(st, 4) != 0;
+        setting.enabled = sqlite3_column_int(st, 5) != 0;
+        setting.password = ColumnText(st, 3);
+        if (!setting.appPath.empty()) out.push_back(std::move(setting));
+    }
+    sqlite3_finalize(st);
+    if (rc == SQLITE_DONE) return true;
+    error = LastError();
+    out.clear();
+    return false;
+}
+
 bool RuleDb::SaveAll(const std::vector<Rule>& rules, std::wstring& error,
                      const std::vector<AppInheritanceSetting>& inheritance,
-                     const std::vector<AppInterfaceSetting>& appInterfaces) {
+                     const std::vector<AppInterfaceSetting>& appInterfaces,
+                     const std::vector<AppSocksSetting>& appSocks) {
     if (!db_) { error = LoadStringRes(IDS_DBERR_RULES_CLOSED); return false; }
 
     if (!Exec("BEGIN IMMEDIATE;", error)) return false;
     if (!Exec("DELETE FROM rules; DELETE FROM app_inheritance; DELETE FROM app_interfaces; "
-              "DELETE FROM app_interface_blocks;", error)) {
+              "DELETE FROM app_interface_blocks; DELETE FROM app_socks;", error)) {
         std::wstring ignored;
         Exec("ROLLBACK;", ignored);
         return false;
@@ -596,6 +646,33 @@ bool RuleDb::SaveAll(const std::vector<Rule>& rules, std::wstring& error,
         sqlite3_reset(st);
         sqlite3_clear_bindings(st);
         if (BindText(st, 1, setting.appPath) != SQLITE_OK || sqlite3_step(st) != SQLITE_DONE) {
+            error = LastError();
+            ok = false;
+            break;
+        }
+    }
+    sqlite3_finalize(st);
+    if (!ok) {
+        std::wstring ignored;
+        Exec("ROLLBACK;", ignored);
+        return false;
+    }
+    const char* insertSocks = "INSERT INTO app_socks(app_path, endpoint, username, password, ipv6, enabled)"
+                              " VALUES (?1, ?2, ?3, ?4, ?5, ?6);";
+    if (sqlite3_prepare_v2(db_, insertSocks, -1, &st, nullptr) != SQLITE_OK) {
+        error = LastError();
+        std::wstring ignored;
+        Exec("ROLLBACK;", ignored);
+        return false;
+    }
+    for (const auto& setting : appSocks) {
+        sqlite3_reset(st);
+        sqlite3_clear_bindings(st);
+        if (BindText(st, 1, setting.appPath) != SQLITE_OK ||
+            BindText(st, 2, setting.endpoint) != SQLITE_OK ||
+            BindText(st, 3, setting.username) != SQLITE_OK || BindText(st, 4, setting.password) != SQLITE_OK ||
+            sqlite3_bind_int(st, 5, setting.ipv6) != SQLITE_OK ||
+            sqlite3_bind_int(st, 6, setting.enabled) != SQLITE_OK || sqlite3_step(st) != SQLITE_DONE) {
             error = LastError();
             ok = false;
             break;

@@ -163,7 +163,9 @@ void TestNewResources() {
     Check(count == 34, "unexpected language count");
     TestStringTableCoverage(languages, count);
     for (size_t i = 0; i < count; ++i) {
-        for (UINT id : {IDS_ACTION_ALLOW_ONCE, IDS_ACTION_BLOCK_ONCE,
+        for (UINT id : {IDS_SOCKS_SECTION, IDS_SOCKS_ENABLE, IDS_SOCKS_IPV6, IDS_SOCKS_ENDPOINT,
+                        IDS_SOCKS_USERNAME, IDS_SOCKS_PASSWORD, IDS_SOCKS_OPTIONAL, IDS_SOCKS_STARTING,
+                        IDS_SOCKS_INVALID, IDS_SOCKS_ERROR_FMT, IDS_ACTION_ALLOW_ONCE, IDS_ACTION_BLOCK_ONCE,
                         IDS_ACTION_USE_PRESETS, IDS_ACTION_USE_PRESETS_DESC,
                         IDS_RULE_ACT_DROP, IDS_HINT_CLICK_DROP,
                         IDS_RED_PAYLOAD, IDS_RULE_PID_ZERO, IDS_COND_PID,
@@ -9083,6 +9085,7 @@ void Invalidate() {}
 #include "interface_filter_ingest_tests.h"
 #include "app_interface_ingest_tests.h"
 #include "interface_binding_editor_tests.h"
+#include "socks_proxy_editor_tests.h"
 #include "ingest_optimization_tests.h"
 #include "tls_8443_replay_tests.h"
 #include "wfp_flags_ingest_tests.h"
@@ -9124,6 +9127,22 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string(argv[1]) == "--rule-pid-only") {
             TestRuleEditorPidFilter();
             std::cout << "Rule PID editor tests passed\n";
+            WSACleanup();
+            return 0;
+        }
+        if (argc == 2 && (std::string(argv[1]) == "--socks-only" || std::string(argv[1]) == "--socks-signature-only")) {
+            INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_LISTVIEW_CLASSES | ICC_LINK_CLASS};
+            Check(InitCommonControlsEx(&controls) != FALSE, "SOCKS editor controls initialization failed");
+            if (std::string(argv[1]) == "--socks-signature-only") TestSocksProxyWintunSignature();
+            else TestSocksProxyEditor();
+            std::cout << "SOCKS proxy editor tests passed\n";
+            WSACleanup();
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--socks-interface-only") {
+            TestSocksInterfaceIngest();
+            TestSocksInterfacePending();
+            std::cout << "SOCKS interface ingest tests passed\n";
             WSACleanup();
             return 0;
         }
@@ -9269,6 +9288,8 @@ int main(int argc, char** argv) {
         TestBlockOtherInterfacesWireEvents();
         TestBlockOtherInterfacesRace();
         TestBlockOtherInterfacesPending();
+        TestSocksInterfaceIngest();
+        TestSocksInterfacePending();
         TestPreferredInterfaceCacheIsolation();
         TestInterfaceFilterPrefill();
         TestInterfaceFilterPresetDedup();
@@ -9358,6 +9379,7 @@ int main(int argc, char** argv) {
         TestInterfacePickerHint();
         TestInterfacePickerRefresh();
         TestPreferredInterfaceEditor();
+        if (!separateEditors) TestSocksProxyEditor();
         TestInterfaceBindingEditor();
         std::cout << "Ask actions and presets tests passed\n";
     } catch (const std::exception& error) {

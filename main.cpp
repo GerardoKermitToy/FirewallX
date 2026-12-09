@@ -510,6 +510,7 @@ private:
 
 class App {
 public:
+    explicit App(SocksProxy::ProcessLifetime* socksLifetime = nullptr) : socksLifetime_(socksLifetime) {}
     ~App() {
         if (autoSignatureThread_) CloseHandle(autoSignatureThread_);
         monitor_.Stop();
@@ -522,6 +523,7 @@ public:
 
 private:
     friend struct AppStorageTestAccess;
+    SocksProxy::ProcessLifetime* socksLifetime_ = nullptr;
 
     struct Selection {
         TrafficGroupKey group;
@@ -1735,6 +1737,8 @@ LRESULT App::WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         // WM_QUERYENDSESSION приходит и перед отменённым завершением. Если
         // сеанс не закрывается, обычный крестик снова должен сворачивать окно.
         if (!wp) exiting_ = false;
+        // При завершении Windows wintun-socksw останавливается самостоятельно.
+        else if (socksLifetime_) socksLifetime_->PreserveProxies();
         return 0;
 
     case WM_SETFOCUS:
@@ -1749,6 +1753,8 @@ LRESULT App::WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         KillTimer(h, kAutoRulesTimerId);
         monitor_.Stop();                   // worker больше не читает правила/SCM
         Ingest::Instance().Detach();       // вердиктов не выдаёт
+        rules_.ShutdownSocks();            // worker уже не запустит новый прокси
+        if (socksLifetime_) socksLifetime_->Finish();
         ServiceInfo::Shutdown();
         AddrMacros::Shutdown();
         tray_.Destroy();                   // иначе в трее останется «призрак»
@@ -3668,6 +3674,7 @@ int APIENTRY wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int cmdShow) {
     // не учитывается и не затрагивается. Автозапуск не открывает уже скрытое окно.
     FirewallX::SingleInstance single;
     if (!single.Acquire(!startInTray)) return 0;
+    SocksProxy::ProcessLifetime socksLifetime(SocksProxy::Owner::Desktop);
 
     const DWORD protectionStatus = ProcessProtectionOptions::ApplySaved();
     if (protectionStatus != ERROR_SUCCESS) {
@@ -3709,7 +3716,7 @@ int APIENTRY wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int cmdShow) {
 
     int rc = 1;
     {
-        App app;
+        App app(&socksLifetime);
         if (app.Init(inst, cmdShow, startInTray)) {
             MSG msg{};
             for (;;) {

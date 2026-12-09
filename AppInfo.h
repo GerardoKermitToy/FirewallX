@@ -85,6 +85,11 @@ inline constexpr wchar_t kInstanceMutex[]   =
     FIREWALLX_WIDEN("Local\\" FIREWALLX_PRODUCT ".SingleInstance.v1");
 inline constexpr wchar_t kActivateMessage[] =
     FIREWALLX_WIDEN(FIREWALLX_PRODUCT ".ActivateInstance");
+// Наличие оконных копий не зависит от pipe-подключения и сеанса Windows.
+inline constexpr wchar_t kDesktopPresenceEvent[] =
+    FIREWALLX_WIDEN("Global\\" FIREWALLX_PRODUCT ".DesktopPresence.v1");
+inline constexpr wchar_t kSocksShutdownMutex[] =
+    FIREWALLX_WIDEN("Global\\" FIREWALLX_PRODUCT ".SocksShutdown.v1");
 
 // ---- автозапуск оконной копии ----
 // SID пользователя дописывается к имени задания: настройки разных

@@ -7,6 +7,7 @@
 #include "Settings.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -86,6 +87,45 @@ struct Probe {
         if (client.right != m.Sc(list ? 640 : 560))
             Fail("original dialog width changed");
         const int margin = m.margin();
+        if (list && GetDlgItem(dialog, 417)) {
+            const RECT endpoint = Bounds(GetDlgItem(dialog, 417), dialog);
+            const RECT user = Bounds(GetDlgItem(dialog, 419), dialog);
+            const RECT password = Bounds(GetDlgItem(dialog, 420), dialog);
+            const RECT enable = Bounds(GetDlgItem(dialog, 416), dialog);
+            const RECT ipv6 = Bounds(GetDlgItem(dialog, 418), dialog);
+            if (enable.top != endpoint.top || endpoint.top != ipv6.top ||
+                enable.bottom != endpoint.bottom || endpoint.bottom != ipv6.bottom ||
+                enable.left != margin || endpoint.left != password.left || endpoint.right != password.right ||
+                ipv6.left <= enable.right || ipv6.right >= endpoint.left ||
+                std::abs((ipv6.left - enable.right) - (endpoint.left - ipv6.right)) > 1 ||
+                user.top != endpoint.bottom + m.gapS() || user.top != password.top ||
+                user.bottom != password.bottom || user.left != margin ||
+                password.left != user.right + m.gap() || password.right != client.right - margin ||
+                std::abs((user.right - user.left) - (password.right - password.left)) > 1 ||
+                password.bottom >= table.top)
+                Fail("SOCKS fields are not aligned in two compact rows above the rules");
+            const struct { int id; UINT text; } cues[] = {
+                {417, IDS_SOCKS_ENDPOINT}, {419, IDS_SOCKS_USERNAME}, {420, IDS_SOCKS_PASSWORD},
+            };
+            for (const auto& cue : cues) {
+                wchar_t text[256]{};
+                if (!SendDlgItemMessageW(dialog, cue.id, EM_GETCUEBANNER,
+                                         reinterpret_cast<WPARAM>(text), std::size(text)) ||
+                    LoadStringRes(cue.text) != text || GetWindowTextLengthW(GetDlgItem(dialog, cue.id)))
+                    Fail("SOCKS input cue is missing or was inserted as a value");
+            }
+            wchar_t caption[128]{};
+            GetDlgItemTextW(dialog, 416, caption, static_cast<int>(std::size(caption)));
+            if (LoadStringRes(IDS_SOCKS_ENABLE) != caption)
+                Fail("SOCKS checkbox caption does not use the compact label");
+            for (HWND child = GetWindow(dialog, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+                wchar_t text[256]{};
+                GetWindowTextW(child, text, static_cast<int>(std::size(text)));
+                if (text == LoadStringRes(IDS_SOCKS_ENDPOINT) || text == LoadStringRes(IDS_SOCKS_USERNAME) ||
+                    text == LoadStringRes(IDS_SOCKS_PASSWORD))
+                    Fail("SOCKS inputs still have separate headings");
+            }
+        }
         if (list) {
             const RECT first = Bounds(GetDlgItem(dialog, 401), dialog);
             RECT previous = first;

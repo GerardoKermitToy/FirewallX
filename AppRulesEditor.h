@@ -10,6 +10,9 @@ public:
                     const std::wstring& appPath, const std::wstring& appName,
                     bool global = false, bool postapp = false, bool interfaceGroup = false,
                     DWORD pid = MAXDWORD, uint64_t selectedRuleId = 0);
+#ifdef FIREWALLX_TEST_SOCKS
+    static void SetWintunSignatureTestPath(const std::wstring& path);
+#endif
 #ifdef FIREWALLX_TEST_VERDICTS
     static void SetInterfaceBindingTestHandler(void (*handler)(const std::wstring&));
 #endif

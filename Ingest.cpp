@@ -1122,6 +1122,27 @@ bool portmaster_set_app_interface(const std::wstring& path, uint64_t luid) {
     return sent;
 }
 
+DWORD portmaster_set_app_sources(const std::wstring& path, const SocksProxy::Addresses& addresses) {
+    const DriverControlLock lock;
+    if (!g_driver || !g_verdictSession.active()) return ERROR_NOT_READY;
+    bool v4 = false, v6 = false;
+    DWORD error4 = ERROR_SUCCESS;
+    if (g_verdictTransport == VerdictTransport::Direct && !g_servicePipe) {
+        v4 = g_driver->setAppSourceV4(path, addresses.v4.data());
+        if (!v4) error4 = g_driver->lastError();
+        v6 = g_driver->setAppSourceV6(path, addresses.v6.data());
+    } else if (g_verdictTransport == VerdictTransport::Pipe && g_servicePipe) {
+        const auto send = [](const uint8_t* command, size_t size) {
+            return g_servicePipe->SendRaw(command, static_cast<unsigned long>(size));
+        };
+        v4 = g_driver->setAppSourceV4WithSender(path, addresses.v4.data(), send);
+        if (!v4) error4 = g_driver->lastError();
+        v6 = g_driver->setAppSourceV6WithSender(path, addresses.v6.data(), send);
+    } else return ERROR_NOT_READY;
+    // При отключении обе нулевые команды отправляются даже после ошибки первой.
+    return !v4 ? error4 : v6 ? ERROR_SUCCESS : g_driver->lastError();
+}
+
 bool portmaster_enable_route_policies() {
     const DriverControlLock lock;
     static bool called = false;
@@ -2124,8 +2145,10 @@ void Ingest::Attach(RuleStore* rules, HWND ui, IngestMode mode,
     std::unique_lock policyLock(policyMtx_);
     std::lock_guard<std::mutex> lk(mtx_);
     rules_ = rules;
-    if (source_ == TrafficSource::Host && rules_)
+    if (source_ == TrafficSource::Host && rules_) {
         rules_->SetAppInterfaceHandler(portmaster_set_app_interface, portmaster_enable_route_policies);
+        rules_->SetAppSourceHandler(portmaster_set_app_sources);
+    }
     ui_.store(ui, std::memory_order_relaxed);
     mode_.store(mode, std::memory_order_relaxed);
     policy_.store(FirewallPolicies::IsValid(policy) ? policy : FirewallPolicy::Learning,

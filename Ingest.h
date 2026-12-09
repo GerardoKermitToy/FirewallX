@@ -80,6 +80,7 @@ bool portmaster_request_bandwidth_stats();
 bool portmaster_request_memory_stats();
 // setAppInterface либо та же штатная команда через raw pipe службы.
 bool portmaster_set_app_interface(const std::wstring& path, uint64_t luid);
+DWORD portmaster_set_app_sources(const std::wstring& path, const SocksProxy::Addresses& addresses);
 bool portmaster_enable_route_policies();
 
 // Режим обработки события, для которого не нашлось правила.

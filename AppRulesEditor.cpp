@@ -1,4 +1,5 @@
 #include "AppRulesEditor.h"
+#include "FileSignature.h"
 #include "RuleDialogs.h"
 #include "RuleEditor.h"
 #include "RuleInheritanceUi.h"
@@ -15,6 +16,10 @@
 #include <memory>
 
 namespace {
+
+#ifdef FIREWALLX_TEST_SOCKS
+std::wstring wintunSignatureTestPath;
+#endif
 
 // Список правил и расшифровка используют общие метрики редакторов.
 class Editor : public Ui::Modal {
@@ -35,12 +40,16 @@ public:
     bool originalExcludeTransit = false;
     bool reverseTraffic = false;
     bool originalReverseTraffic = false;
+    RuleStore* store = nullptr;
+    AppSocksSetting socks;
+    ~Editor() override { CancelSocks(); }
 
 protected:
     enum {
         IDC_LIST = 400, IDC_NEW, IDC_EDIT, IDC_DUP, IDC_DEL,
         IDC_UP, IDC_DOWN, IDC_ORDER, IDC_SCOPE, IDC_EXPLAIN, IDC_INHERITANCE, IDC_INHERITANCE_NEVER,
-        IDC_PREFERRED_INTERFACE, IDC_EXCLUDE_TRANSIT, IDC_BLOCK_OTHER_INTERFACES, IDC_REVERSE_TRAFFIC
+        IDC_PREFERRED_INTERFACE, IDC_EXCLUDE_TRANSIT, IDC_BLOCK_OTHER_INTERFACES, IDC_REVERSE_TRAFFIC,
+        IDC_SOCKS_ENABLE, IDC_SOCKS_ENDPOINT, IDC_SOCKS_IPV6, IDC_SOCKS_USERNAME, IDC_SOCKS_PASSWORD, IDC_SOCKS_READY
     };
 
     bool ModernStyle() const override { return true; }
@@ -48,6 +57,9 @@ protected:
     int InitialFocusId() const override { return rules.empty() ? IDC_NEW : IDC_LIST; }
 
     void OnInit() override {
+        originalSocks_ = socks;
+        originalPreferredInterface_ = preferredInterface;
+        originalBlockOtherInterfaces_ = blockOtherInterfaces;
         const auto& m = M();
         interfaces_.Watch(hwnd(), [this] {
             interfaces_.Refresh(rules);
@@ -97,6 +109,32 @@ protected:
             Enable(IDC_BLOCK_OTHER_INTERFACES, !preferredInterface.empty());
             y += m.editH() + m.section();
             RefreshPreferredInterfaces();
+        }
+        if (preferredInterfaceAvailable) {
+            y += SectionHeader(LoadStringRes(IDS_SOCKS_SECTION), x, y, w);
+            const int credentialW = (w - m.gap()) / 2;
+            const int passwordX = x + credentialW + m.gap();
+            const int passwordW = w - credentialW - m.gap();
+            const int enableW = m.Sc(72);
+            const int ipv6W = m.Sc(60);
+            const int ipv6X = x + enableW + (passwordX - x - enableW - ipv6W) / 2;
+            Check(LoadStringRes(IDS_SOCKS_ENABLE), x, y, enableW, m.editH(), IDC_SOCKS_ENABLE);
+            Check(LoadStringRes(IDS_SOCKS_IPV6), ipv6X, y, ipv6W, m.editH(), IDC_SOCKS_IPV6);
+            LtrEdit(socks.endpoint.c_str(), passwordX, y, passwordW, m.editH(), IDC_SOCKS_ENDPOINT);
+            SetChecked(IDC_SOCKS_IPV6, socks.ipv6);
+            y += m.editH() + m.gapS();
+            Edit(socks.username, x, y, credentialW, m.editH(), IDC_SOCKS_USERNAME);
+            Edit(socks.password, passwordX, y, passwordW, m.editH(), IDC_SOCKS_PASSWORD);
+            const struct { int id; UINT text; } cues[] = {
+                {IDC_SOCKS_ENDPOINT, IDS_SOCKS_ENDPOINT},
+                {IDC_SOCKS_USERNAME, IDS_SOCKS_USERNAME},
+                {IDC_SOCKS_PASSWORD, IDS_SOCKS_PASSWORD},
+            };
+            for (const auto& cue : cues) {
+                const auto text = LoadStringRes(cue.text);
+                SendMessageW(Item(cue.id), EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(text.c_str()));
+            }
+            y += m.editH() + m.section();
         }
         if (inheritanceAvailable) {
             y += SectionHeader(LoadStringRes(IDS_INHERITANCE_SECTION), x, y, w);
@@ -189,10 +227,72 @@ protected:
             SelectRow(selected == rules.end() ? 0 : static_cast<int>(selected - rules.begin()));
         }
         OkCancel();
+        if (preferredInterfaceAvailable) {
+            UpdateSocksControls();
+            if (socks.enabled) StartSocks();
+        }
+    }
+
+    bool OnOk() override {
+        if (!CanCancel()) return false;
+        if (preferredInterfaceAvailable && !socks.enabled) {
+            ReadSocksFields();
+            std::wstring error;
+            if (!store->SetSocksProxy(socks, nullptr, error)) {
+                ShowSocksError(error);
+                return false;
+            }
+        }
+        if (preferredInterfaceAvailable && originalSocks_.enabled)
+            store->StopUnusedSocksProxy(originalSocks_);
+        return true;
+    }
+
+    bool CanCancel() const override { return socksThread_ == nullptr && !restoringSocks_; }
+    bool OnCancel() override {
+        if (!preferredInterfaceAvailable ||
+            (store->GetSocksProxy(appPath) == originalSocks_ &&
+             store->GetPreferredInterface(appPath) == originalPreferredInterface_ &&
+             store->GetBlockOtherInterfaces(appPath) == originalBlockOtherInterfaces_)) return true;
+        if (originalSocks_.enabled) {
+            // Исходный туннель не останавливали; адреса всё равно читаем заново.
+            StartSocks(true);
+            return false;
+        }
+        restoringSocks_ = true;
+        UpdateSocksControls();
+        std::wstring error;
+        const bool restored = RestoreSocks(nullptr, error);
+        if (!restored) ShowSocksError(error);
+        restoringSocks_ = false;
+        UpdateSocksControls();
+        return restored;
     }
 
     bool OnCommand(int id, int code) override {
+        if (!CanCancel() && id != IDC_SOCKS_READY) return true;
         switch (id) {
+        case IDC_SOCKS_READY:
+            FinishSocks();
+            return true;
+        case IDC_SOCKS_ENABLE:
+            if (code == BN_CLICKED && !socksThread_) {
+                if (socks.enabled) {
+                    auto disabled = socks;
+                    disabled.enabled = false;
+                    std::wstring error;
+                    // При отмене исходный туннель понадобится снова. Его Stop
+                    // откладываем до OK, но source-политику снимаем немедленно.
+                    std::wstring originalName, currentName;
+                    const bool preserve = originalSocks_.enabled &&
+                        SocksProxy::InterfaceName(originalSocks_, originalName) &&
+                        SocksProxy::InterfaceName(socks, currentName) && originalName == currentName;
+                    if (!store->SetSocksProxy(disabled, nullptr, error, !preserve)) ShowSocksError(error);
+                    socks = store->GetSocksProxy(appPath);
+                    UpdateSocksControls();
+                } else StartSocks();
+            }
+            return true;
         case IDC_REVERSE_TRAFFIC:
             if (code == BN_CLICKED) reverseTraffic = Checked(id);
             return true;
@@ -398,6 +498,126 @@ private:
     bool loading_ = false;
     RuleInterfaceUi interfaces_;
     std::vector<std::wstring> preferredChoices_;
+    HANDLE socksThread_ = nullptr, socksCancel_ = nullptr;
+    AppSocksSetting startingSocks_, originalSocks_;
+    std::wstring originalPreferredInterface_;
+    bool originalBlockOtherInterfaces_ = false, restoringSocks_ = false;
+    bool socksSignatureValid_ = false;
+    SocksProxy::Addresses socksAddresses_;
+    DWORD socksError_ = ERROR_SUCCESS;
+
+    void ShowSocksError(const std::wstring& error) {
+        const auto text = error.empty() ? LoadStringResFmt(IDS_SOCKS_ERROR_FMT, ERROR_INVALID_STATE,
+            FormatWinError(ERROR_INVALID_STATE).c_str()) : error;
+        Ui::ShowMessage(hwnd(), text.c_str(), LoadStringRes(IDS_ERROR_TITLE).c_str(), MB_ICONERROR);
+    }
+
+    bool RestoreSocks(const SocksProxy::Addresses* ready, std::wstring& error) {
+        return store->RestoreSocksProxy(originalSocks_, originalPreferredInterface_,
+                                        originalBlockOtherInterfaces_, ready, error);
+    }
+
+    void ReadSocksFields() {
+        socks.endpoint = Text(IDC_SOCKS_ENDPOINT);
+        socks.username = Text(IDC_SOCKS_USERNAME);
+        socks.password = Text(IDC_SOCKS_PASSWORD);
+        socks.ipv6 = Checked(IDC_SOCKS_IPV6);
+    }
+
+    void UpdateSocksControls() {
+        const bool busy = !CanCancel();
+        const bool locked = busy || socks.enabled;
+        for (int id : {IDC_SOCKS_ENDPOINT, IDC_SOCKS_USERNAME, IDC_SOCKS_PASSWORD, IDC_SOCKS_IPV6})
+            Enable(id, !locked);
+        Enable(IDC_SOCKS_ENABLE, !busy);
+        SetChecked(IDC_SOCKS_ENABLE, socks.enabled && !busy);
+        Enable(IDC_PREFERRED_INTERFACE, !locked);
+        Enable(IDC_BLOCK_OTHER_INTERFACES, !locked && !preferredInterface.empty());
+        const int editorControls[] = {IDOK, IDCANCEL, IDC_NEW, IDC_LIST, IDC_EXPLAIN, IDC_INHERITANCE, IDC_INHERITANCE_NEVER};
+        for (int id : editorControls) Enable(id, !busy);
+        SyncSelection();
+        if (HMENU menu = GetSystemMenu(hwnd(), FALSE)) {
+            EnableMenuItem(menu, SC_CLOSE, MF_BYCOMMAND | (busy ? MF_GRAYED : MF_ENABLED));
+            DrawMenuBar(hwnd());
+        }
+    }
+
+    static DWORD WINAPI PrepareSocks(void* argument) {
+        auto* self = static_cast<Editor*>(argument);
+        std::wstring path = ModuleDirFile(L"wintun.dll");
+#ifdef FIREWALLX_TEST_SOCKS
+        if (!wintunSignatureTestPath.empty()) path = wintunSignatureTestPath;
+#endif
+        // Подпись проверяем раньше адреса прокси и любых действий с туннелем.
+        // Дескриптор не даёт заменить DLL до завершения подготовки.
+        FileSignature::TrustedFile wintun(path);
+        self->socksSignatureValid_ = static_cast<bool>(wintun);
+        self->socksError_ = self->socksSignatureValid_
+            ? SocksProxy::Prepare(self->startingSocks_, self->socksCancel_, self->socksAddresses_)
+            : ERROR_INVALID_IMAGE_HASH;
+        PostMessageW(self->hwnd(), WM_COMMAND, IDC_SOCKS_READY, 0);
+        return 0;
+    }
+
+    void CancelSocks() {
+        if (socksCancel_) SetEvent(socksCancel_);
+        if (socksThread_) {
+            WaitForSingleObject(socksThread_, INFINITE);
+            CloseHandle(socksThread_);
+            socksThread_ = nullptr;
+        }
+        if (socksCancel_) { CloseHandle(socksCancel_); socksCancel_ = nullptr; }
+    }
+
+    void StartSocks(bool restore = false) {
+        if (!restore) ReadSocksFields();
+        startingSocks_ = restore ? originalSocks_ : socks;
+        startingSocks_.enabled = true;
+        if (!restore) socks.enabled = false;
+        SetChecked(IDC_SOCKS_ENABLE, false);
+        restoringSocks_ = restore;
+        socksCancel_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (socksCancel_) socksThread_ = CreateThread(nullptr, 0, PrepareSocks, this, 0, nullptr);
+        if (!socksThread_) {
+            const DWORD error = GetLastError();
+            CancelSocks();
+            ShowSocksError(LoadStringResFmt(IDS_SOCKS_ERROR_FMT, error, FormatWinError(error).c_str()));
+            restoringSocks_ = false;
+        }
+        UpdateSocksControls();
+    }
+
+    void FinishSocks() {
+        if (!socksThread_) return;
+        WaitForSingleObject(socksThread_, INFINITE);
+        // Дескриптор остаётся признаком занятости до сохранения и обработки ошибки.
+        std::wstring error;
+        const bool restored = restoringSocks_;
+        const bool applied = socksError_ == ERROR_SUCCESS && (restored
+            ? RestoreSocks(&socksAddresses_, error)
+            : store->SetSocksProxy(startingSocks_, &socksAddresses_, error));
+        if (applied) {
+            socks = startingSocks_;
+            preferredInterface.clear();
+            blockOtherInterfaces = false;
+            SetChecked(IDC_BLOCK_OTHER_INTERFACES, false);
+            RefreshPreferredInterfaces();
+        } else {
+            if (error.empty()) {
+                if (!socksSignatureValid_) error = LoadStringRes(IDS_SOCKS_WINTUN_SIGNATURE);
+                else if (socksError_ == ERROR_INVALID_PARAMETER) error = LoadStringRes(IDS_SOCKS_INVALID);
+                else error = LoadStringResFmt(IDS_SOCKS_ERROR_FMT, socksError_, FormatWinError(socksError_).c_str());
+            }
+            ShowSocksError(error);
+        }
+        CloseHandle(socksThread_);
+        socksThread_ = nullptr;
+        CloseHandle(socksCancel_);
+        socksCancel_ = nullptr;
+        restoringSocks_ = false;
+        UpdateSocksControls();
+        if (restored && applied) EndCancel();
+    }
 
     void RefreshPreferredInterfaces() {
         if (!preferredInterfaceAvailable) return;
@@ -483,11 +703,12 @@ private:
     void SyncSelection() {
         const int sel = Selected();
         const bool has = sel >= 0;
-        Enable(IDC_EDIT, has);
-        Enable(IDC_DUP,  has);
-        Enable(IDC_DEL,  has);
-        Enable(IDC_UP,   has && sel > 0);
-        Enable(IDC_DOWN, has && sel + 1 < static_cast<int>(rules.size()));
+        const bool editable = has && CanCancel();
+        Enable(IDC_EDIT, editable);
+        Enable(IDC_DUP,  editable);
+        Enable(IDC_DEL,  editable);
+        Enable(IDC_UP,   editable && sel > 0);
+        Enable(IDC_DOWN, editable && sel + 1 < static_cast<int>(rules.size()));
 
         if (has) {
             const Rule& r = rules[static_cast<size_t>(sel)];
@@ -523,6 +744,12 @@ DWORD WINAPI ApplyBindingUpdate(void* argument) noexcept {
 
 } // namespace
 
+#ifdef FIREWALLX_TEST_SOCKS
+void AppRulesEditor::SetWintunSignatureTestPath(const std::wstring& path) {
+    wintunSignatureTestPath = path;
+}
+#endif
+
 #ifdef FIREWALLX_TEST_VERDICTS
 void AppRulesEditor::SetInterfaceBindingTestHandler(void (*handler)(const std::wstring&)) {
     bindingTestHandler = handler;
@@ -540,6 +767,7 @@ bool AppRulesEditor::Run(HWND owner, HINSTANCE inst, RuleStore& store,
     }
 
     Editor d;
+    d.store = &store;
     d.global  = global;
     d.postapp = postapp;
     d.interfaceGroup = interfaceGroup;
@@ -550,6 +778,7 @@ bool AppRulesEditor::Run(HWND owner, HINSTANCE inst, RuleStore& store,
     if (d.inheritanceAvailable) d.inheritance = store.GetInheritance(appPath);
     d.preferredInterfaceAvailable = !global && !postapp && !interfaceGroup;
     if (d.preferredInterfaceAvailable) {
+        d.socks = store.GetSocksProxy(appPath);
         d.preferredInterface = store.GetPreferredInterface(appPath);
         d.blockOtherInterfaces = store.GetBlockOtherInterfaces(appPath);
     }
@@ -585,7 +814,7 @@ bool AppRulesEditor::Run(HWND owner, HINSTANCE inst, RuleStore& store,
                       IDS_RULE_EDITOR_TITLE;
 
     if (!d.Run(owner, inst, LoadStringRes(titleStrId), 640,
-               616 + (d.inheritanceAvailable ? 80 : 0) + (d.preferredInterfaceAvailable ? 94 : 0) +
+               616 + (d.inheritanceAvailable ? 80 : 0) + (d.preferredInterfaceAvailable ? 206 : 0) +
                (d.interfaceGroup ? 68 : 0)))
         return false;
 
@@ -595,7 +824,7 @@ bool AppRulesEditor::Run(HWND owner, HINSTANCE inst, RuleStore& store,
                       RuleScope::App;
     store.Replace(scope, d.appPath, d.appName, std::move(d.rules));
     if (d.inheritanceAvailable) store.SetInheritance(d.appPath, d.inheritance);
-    if (d.preferredInterfaceAvailable)
+    if (d.preferredInterfaceAvailable && !d.socks.enabled)
         store.SetPreferredInterface(d.appPath, d.preferredInterface, d.blockOtherInterfaces);
     if (d.interfaceBindingAvailable && d.reverseTraffic != d.originalReverseTraffic) {
         const std::wstring key = Settings::Key::kNdisReverseTrafficPrefix + d.appPath;

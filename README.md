@@ -55,6 +55,19 @@ and restrict other interfaces. If the selected interface is unavailable or canno
 be applied, the application's activity is blocked. The setting applies to the
 EXE path and can change Windows routing.
 
+The application rule editor supports transparent SOCKS5 proxying for TCP/UDP,
+with IPv6 and authentication. Place `wintun-socksw.exe` and its dependencies next
+to `FirewallX.exe`, enter the proxy address (`IP:port` or `hostname:port`;
+for IPv6, use `[IPv6]:port`), and enable proxying. Saved settings also work
+in service mode.
+
+The `wintun-socksw.exe` used by FirewallX can be built from the
+[WintunSocks repository](https://github.com/GerardoKermitToy/WintunSocks).
+
+Switching takes effect immediately; **Cancel** restores the original proxy and
+preferred-interface settings. Disable proxying before changing its settings.
+**The password is displayed in plain text and stored in the database without encryption.**
+
 ### Learning and automatic rule creation
 
 In learning mode, allow or block activity once, save a rule, or choose a preset.

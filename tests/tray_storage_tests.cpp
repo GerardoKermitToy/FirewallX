@@ -1,6 +1,7 @@
 // Проверяется настоящий оконный код без App::Init: драйвер, служба и база
 // пользователя не запускаются. Меняются только окна внутри процесса теста.
 #include "../Common.h"
+#include "../RuleDb.h"
 #include "geoip_fixture.h"
 
 namespace {
@@ -500,6 +501,94 @@ struct AppStorageTestAccess {
             }
         }
         return DefWindowProcW(window, message, wp, lp);
+    }
+
+    static inline bool socksServiceActive = false;
+
+    static LRESULT CALLBACK ShutdownProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
+        if (message == WM_NCCREATE) {
+            auto* create = reinterpret_cast<CREATESTRUCTW*>(lp);
+            SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+        }
+        auto* app = reinterpret_cast<App*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+        if (app && (message == WM_QUERYENDSESSION || message == WM_ENDSESSION || message == WM_DESTROY))
+            return app->WndProc(window, message, wp, lp);
+        return DefWindowProcW(window, message, wp, lp);
+    }
+
+    static void TestSocksEndSession() {
+        wchar_t directory[MAX_PATH]{}, path[MAX_PATH]{};
+        CheckTray(GetTempPathW(MAX_PATH, directory) && GetTempFileNameW(directory, L"fxe", 0, path),
+                  "cannot create end-session database");
+        AppSocksSetting setting;
+        setting.appPath = LR"(C:\SessionExitTests\application.exe)";
+        setting.endpoint = L"fx-session-" + std::to_wstring(GetCurrentProcessId()) + L".example:1080";
+        setting.enabled = true;
+        std::wstring error;
+        {
+            RuleDb writer;
+            CheckTray(writer.Open(path, error) && writer.SaveAll({}, error, {}, {}, {setting}),
+                      "cannot save end-session SOCKS fixture");
+        }
+        std::wstring alias;
+        CheckTray(SocksProxy::InterfaceName(setting, alias), "cannot build session proxy alias");
+        const std::wstring stopName = L"Global\\WintunSocks.Stop." + alias;
+        const std::wstring base = L"Global\\FirewallX.SessionExit.Tests." + std::to_wstring(GetCurrentProcessId());
+        const std::wstring desktopName = base + L".Desktop", mutexName = base + L".Mutex";
+        HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, stopName.c_str());
+        CheckTray(stop != nullptr, "cannot create end-session Stop fixture");
+        SocksProxy::ShutdownHooks hooks{path, desktopName.c_str(), mutexName.c_str(), [] { return socksServiceActive; }};
+        SocksProxy::SetShutdownHooks(&hooks);
+        WNDCLASSW windowClass{};
+        windowClass.lpfnWndProc = ShutdownProc;
+        windowClass.hInstance = GetModuleHandleW(nullptr);
+        windowClass.lpszClassName = L"FirewallX.TestSocksEndSession";
+        CheckTray(RegisterClassW(&windowClass) != 0, "cannot register end-session test window");
+        for (bool service : {false, true}) {
+            for (bool endSession : {false, true}) {
+                socksServiceActive = service;
+                {
+                    SocksProxy::ProcessLifetime lifetime(SocksProxy::Owner::Desktop);
+                    App app(&lifetime);
+                    HWND window = CreateWindowExW(0, windowClass.lpszClassName, L"", 0, 0, 0, 1, 1,
+                        HWND_MESSAGE, nullptr, windowClass.hInstance, &app);
+                    CheckTray(window != nullptr, "cannot create end-session test window");
+                    app.hwnd_ = window;
+                    CheckTray(SendMessageW(window, WM_QUERYENDSESSION, 0, 0) == TRUE,
+                              "desktop refused end-session query");
+                    SendMessageW(window, WM_ENDSESSION, FALSE, 0);
+                    CheckTray(IsWindow(window) && !app.exiting_ && WaitForSingleObject(stop, 0) == WAIT_TIMEOUT,
+                              "canceled end-session stopped the application or proxy");
+                    if (endSession) {
+                        SendMessageW(window, WM_QUERYENDSESSION, 0, 0);
+                        SendMessageW(window, WM_ENDSESSION, TRUE, 0);
+                        CheckTray(IsWindow(window) && app.hwnd_ == window &&
+                                  WaitForSingleObject(stop, 0) == WAIT_TIMEOUT,
+                                  "confirmed end-session destroyed the window or stopped the proxy");
+                        HANDLE marker = OpenEventW(SYNCHRONIZE, FALSE, desktopName.c_str());
+                        if (marker) CloseHandle(marker);
+                        CheckTray(marker != nullptr, "end-session started desktop lifetime cleanup");
+                    }
+                    // Последующее разрушение окна при завершении Windows тоже не отправляет Stop.
+                    DestroyWindow(window);
+                    CheckTray(!IsWindow(window) && !app.hwnd_ &&
+                              WaitForSingleObject(stop, 0) == (!endSession && !service ? WAIT_OBJECT_0 : WAIT_TIMEOUT),
+                              "desktop exit ignored the Windows end-session or service state");
+                    HANDLE marker = OpenEventW(SYNCHRONIZE, FALSE, desktopName.c_str());
+                    if (marker) CloseHandle(marker);
+                    CheckTray(!marker, "desktop exit retained the presence marker");
+                    ResetEvent(stop);
+                }
+                CheckTray(WaitForSingleObject(stop, 0) == WAIT_TIMEOUT,
+                          "desktop destructor repeated completed SOCKS cleanup");
+                MSG quit{};
+                PeekMessageW(&quit, nullptr, WM_QUIT, WM_QUIT, PM_REMOVE);
+            }
+        }
+        UnregisterClassW(windowClass.lpszClassName, windowClass.hInstance);
+        SocksProxy::SetShutdownHooks(nullptr);
+        CloseHandle(stop);
+        DeleteFileW(path);
     }
 
     static Snapshot FullSnapshot(std::initializer_list<uint64_t> generations) {
@@ -1306,6 +1395,7 @@ int wmain(int argc, wchar_t** argv) {
     StorageTestAccess::TestDebugCounters();
         TestDebugWindow();
         TestSettingsNdis();
+        AppStorageTestAccess::TestSocksEndSession();
         Settings::Close();
         Ui::ReleaseFonts();
         WSACleanup();

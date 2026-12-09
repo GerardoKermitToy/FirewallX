@@ -8,6 +8,7 @@
 #include "NumericHash.h"
 #include "ProcessEvents.h"
 #include "network_interface_watcher.h"
+#include "SocksProxy.h"
 #include <atomic>
 #include <memory>
 #include <optional>
@@ -486,6 +487,7 @@ public:
     bool GetBlockOtherInterfaces(std::wstring_view appPath) const;
     bool SetPreferredInterface(const std::wstring& appPath, const std::wstring& name,
                                std::optional<bool> blockOtherInterfaces = std::nullopt);
+    // Общая принудительная проверка предпочтения интерфейса и включённого SOCKS.
     bool PreferredInterfaceBlocked(const MatchQuery& query, uint64_t& matchedVersion) const;
     bool preferredInterfaceConds() const { return appInterfacesUsed_.load(std::memory_order_relaxed); }
     using AppInterfaceHandler = std::function<bool(const std::wstring&, uint64_t)>;
@@ -494,6 +496,17 @@ public:
     // Новый transport повторяет все предпочтения до начала приёма соединений.
     // Служба при проксировании desktop отключает применение своего старого снимка.
     void SetAppInterfacesActive(bool active);
+
+    AppSocksSetting GetSocksProxy(std::wstring_view appPath) const;
+    // Редактор может отложить остановку исходного туннеля до подтверждения изменений.
+    bool SetSocksProxy(AppSocksSetting setting, const SocksProxy::Addresses* ready, std::wstring& error,
+                       bool stopUnused = true);
+    bool RestoreSocksProxy(const AppSocksSetting& setting, const std::wstring& interfaceName,
+                           bool blockOtherInterfaces, const SocksProxy::Addresses* ready, std::wstring& error);
+    void StopUnusedSocksProxy(const AppSocksSetting& setting) const;
+    void SetAppSourceHandler(SocksProxy::Runtime::SourceHandler handler);
+    // Финальное завершение: дождаться worker-а до отправки Stop прокси.
+    void ShutdownSocks() { socksRuntime_.Shutdown(); }
 
     // Пусто => собственная группа. Непустой результат полностью заменяет её,
     // даже когда у выбранного предка нет подходящих или включённых правил.
@@ -630,6 +643,18 @@ private:
     Rule otherInterfaceRule_;
     RuleNameRef otherInterfaceRuleName_;
 
+    std::vector<AppSocksSetting> appSocks_;
+    struct AppSocksInterface {
+        std::wstring foldedPath;
+        InterfaceFilter filter;
+    };
+    mutable std::unordered_map<uint64_t, std::vector<AppSocksInterface>, PreparedHash64> appSocksInterfaces_;
+    mutable uint64_t socksMacroVersion_ = 0;
+    SocksProxy::Runtime socksRuntime_;
+    void LoadSocksLocked(std::vector<AppSocksSetting> settings);
+    void StopUnusedSocksProxyLocked(const AppSocksSetting& setting) const;
+    bool RemoveSocksProxyLocked(std::wstring_view path);
+    void SyncSocksLocked();
     void NormalizeLocked();
     void SaveLocked(bool rebuildIndex = true);
     int  MaxPriorityLocked(const Rule& r) const;

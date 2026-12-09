@@ -760,7 +760,7 @@ LRESULT Modal::Handle(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         const int id = LOWORD(wp), code = HIWORD(wp);
         if (initDone_ && OnCommand(id, code)) return 0;
         if (id == IDOK)     { if (OnOk()) EndOk(); return 0; }
-        if (id == IDCANCEL) { OnCancel(); EndCancel(); return 0; }
+        if (id == IDCANCEL) { if (CanCancel() && OnCancel()) EndCancel(); return 0; }
         break;
     }
     case WM_NOTIFY: {
@@ -777,8 +777,7 @@ LRESULT Modal::Handle(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         break;
     }
     case WM_CLOSE:
-        OnCancel();
-        EndCancel();
+        if (CanCancel() && OnCancel()) EndCancel();
         return 0;
 
     case WM_DESTROY:

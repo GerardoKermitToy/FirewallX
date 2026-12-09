@@ -301,6 +301,191 @@ void TestBlockOtherInterfaces() {
     AddrMacros::Shutdown();
 }
 
+void TestSocksOtherInterfaces() {
+    for (bool ipv6 : {false, true}) for (bool authenticated : {false, true}) {
+        ResetFixture();
+        auto ethernet = SampleAdapters().front();
+        auto tunnel = ethernet;
+        AppSocksSetting setting;
+        setting.appPath = kInterfaceApp;
+        setting.endpoint = L"fx-filter-" + std::to_wstring(GetCurrentProcessId()) + L".example:1080";
+        setting.ipv6 = ipv6;
+        if (authenticated) { setting.username = L"user"; setting.password = L"password"; }
+        Check(SocksProxy::InterfaceName(setting, tunnel.name), "cannot resolve SOCKS test interface name");
+        tunnel.number = 27;
+        tunnel.ipv6_number = 37;
+        tunnel.luid = 1027;
+        tunnel.unicast = {{Ip4(10, 24, 5, 6), 32}, {Ip6(6), 128}};
+        SetAdapters({ethernet, tunnel});
+        auto& watcher = net::SharedNetworkInterfaces();
+        {
+            pmkext::ProcessTable processes{[](uint64_t pid, DWORD& error) -> std::wstring {
+                error = ERROR_SUCCESS;
+                return pid == 100 ? kInterfaceApp : kOtherInterfaceApp;
+            }};
+            const pmkext::ProcessCreated values[]{{100, 4}, {101, 100}};
+            Check(processes.applyCreated(values, 2), "cannot create SOCKS test process tree");
+            AppInterfaceProbe probe;
+            RuleStore store(processes);
+            probe.Attach(store);
+            unsigned sourceCalls = 0;
+            store.SetAppSourceHandler([&](const auto&, const auto&) { ++sourceCalls; return ERROR_SUCCESS; });
+            Rule allow;
+            allow.scope = RuleScope::Global;
+            allow.conds = CondNone;
+            allow.action = RuleAction::Allow;
+            store.Add(allow);
+            std::wstring error;
+            Check(store.SetSocksProxy(setting, nullptr, error) && !store.preferredInterfaceConds(),
+                  "disabled SOCKS activated interface restrictions");
+            SocksProxy::Addresses addresses;
+            addresses.v4 = {10, 24, 5, 6};
+            if (ipv6) std::memcpy(addresses.v6.data(), tunnel.unicast.back().address.b, 16);
+            setting.enabled = true;
+            Check(store.SetSocksProxy(setting, &addresses, error) && store.preferredInterfaceConds() &&
+                  store.GetPreferredInterface(kInterfaceApp).empty() && !store.GetBlockOtherInterfaces(kInterfaceApp),
+                  "enabled SOCKS did not activate its independent interface restriction");
+            auto query = AppInterfaceQuery();
+            IpAddr loopback6;
+            loopback6.family = AF_INET6;
+            loopback6.b[15] = 1;
+            const auto check = [&](bool blocked) {
+                for (auto policy : {FirewallPolicy::BlockAll, FirewallPolicy::Block, FirewallPolicy::Learning,
+                                    FirewallPolicy::Allow, FirewallPolicy::AllowAll}) {
+                    const auto result = FirewallPolicies::Evaluate(policy, &store, query);
+                    const bool ordinaryBlock = policy == FirewallPolicy::BlockAll &&
+                        !AddrMacros::Matches(AddrMacro::MyComputer, query.remoteAddr);
+                    Check(result.decided && result.preferredInterfaceBlocked == blocked &&
+                          result.action == (blocked || ordinaryBlock ? RuleAction::Block : RuleAction::Allow),
+                          "SOCKS interface restriction does not require all three conditions");
+                }
+                Rule full;
+                RuleMatchInfo info;
+                RuleNameRef name;
+                RuleAction action = RuleAction::Allow;
+                const auto expected = blocked ? RuleAction::Block : RuleAction::Allow;
+                Check(store.Match(query, full) && full.action == expected &&
+                      store.MatchInfo(query, info) && info.action == expected &&
+                      store.MatchVerdict(query, action, &name) && action == expected && name &&
+                      (!blocked || *name == LoadStringRes(IDS_APP_INTERFACE_OTHER_BLOCKED)),
+                      "SOCKS restriction differs across match entry points");
+            };
+            for (auto proto : {Proto::Tcp, Proto::Udp, Proto::Icmp, Proto::IcmpV6})
+            for (auto dir : {Dir::In, Dir::Out})
+            for (uint32_t index : {0u, 1u, ethernet.number, tunnel.number, tunnel.ipv6_number, 99u})
+            for (const auto& remote : {Ip4(198, 51, 100, 1), Ip4(10, 23, 4, 99), Ip6(99), Ip4(127, 12, 34, 56), loopback6,
+                                      ethernet.unicast.front().address, ethernet.unicast.back().address,
+                                      tunnel.unicast.front().address, tunnel.unicast.back().address}) {
+                query.proto = proto;
+                query.dir = dir;
+                query.interfaceIndex = index;
+                query.remoteAddr = remote;
+                const bool own = AddrMacros::Matches(AddrMacro::MyComputer, remote);
+                check(index != 1 && index != tunnel.number && index != tunnel.ipv6_number && !own);
+            }
+            query.remoteAddr = Ip4(198, 51, 100, 1);
+            query.interfaceIndex = tunnel.number;
+            const std::wstring previousName = L"Previous interface";
+            query.interfaceName = &previousName;
+            check(true);
+            query.interfaceName = &tunnel.name;
+            check(false);
+            query.interfaceName = nullptr;
+            query.interfaceIndex = ethernet.number;
+            query.appPath = kOtherInterfaceApp;
+            check(false);
+            query.appPath = kInterfaceApp;
+            query.source = TrafficSource::Ndis;
+            Check(FirewallPolicies::Evaluate(FirewallPolicy::AllowAll, &store, query).action == RuleAction::Allow,
+                  "SOCKS restriction affected Hyper-V traffic");
+            query.source = TrafficSource::Host;
+            query.appPath = {};
+            check(true);
+            query.pid = 101;
+            Check(store.SetInheritance(kInterfaceApp, RuleInheritance::Enabled), "cannot enable SOCKS parent inheritance");
+            check(false);
+            query.pid = 100;
+            query.appPath = kInterfaceApp;
+            const auto folded = FoldCaseCopy(kInterfaceApp);
+            PrepareMatchAppPath(query, folded, HashFoldedText(folded));
+            const auto reads = enumerationCalls.load();
+            const auto sends = probe.Commands().size();
+            const auto sources = sourceCalls;
+            RuleAction action;
+            for (int i = 0; i < 10000; ++i)
+                Check(store.MatchVerdict(query, action) && action == RuleAction::Block,
+                      "prepared SOCKS path stopped blocking other interfaces");
+            Check(enumerationCalls == reads && probe.Commands().size() == sends && sourceCalls == sources,
+                  "SOCKS match hot path enumerated adapters or reapplied driver policies");
+
+            auto version = store.version();
+            ethernet.unicast.push_back({query.remoteAddr, 32});
+            SetAdapters({ethernet, tunnel});
+            Check(watcher.Refresh() && store.version() != version,
+                  "own-address change did not invalidate SOCKS cached verdicts");
+            check(false);
+            version = store.version();
+            ethernet.unicast.pop_back();
+            SetAdapters({ethernet, tunnel});
+            Check(watcher.Refresh() && store.version() != version,
+                  "removed own address did not invalidate SOCKS cached verdicts");
+            check(true);
+            version = store.version();
+            Check(watcher.Refresh() && store.version() == version,
+                  "unchanged snapshot invalidated SOCKS cached verdicts");
+
+            const auto oldIndex = tunnel.number;
+            tunnel.number += 10;
+            tunnel.ipv6_number += 10;
+            tunnel.luid += 100;
+            SetAdapters({ethernet, tunnel});
+            Check(watcher.Refresh() && store.version() != version, "SOCKS tunnel renumbering did not change the rule version");
+            query.interfaceIndex = oldIndex;
+            check(true);
+            query.interfaceIndex = tunnel.number;
+            check(false);
+            query.interfaceIndex = tunnel.ipv6_number;
+            check(false);
+            SetAdapters({ethernet});
+            Check(watcher.Refresh(), "cannot remove SOCKS test interface");
+            check(true);
+            query.interfaceIndex = 1;
+            check(false);
+            query.interfaceIndex = ethernet.number;
+            query.remoteAddr = ethernet.unicast.front().address;
+            check(false);
+            query.remoteAddr = Ip4(198, 51, 100, 1);
+            check(true);
+            setting.enabled = false;
+            Check(store.SetSocksProxy(setting, nullptr, error) && !store.preferredInterfaceConds(),
+                  "disabled SOCKS retained its interface restriction");
+            check(false);
+            setting.enabled = true;
+            Check(store.SetSocksProxy(setting, &addresses, error), "cannot restore SOCKS restriction");
+            check(true);
+            store.RemoveApp(kInterfaceApp);
+            check(false);
+            Check(!store.preferredInterfaceConds(), "removed application retained its SOCKS restriction");
+
+            // Исключения SOCKS не обходят обычное запрещающее правило.
+            Rule deny = allow;
+            deny.action = RuleAction::Block;
+            store.Replace(RuleScope::Global, L"", L"", {deny});
+            Check(store.SetSocksProxy(setting, &addresses, error), "cannot enable SOCKS for ordinary-rule test");
+            for (uint32_t index : {1u, ethernet.number}) {
+                query.interfaceIndex = index;
+                query.remoteAddr = ethernet.unicast.front().address;
+                const auto result = FirewallPolicies::Evaluate(FirewallPolicy::Learning, &store, query);
+                Check(result.decided && result.action == RuleAction::Block && !result.preferredInterfaceBlocked,
+                      "SOCKS exception bypassed an ordinary block rule");
+            }
+            store.Clear();
+            Check(!store.preferredInterfaceConds(), "clearing the store retained SOCKS restrictions");
+        }
+        AddrMacros::Shutdown();
+    }
+}
+
 void TestBlockOtherInterfacesDatabase() {
     ResetFixture();
     const auto adapter = SampleAdapters().front();

@@ -153,6 +153,8 @@ add_executable(FirewallX WIN32
     TreeList.cpp
     Rules.cpp
     RuleDb.cpp
+    SocksProxy.cpp
+    AppSocks.cpp
     RuleDialogs.cpp
     AddressImport.cpp
     RuleEditor.cpp
@@ -406,6 +408,7 @@ if(FIREWALLX_BUILD_TESTS)
         get_target_property(value FirewallX ${property})
         set_property(TARGET tray_storage_tests PROPERTY ${property} "${value}")
     endforeach()
+    target_compile_definitions(tray_storage_tests PRIVATE FIREWALLX_TEST_SOCKS)
     add_test(NAME tray_storage COMMAND tray_storage_tests)
     set_tests_properties(tray_storage PROPERTIES TIMEOUT 60 RESOURCE_LOCK firewallx_ui)
 
@@ -602,6 +605,7 @@ if(FIREWALLX_BUILD_TESTS)
         DomainBlacklist.cpp
         TrafficAttributionOptions.cpp
         ProcessProtectionOptions.cpp
+        FileSignature.cpp
         Ingest.cpp
         NdisTransport.cpp
         FlowStore.cpp
@@ -611,6 +615,8 @@ if(FIREWALLX_BUILD_TESTS)
         Rules.cpp
         GeoIp.cpp
         RuleDb.cpp
+        SocksProxy.cpp
+        AppSocks.cpp
         MacroAddr.cpp
         StringRes.cpp
         Util.cpp
@@ -632,10 +638,11 @@ if(FIREWALLX_BUILD_TESTS)
         WIN32_LEAN_AND_MEAN NOMINMAX
         _WIN32_WINNT=0x0A00 WINVER=0x0A00 NTDDI_VERSION=0x0A000010
         FIREWALLX_TEST_VERDICTS
+        FIREWALLX_TEST_SOCKS
     )
     target_link_libraries(ask_actions_tests PRIVATE
         firewallx_ndis_binding firewallx_nsi_import fwpuclnt
-        winsqlite3 bcrypt
+        winsqlite3 bcrypt wintrust
         iphlpapi ws2_32 comctl32 uxtheme gdi32 user32
         shell32 shlwapi ole32 advapi32 comdlg32 ntdll
         xmllite windowscodecs normaliz
@@ -1138,6 +1145,8 @@ if(FIREWALLX_BUILD_TESTS)
         Rules.cpp
         GeoIp.cpp
         RuleDb.cpp
+        SocksProxy.cpp
+        AppSocks.cpp
         MacroAddr.cpp
         ServiceInfo.cpp
         StringRes.cpp
@@ -1189,6 +1198,7 @@ if(FIREWALLX_BUILD_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/src
     )
     target_compile_definitions(rules_matching_tests PRIVATE
+        FIREWALLX_TEST_SOCKS
         UNICODE _UNICODE
         WIN32_LEAN_AND_MEAN NOMINMAX
         _WIN32_WINNT=0x0A00 WINVER=0x0A00 NTDDI_VERSION=0x0A000010
@@ -1208,6 +1218,15 @@ if(FIREWALLX_BUILD_TESTS)
         target_compile_options(rules_matching_tests PRIVATE -Wall -Wextra)
     endif()
     add_test(NAME rules_matching COMMAND rules_matching_tests)
+    add_test(NAME socks_proxy COMMAND rules_matching_tests --socks-only)
+    add_test(NAME socks_proxy_editor COMMAND ask_actions_tests --socks-only)
+    add_test(NAME socks_proxy_wintun_signature COMMAND ask_actions_tests --socks-signature-only)
+    add_test(NAME socks_proxy_interface COMMAND ask_actions_tests --socks-interface-only)
+    set_tests_properties(socks_proxy_interface PROPERTIES TIMEOUT 60 LABELS "no-driver")
+    # Много транзакций временных БД; внешний лимит учитывает колебания дискового I/O.
+    set_tests_properties(socks_proxy PROPERTIES TIMEOUT 120 LABELS "no-driver")
+    set_tests_properties(socks_proxy_editor PROPERTIES TIMEOUT 60 RESOURCE_LOCK firewallx_ui)
+    set_tests_properties(socks_proxy_wintun_signature PROPERTIES TIMEOUT 30 LABELS "no-driver" RESOURCE_LOCK firewallx_ui)
 
     # Отдельный синтетический бенчмарк: не входит в CTest и не запускает драйвер.
     # ServiceInfo.cpp подключён в тесте с подменой только вызовов SCM.
@@ -1217,6 +1236,8 @@ if(FIREWALLX_BUILD_TESTS)
         Rules.cpp
         GeoIp.cpp
         RuleDb.cpp
+        SocksProxy.cpp
+        AppSocks.cpp
         MacroAddr.cpp
         StringRes.cpp
         Util.cpp
@@ -1245,6 +1266,8 @@ if(FIREWALLX_BUILD_TESTS)
         Rules.cpp
         GeoIp.cpp
         RuleDb.cpp
+        SocksProxy.cpp
+        AppSocks.cpp
         MacroAddr.cpp
         ServiceInfo.cpp
         StringRes.cpp
@@ -1291,6 +1314,8 @@ if(FIREWALLX_BUILD_TESTS)
         Rules.cpp
         GeoIp.cpp
         RuleDb.cpp
+        SocksProxy.cpp
+        AppSocks.cpp
         MacroAddr.cpp
         StringRes.cpp
         Util.cpp
@@ -1329,7 +1354,7 @@ if(FIREWALLX_BUILD_TESTS)
     add_executable(network_interface_watcher_tests
         tests/network_interface_watcher_tests.cpp tests/interface_filter_tests.h
         tests/app_interface_preference_tests.h FirewallPolicy.cpp
-        Rules.cpp GeoIp.cpp RuleDb.cpp ServiceInfo.cpp Settings.cpp
+        Rules.cpp GeoIp.cpp RuleDb.cpp AppSocks.cpp SocksProxy.cpp ServiceInfo.cpp Settings.cpp
         Util.cpp StringRes.cpp rules_matching_tests.rc
     )
     foreach(property INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS LINK_OPTIONS LINK_LIBRARIES)

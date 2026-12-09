@@ -7,8 +7,9 @@
 // Несовместим с оригинальным Portmaster Windows Kernel Extension и API v2.
 //
 // Требования: C++17, Windows Vista+ (CancelIoEx), MSVC / clang-cl.
-// Интерфейсные политики требуют нового portmaster-kext.sys и Windows 11.
-// Для setAppInterface() нужна fwpuclnt.lib, для enableRoutePolicies() — nsi.lib,
+// Интерфейсные и source-политики требуют нового portmaster-kext.sys и Windows 11.
+// Для setAppInterface()/setAppSourceV4()/setAppSourceV6() нужна fwpuclnt.lib,
+// для enableRoutePolicies() — nsi.lib,
 // которую CMake создаёт из nsi.def; NSI используется только для чтения.
 //
 // Потоковая модель:
@@ -77,6 +78,8 @@ enum class CommandType : uint8_t {
     SetInboundUdpPidFallback = 12,
     AbortUdpFlowV4        = 13,
     AbortUdpFlowV6        = 14,
+    SetAppSourceV4        = 15,
+    SetAppSourceV6        = 16,
 };
 
 // connection.rs::Verdict
@@ -328,6 +331,16 @@ constexpr uint32_t IOCTL_ABORT_UDP_FLOW_V6 =
                      detail::kFileReadAccess | detail::kFileWriteAccess);
 static_assert(IOCTL_ABORT_UDP_FLOW_V6 == 0x9c40e020,
               "IOCTL mismatch with common.rs");
+
+constexpr uint32_t IOCTL_SET_APP_SOURCE_V4 =
+    detail::ctl_code(detail::kIoctlType, 0x809, METHOD_BUFFERED,
+                     detail::kFileReadAccess | detail::kFileWriteAccess);
+static_assert(IOCTL_SET_APP_SOURCE_V4 == 0x9c40e024, "IOCTL mismatch with common.rs");
+
+constexpr uint32_t IOCTL_SET_APP_SOURCE_V6 =
+    detail::ctl_code(detail::kIoctlType, 0x80a, METHOD_BUFFERED,
+                     detail::kFileReadAccess | detail::kFileWriteAccess);
+static_assert(IOCTL_SET_APP_SOURCE_V6 == 0x9c40e028, "IOCTL mismatch with common.rs");
 
 // ---------------------------------------------------------------------
 // Структуры из драйвера (info.rs, API v3)
@@ -839,8 +852,9 @@ public:
     }
 
     // Предпочитаемый интерфейс для всех экземпляров EXE по полному пути, не PID.
-    // luid — NET_LUID::Value (не индекс); 0 удаляет политику этого приложения.
-    // По умолчанию IOCTL, viaWrite=true — команда 10 через WriteFile.
+    // luid — NET_LUID::Value (не индекс); 0 удаляет все назначения приложения.
+    // Любой вызов удаляет обе source-политики; по умолчанию IOCTL,
+    // viaWrite=true — команда 10 через WriteFile.
     // Применяется к новым IPv4/IPv6-соединениям; политика живёт до cleanup
     // дескриптора/Shutdown. enableRoutePolicies() вызывается отдельно.
     bool setAppInterface(const std::wstring& path, uint64_t luid, bool viaWrite = false) {
@@ -867,17 +881,62 @@ public:
             std::vector<uint8_t> command;
             const DWORD error = detail::buildAppInterfaceCommand(path, luid, command);
             if (error != ERROR_SUCCESS) { lastError_.store(error); return false; }
-            found = appInterfaceCommands_.emplace(path, std::move(command)).first;
+            found = appInterfaceCommands_.emplace(path, AppPolicyCommand{std::move(command), 0}).first;
         } else {
             // App ID не зависит от LUID: меняем только восемь байт готовой команды.
             for (unsigned i = 0; i < 8; ++i)
-                found->second[1 + i] = static_cast<uint8_t>(luid >> (i * 8));
+                found->second.command[1 + i] = static_cast<uint8_t>(luid >> (i * 8));
         }
-        const DWORD error = sender(found->second.data(), found->second.size());
+        const auto& command = found->second.command;
+        const DWORD error = sender(command.data(), command.size());
         lastError_.store(error);
         // При ошибке сохраняем App ID для повтора даже после удаления EXE.
-        if (error == ERROR_SUCCESS && luid == 0) appInterfaceCommands_.erase(found);
+        if (error == ERROR_SUCCESS) {
+            if (luid == 0) appInterfaceCommands_.erase(found);
+            else found->second.sourceFamilies = 0;
+        }
         return error == ERROR_SUCCESS;
+    }
+
+    // Source-адрес передаётся как 4/16 байт в сетевом порядке (IN_ADDR/IN6_ADDR),
+    // без ntohl/htonl. nullptr недопустим; все нулевые байты удаляют только своё
+    // семейство. IPv4 и IPv6 сосуществуют, любой вызов снимает SetAppInterface.
+    // Остальные условия и срок жизни совпадают с setAppInterface();
+    // enableRoutePolicies() вызывается отдельно. По умолчанию IOCTL,
+    // viaWrite=true — команды 15/16 через WriteFile.
+    bool setAppSourceV4(const std::wstring& path, const uint8_t sourceIp[4],
+                        bool viaWrite = false) {
+        if (!isOpen()) { lastError_.store(ERROR_INVALID_HANDLE); return false; }
+        return setAppSourceV4WithSender(path, sourceIp, [&](const uint8_t* command, size_t size) {
+            const bool sent = viaWrite ? writeRaw(command, size) :
+                deviceIoctl(IOCTL_SET_APP_SOURCE_V4, nullptr, 0, nullptr,
+                            command + 1, static_cast<DWORD>(size - 1));
+            return sent ? ERROR_SUCCESS : lastError();
+        });
+    }
+
+    bool setAppSourceV6(const std::wstring& path, const uint8_t sourceIp[16],
+                        bool viaWrite = false) {
+        if (!isOpen()) { lastError_.store(ERROR_INVALID_HANDLE); return false; }
+        return setAppSourceV6WithSender(path, sourceIp, [&](const uint8_t* command, size_t size) {
+            const bool sent = viaWrite ? writeRaw(command, size) :
+                deviceIoctl(IOCTL_SET_APP_SOURCE_V6, nullptr, 0, nullptr,
+                            command + 1, static_cast<DWORD>(size - 1));
+            return sent ? ERROR_SUCCESS : lastError();
+        });
+    }
+
+    // Внешний sender получает полную WriteFile-команду; локальное open() не нужно.
+    template <class Sender>
+    bool setAppSourceV4WithSender(const std::wstring& path, const uint8_t sourceIp[4],
+                                  Sender&& sender) {
+        return setAppSourceWithSender<4>(path, sourceIp, sender);
+    }
+
+    template <class Sender>
+    bool setAppSourceV6WithSender(const std::wstring& path, const uint8_t sourceIp[16],
+                                  Sender&& sender) {
+        return setAppSourceWithSender<16>(path, sourceIp, sender);
     }
 
     // ---------------- Чтение потока событий ----------------
@@ -1021,8 +1080,14 @@ private:
             return true;
         }
     };
+    // Канонический app ID хранится в команде 10 и повторно используется всеми
+    // тремя API, включая обновление/удаление после исчезновения файла EXE.
+    struct AppPolicyCommand {
+        std::vector<uint8_t> command;
+        uint8_t sourceFamilies = 0;
+    };
     std::mutex appInterfaceMutex_;
-    std::unordered_map<std::wstring, std::vector<uint8_t>,
+    std::unordered_map<std::wstring, AppPolicyCommand,
                        AppInterfacePathHash, AppInterfacePathEqual> appInterfaceCommands_;
     ProcessTable         localProcesses_;
     ProcessTable*        processes_;
@@ -1031,6 +1096,45 @@ private:
     read_buffer::Buffer<kInitialBuffer> buffer_;
     size_t head_ = 0, tail_ = 0;
     int    errorStreak_ = 0;
+
+    template <size_t N, class Sender>
+    bool setAppSourceWithSender(const std::wstring& path, const uint8_t* sourceIp,
+                                Sender& sender) {
+        static_assert(N == 4 || N == 16);
+        if (!sourceIp || path.empty() || path.find(L'\0') != std::wstring::npos) {
+            lastError_.store(ERROR_INVALID_PARAMETER);
+            return false;
+        }
+        std::lock_guard<std::mutex> lock(appInterfaceMutex_);
+        auto found = appInterfaceCommands_.find(path);
+        if (found == appInterfaceCommands_.end()) {
+            std::vector<uint8_t> identity;
+            const DWORD error = detail::buildAppInterfaceCommand(path, 0, identity);
+            if (error != ERROR_SUCCESS) { lastError_.store(error); return false; }
+            found = appInterfaceCommands_.emplace(path, AppPolicyCommand{std::move(identity), 0}).first;
+        }
+        // После байта команды и LUID в кеше лежат размер app ID и сам app ID.
+        const auto& identity = found->second.command;
+        std::vector<uint8_t> command(1 + N + identity.size() - 9);
+        command[0] = static_cast<uint8_t>(N == 4 ? CommandType::SetAppSourceV4 :
+                                                  CommandType::SetAppSourceV6);
+        std::memcpy(command.data() + 1, sourceIp, N);
+        std::memcpy(command.data() + 1 + N, identity.data() + 9, identity.size() - 9);
+        const DWORD error = sender(command.data(), command.size());
+        lastError_.store(error);
+        if (error == ERROR_SUCCESS) {
+            bool remove = true;
+            for (size_t i = 0; i < N; ++i) remove = remove && sourceIp[i] == 0;
+            const uint8_t family = N == 4 ? 1 : 2;
+            auto& families = found->second.sourceFamilies;
+            if (remove) families &= static_cast<uint8_t>(~family);
+            else families |= family;
+            // Source-команда уже сняла интерфейсную политику. App ID нужен,
+            // пока остаётся хотя бы одно назначенное source-семейство.
+            if (families == 0) appInterfaceCommands_.erase(found);
+        }
+        return error == ERROR_SUCCESS;
+    }
 
     // Один event на поток на все синхронные операции этого потока.
     static HANDLE threadEvent() {
