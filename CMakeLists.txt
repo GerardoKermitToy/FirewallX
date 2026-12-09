@@ -398,6 +398,18 @@ if(FIREWALLX_BUILD_TESTS)
     add_test(NAME file_signature_catalog COMMAND file_signature_catalog_tests)
     set_tests_properties(file_signature_catalog PROPERTIES TIMEOUT 10 LABELS "no-driver")
 
+    # Межпроцессная проверка единственной копии на изолированных объектах Windows.
+    add_executable(single_instance_tests tests/single_instance_tests.cpp)
+    target_include_directories(single_instance_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_definitions(single_instance_tests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX
+        _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+    target_link_libraries(single_instance_tests PRIVATE user32 advapi32)
+    if(MSVC)
+        target_compile_options(single_instance_tests PRIVATE /W4 /permissive- /utf-8 /Zc:__cplusplus)
+    endif()
+    add_test(NAME single_instance COMMAND single_instance_tests)
+    set_tests_properties(single_instance PROPERTIES TIMEOUT 60 LABELS "no-driver")
+
     # Тест использует настоящий App, но не вызывает Init и не запускает драйвер.
     get_target_property(tray_storage_sources FirewallX SOURCES)
     list(REMOVE_ITEM tray_storage_sources main.cpp firewall.rc)

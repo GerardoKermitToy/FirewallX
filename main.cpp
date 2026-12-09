@@ -517,7 +517,7 @@ public:
         ServiceInfo::Shutdown();
         AddrMacros::Shutdown();
     }
-    bool Init(HINSTANCE inst, int cmdShow, bool startInTray);
+    bool Init(HINSTANCE inst, int cmdShow, bool startInTray, FirewallX::SingleInstance& single);
     bool PreTranslate(MSG& msg);
     static LRESULT CALLBACK WndProcThunk(HWND, UINT, WPARAM, LPARAM);
 
@@ -804,7 +804,7 @@ void App::ReadDebugCounters(DebugCounters::Snapshot& out) {
     v[DebugCounters::AskQueue] = queue_.size();
 }
 
-bool App::Init(HINSTANCE inst, int cmdShow, bool startInTray) {
+bool App::Init(HINSTANCE inst, int cmdShow, bool startInTray, FirewallX::SingleInstance& single) {
     inst_ = inst;
 
     WNDCLASSEXW wc{};
@@ -855,6 +855,10 @@ bool App::Init(HINSTANCE inst, int cmdShow, bool startInTray) {
     };
     accel_ = CreateAcceleratorTableW(acc, static_cast<int>(std::size(acc)));
 
+    if (!single.Watch(hwnd_)) {
+        DestroyWindow(hwnd_);
+        return false;
+    }
     ShowAtStartup(cmdShow, startInTray);
     return true;
 }
@@ -3673,7 +3677,7 @@ int APIENTRY wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int cmdShow) {
     // Оконная копия должна быть одна. Служба сюда не попадает — её экземпляр
     // не учитывается и не затрагивается. Автозапуск не открывает уже скрытое окно.
     FirewallX::SingleInstance single;
-    if (!single.Acquire(!startInTray)) return 0;
+    if (!single.Acquire(!startInTray)) return static_cast<int>(single.error());
     SocksProxy::ProcessLifetime socksLifetime(SocksProxy::Owner::Desktop);
 
     const DWORD protectionStatus = ProcessProtectionOptions::ApplySaved();
@@ -3717,7 +3721,7 @@ int APIENTRY wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int cmdShow) {
     int rc = 1;
     {
         App app(&socksLifetime);
-        if (app.Init(inst, cmdShow, startInTray)) {
+        if (app.Init(inst, cmdShow, startInTray, single)) {
             MSG msg{};
             for (;;) {
                 const BOOL got = GetMessageW(&msg, nullptr, 0, 0);
@@ -3728,6 +3732,7 @@ int APIENTRY wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int cmdShow) {
                 DispatchMessageW(&msg);
             }
         }
+        single.StopWatching();
     }
 
     CoUninitialize();

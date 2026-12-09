@@ -79,10 +79,11 @@ inline constexpr const wchar_t* kRulesDb = kSettingsDb;
 // Класс главного окна: по нему запущенная копия отыскивается из новой.
 inline constexpr wchar_t kMainWindowClass[] =
     FIREWALLX_WIDEN(FIREWALLX_PRODUCT "MainWnd");
-// Мьютекс сеансовый (Local\): копии в разных сеансах не мешают друг другу,
-// а служба этот объект не создаёт вообще.
+// Мьютекс общий для всех сеансов Windows; служба его не создаёт.
 inline constexpr wchar_t kInstanceMutex[]   =
-    FIREWALLX_WIDEN("Local\\" FIREWALLX_PRODUCT ".SingleInstance.v1");
+    FIREWALLX_WIDEN("Global\\" FIREWALLX_PRODUCT ".SingleInstance.v1");
+inline constexpr wchar_t kActivateEvent[] =
+    FIREWALLX_WIDEN("Global\\" FIREWALLX_PRODUCT ".ActivateInstance.v1");
 inline constexpr wchar_t kActivateMessage[] =
     FIREWALLX_WIDEN(FIREWALLX_PRODUCT ".ActivateInstance");
 // Наличие оконных копий не зависит от pipe-подключения и сеанса Windows.
