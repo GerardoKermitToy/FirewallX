@@ -21,6 +21,11 @@
 #include <unordered_map>
 
 struct StorageTestAccess {
+    using Hosted = RuleStore::Hosted;
+    static bool MatchRemaining(const Rule& rule, const MatchQuery& query, Hosted& hosted) {
+        return RuleStore::MatchRemainingConds(rule, query, hosted);
+    }
+
     static size_t MarkEndedConnectionsDue(FlowStore& store) {
         const ULONGLONG now = GetTickCount64();
         if (!now) return 0;
@@ -95,6 +100,58 @@ void SetServices(DWORD pid, std::initializer_list<const wchar_t*> names) {
         services.push_back(std::move(entry));
     }
     hostedByPid[pid] = std::make_shared<const std::vector<ServiceEntry>>(std::move(services));
+}
+
+void TestServiceEarlyRejection() {
+    const DWORD pid = GetCurrentProcessId();
+    const auto path = ProcessImagePathRef(pid);
+    Check(path && path->process && path->process->alive(), "missing service test process");
+    MatchQuery query;
+    query.pid = pid;
+    query.process = path->process.get();
+    Rule rule;
+    rule.conds = CondService;
+    rule.services.push_back({L"EarlyCheckService", L""});
+    const size_t reads = serviceReads;
+
+    StorageTestAccess::Hosted missing{pid, nullptr};
+    Check(!StorageTestAccess::MatchRemaining(rule, query, missing) &&
+          !missing.resolved && serviceReads == reads,
+          "missing process metadata did not reject a service rule early");
+    StorageTestAccess::Hosted resolved;
+    resolved.resolved = true;
+    Check(!StorageTestAccess::MatchRemaining(rule, query, resolved),
+          "missing resolved service list matched a service rule");
+    resolved.list = std::make_shared<const std::vector<ServiceEntry>>();
+    Check(!StorageTestAccess::MatchRemaining(rule, query, resolved) && serviceReads == reads,
+          "resolved empty service list was queried again");
+
+    SetServices(pid, {});
+    StorageTestAccess::Hosted empty{pid, query.process};
+    Check(!StorageTestAccess::MatchRemaining(rule, query, empty) &&
+          empty.resolved && serviceReads == reads + 1,
+          "empty service snapshot was not resolved once");
+    SetServices(pid, {L"EarlyCheckService"});
+    Check(!StorageTestAccess::MatchRemaining(rule, query, empty) && serviceReads == reads + 1,
+          "service early rejection replaced the current match snapshot");
+    StorageTestAccess::Hosted own{pid, query.process};
+    Check(StorageTestAccess::MatchRemaining(rule, query, own) && serviceReads == reads + 2 &&
+          StorageTestAccess::MatchRemaining(rule, query, own) && serviceReads == reads + 2,
+          "valid service metadata was rejected or queried more than once");
+
+    query.process = nullptr;
+    StorageTestAccess::Hosted inherited;
+    inherited.pid = pid;
+    inherited.inheritedPath = path->text;
+    Check(StorageTestAccess::MatchRemaining(rule, query, inherited) &&
+          inherited.resolved && serviceReads == reads + 3,
+          "service early rejection skipped a lazily resolved ancestor");
+    StorageTestAccess::Hosted wrongParent;
+    wrongParent.pid = pid;
+    wrongParent.inheritedPath = L"C:\\Missing\\ancestor.exe";
+    Check(!StorageTestAccess::MatchRemaining(rule, query, wrongParent) && serviceReads == reads + 3,
+          "inherited service condition trusted another executable");
+    SetServices(pid, {});
 }
 
 const RulePresets::Choice& ChoiceOf(const std::vector<RulePresets::Choice>& choices, UINT id) {
@@ -2085,6 +2142,29 @@ void TestVisualStudioPresets() {
     Check(RulePresets::StrictlyCovers({wideRange}, {narrowRange}) &&
           !RulePresets::StrictlyCovers({narrowRange}, {wideRange}),
           "preset coverage did not compare adjacent port ranges");
+    narrowRange.conds |= CondLocalPort | CondRemoteAddr | CondLocalAddr;
+    narrowRange.localPorts = {{5000, 5000}};
+    narrowRange.remoteAddrs = {{Ip(L"203.0.113.1"), 24}};
+    narrowRange.localAddrs = {{Ip(L"192.0.2.10"), 24}};
+    wideRange = narrowRange;
+    wideRange.remotePorts = {{99, 111}};
+    wideRange.localPorts = {{4999, 5001}};
+    wideRange.remoteAddrs.front().addr = Ip(L"203.0.113.0");
+    wideRange.localAddrs.front().addr = Ip(L"192.0.2.0");
+    Check(RulePresets::StrictlyCovers({wideRange}, {narrowRange}) &&
+          !RulePresets::StrictlyCovers({narrowRange}, {wideRange}),
+          "early port coverage changed equivalent address conditions");
+    wideRange.localPorts = {{6000, 6001}};
+    Check(!RulePresets::StrictlyCovers({wideRange}, {narrowRange}),
+          "remote port coverage bypassed a mismatched local port");
+    wideRange.localPorts = {{4999, 5001}};
+    wideRange.remotePorts = {{200, 201}};
+    Check(!RulePresets::StrictlyCovers({wideRange}, {narrowRange}),
+          "local port coverage bypassed a mismatched remote port");
+    wideRange.remotePorts = {{99, 111}};
+    wideRange.remoteAddrs.front().addr = Ip(L"198.51.100.0");
+    Check(!RulePresets::StrictlyCovers({wideRange}, {narrowRange}),
+          "early port coverage bypassed mismatched addresses");
     Check(secure.title == L"Visual Studio: HTTPS" && web.title == L"Visual Studio: HTTPS / HTTP" &&
           secure.rules.size() == 1 && web.rules.size() == 1,
           "Visual Studio presets lost their titles or rule counts");
@@ -9345,6 +9425,7 @@ int main(int argc, char** argv) {
         TestSystemLoopbackPresets();
         TestNetbiosBlockPresets();
         TestSppExtComObjPreset();
+        TestServiceEarlyRejection();
         TestServiceSuggestions();
         TestDuplicatesAndPersistence();
         TestServicePolicies();

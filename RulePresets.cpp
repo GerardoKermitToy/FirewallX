@@ -195,21 +195,21 @@ uint32_t MeaningfulConds(const Rule& rule) {
 }
 
 bool SameRule(const Rule& a, const Rule& b) {
-    if (a.scope != b.scope || !EqualNoCase(a.appPath, b.appPath) || a.action != b.action)
+    if (a.scope != b.scope || a.action != b.action || !EqualNoCase(a.appPath, b.appPath))
         return false;
     const uint32_t conds = MeaningfulConds(a);
     if (conds != MeaningfulConds(b)) return false;
     if ((conds & CondProto) && a.proto != b.proto) return false;
     if ((conds & CondDirection) && a.dir != b.dir) return false;
-    if ((conds & CondInterface) && a.interfaceName != b.interfaceName) return false;
     if ((conds & CondWfpFlags) && a.conditionFlags != b.conditionFlags) return false;
-    if ((conds & CondRemoteAddr) && AddressKeys(a.remoteAddrs) != AddressKeys(b.remoteAddrs))
-        return false;
-    if ((conds & CondLocalAddr) && AddressKeys(a.localAddrs) != AddressKeys(b.localAddrs))
-        return false;
+    if ((conds & CondInterface) && a.interfaceName != b.interfaceName) return false;
     if ((conds & CondRemotePort) && PortKeys(a.remotePorts) != PortKeys(b.remotePorts))
         return false;
     if ((conds & CondLocalPort) && PortKeys(a.localPorts) != PortKeys(b.localPorts))
+        return false;
+    if ((conds & CondRemoteAddr) && AddressKeys(a.remoteAddrs) != AddressKeys(b.remoteAddrs))
+        return false;
+    if ((conds & CondLocalAddr) && AddressKeys(a.localAddrs) != AddressKeys(b.localAddrs))
         return false;
     if ((conds & CondIcmpType) && IcmpKeys(a.icmpTypes) != IcmpKeys(b.icmpTypes))
         return false;
@@ -231,12 +231,14 @@ bool PortRangesCover(const std::vector<PortItem>& wider, const std::vector<PortI
 bool RuleCovers(const Rule& wider, const Rule& narrower) {
     const uint32_t conds = MeaningfulConds(wider);
     if (conds != MeaningfulConds(narrower)) return false;
+    if ((conds & CondRemotePort) && !PortRangesCover(wider.remotePorts, narrower.remotePorts))
+        return false;
+    if ((conds & CondLocalPort) && !PortRangesCover(wider.localPorts, narrower.localPorts))
+        return false;
     Rule comparable = narrower;
     comparable.remotePorts = wider.remotePorts;
     comparable.localPorts = wider.localPorts;
-    if (!SameRule(wider, comparable)) return false;
-    return (!(conds & CondRemotePort) || PortRangesCover(wider.remotePorts, narrower.remotePorts)) &&
-           (!(conds & CondLocalPort) || PortRangesCover(wider.localPorts, narrower.localPorts));
+    return SameRule(wider, comparable);
 }
 
 } // анонимное пространство имён

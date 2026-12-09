@@ -2489,6 +2489,67 @@ void TestRuleProtocolChanges() {
           "смена протокола потеряла независимые условия");
 }
 
+void TestIcmpAddressConditions() {
+    for (const Proto proto : {Proto::Icmp, Proto::IcmpV6})
+    for (const bool emptyTypes : {false, true}) {
+        const int expectedType = proto == Proto::Icmp ? 8 : 128;
+        IpAddr local = kLocal, remote = kRemote;
+        if (proto == Proto::IcmpV6)
+            Check(ParseIpAddr(L"2001:db8::10", local) && ParseIpAddr(L"2001:db8::20", remote),
+                  "invalid ICMPv6 test addresses");
+        IpAddr otherLocal = local, otherRemote = remote;
+        otherLocal.b[otherLocal.len() - 1] ^= 1;
+        otherRemote.b[otherRemote.len() - 1] ^= 1;
+        Rule rule = OutboundRule(proto, CondRemoteAddr | CondLocalAddr);
+        rule.remoteAddrs.front().addr = remote;
+        rule.localAddrs.front().addr = local;
+        rule.conds |= CondIcmpType;
+        if (!emptyTypes) rule.icmpTypes.push_back({static_cast<uint8_t>(expectedType), 0});
+        RuleStore store;
+        store.Add(rule);
+        for (const int type : {-1, expectedType, expectedType + 1})
+        for (const int code : {-1, 0, 1})
+        for (const bool localMatches : {false, true})
+        for (const bool remoteMatches : {false, true}) {
+            MatchQuery query = Query(proto, Dir::Out,
+                localMatches ? local : otherLocal,
+                remoteMatches ? remote : otherRemote);
+            query.icmpType = type;
+            query.icmpCode = code;
+            const bool expected = localMatches && remoteMatches && type >= 0 &&
+                (emptyTypes || (type == expectedType && code == 0));
+            Check(Matches(store, query) == expected &&
+                  RuleStore::MatchesRule(rule, query) == expected &&
+                  RuleStore::MatchesRuleConditions(rule, query) == expected,
+                  "ICMP early rejection changed an address, type or code condition");
+        }
+        rule.conds &= ~CondIcmpType;
+        Check(store.Update(rule) && Matches(store, Query(proto, Dir::Out, local, remote)),
+              "unchecked ICMP condition still rejected an unknown type");
+    }
+}
+
+void TestZeroInterfaceIndex() {
+    Rule rule;
+    rule.scope = RuleScope::Interface;
+    rule.appPath = L"Saved interface";
+    rule.conds = CondNone;
+    MatchQuery query;
+    query.interfaceName = &rule.appPath;
+    Check(RuleStore::MatchesRule(rule, query),
+          "zero interface index rejected a saved interface group name");
+    query.interfaceName = nullptr;
+    Check(!RuleStore::MatchesRule(rule, query),
+          "interface group matched without a name or index");
+    rule.scope = RuleScope::Global;
+    rule.conds = CondInterface;
+    rule.interfaceName = rule.appPath;
+    query.interfaceName = &rule.interfaceName;
+    Check(!RuleStore::MatchesRule(rule, query) &&
+          !RuleStore::MatchesRuleConditions(rule, query),
+          "interface condition matched a zero index through a saved name");
+}
+
 void TestIcmpTypeListParsing() {
     struct Case {
         const wchar_t* text;
@@ -2693,6 +2754,8 @@ int main(int argc, char** argv) {
     TestPreparedAddresses();
     TestAddressExplanationText();
     TestRuleProtocolChanges();
+    TestIcmpAddressConditions();
+    TestZeroInterfaceIndex();
     TestIcmpTypeListParsing();
     TestRuleSaveErrorResources();
     TestPortListErrorResources();

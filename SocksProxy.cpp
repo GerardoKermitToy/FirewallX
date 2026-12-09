@@ -245,10 +245,10 @@ bool InterfaceName(const AppSocksSetting& setting, std::wstring& name) {
 
 bool Valid(const AppSocksSetting& setting) {
     std::wstring name;
-    return InterfaceName(setting, name) &&
-        setting.username.empty() == setting.password.empty() &&
+    return setting.username.empty() == setting.password.empty() &&
         setting.username.find(L'\0') == std::wstring::npos &&
         setting.password.find(L'\0') == std::wstring::npos &&
+        InterfaceName(setting, name) &&
         WideToUtf8(setting.username).size() <= 255 && WideToUtf8(setting.password).size() <= 255;
 }
 

@@ -2448,10 +2448,11 @@ bool RuleStore::MatchServices(const std::vector<ServiceItem>& v,
 // Проверка оставшихся условий кандидата.
 //
 // Протокол, направление и PID уже проверены по компактной записи Cand в FindLocked.
-// Здесь порядок выбран по ЦЕНЕ: сначала порты, затем адреса и ICMP, и только
-// в самом конце — сервисы. Несовпадение портов отсекает правило до обхода
-// адресных списков и обращения к макро-адресам. Состав сервисов читается из
-// опубликованной ServiceInfo runtime-карты, только когда всё остальное совпало.
+// Здесь сначала проверяются заведомые отказы без внешних запросов, порты и ICMP,
+// затем адреса, и только в самом конце — сервисы. Несовпадение дешёвых условий
+// отсекает правило до обхода адресных списков и обращения к макро-адресам.
+// Состав сервисов читается из опубликованной ServiceInfo runtime-карты,
+// только когда всё остальное совпало.
 //
 // Условия набора уже нормализованы (NormalizeRuleConds), поэтому CondIcmpType
 // встречается только у ICMP, а порты — только у протоколов с портами.
@@ -2462,11 +2463,14 @@ bool RuleStore::MatchRemainingConds(const Rule& r, const MatchQuery& q, Hosted& 
         (q.source != TrafficSource::Host || !q.conditionFlags ||
          (*q.conditionFlags & r.conditionFlags) != r.conditionFlags)) return false;
 
+    // Уже известный промах не требует адресов или нового запроса состава служб.
+    // Неразрешённый предок всё ещё может предоставить дескриптор в Hosted::Get.
+    if ((r.conds & CondService) &&
+        (hosted.resolved ? !hosted.list || hosted.list->empty()
+                         : !hosted.process && hosted.inheritedPath.empty())) return false;
+
     if ((r.conds & CondRemotePort) && !MatchPorts(r.remotePorts, q.remotePort)) return false;
     if ((r.conds & CondLocalPort)  && !MatchPorts(r.localPorts,  q.localPort))  return false;
-
-    if ((r.conds & CondRemoteAddr) && !MatchAddrs(r.remoteAddrs, q.remoteAddr, preparedAddrs)) return false;
-    if ((r.conds & CondLocalAddr)  && !MatchAddrs(r.localAddrs,  q.localAddr, preparedAddrs))  return false;
 
     if (r.conds & CondIcmpType) {
         // Неизвестный тип не совпадает с условием. Затем поиск продолжится
@@ -2474,6 +2478,9 @@ bool RuleStore::MatchRemainingConds(const Rule& r, const MatchQuery& q, Hosted& 
         if (q.icmpType < 0) return false;
         if (!MatchIcmp(r.icmpTypes, q.icmpType, q.icmpCode)) return false;
     }
+
+    if ((r.conds & CondRemoteAddr) && !MatchAddrs(r.remoteAddrs, q.remoteAddr, preparedAddrs)) return false;
+    if ((r.conds & CondLocalAddr)  && !MatchAddrs(r.localAddrs,  q.localAddr, preparedAddrs))  return false;
 
     if ((r.conds & CondService) && !MatchServices(r.services, hosted.Get())) return false;
     return true;
@@ -2485,8 +2492,9 @@ bool RuleStore::MatchesRule(const Rule& rule, const MatchQuery& q) {
         if (q.interfaceName) {
             if (q.interfaceName->empty() || *q.interfaceName != rule.appPath) return false;
         } else {
+            if (!q.interfaceIndex) return false;
             const auto number = net::SharedNetworkInterfaces().GetInterfaceNumberByName(rule.appPath);
-            if (!number || !q.interfaceIndex) return false;
+            if (!number) return false;
             bool matches = *number == q.interfaceIndex;
             if (!matches) {
                 const auto name = net::SharedNetworkInterfaces().GetInterfaceName(q.interfaceIndex);
@@ -2509,6 +2517,7 @@ bool RuleStore::MatchesRuleConditions(const Rule& rule, const MatchQuery& q) {
     if ((conds & CondDirection) && q.dir != Dir::Unknown && rule.dir != q.dir)
         return false;
     if (conds & CondInterface) {
+        if (!q.interfaceIndex) return false;
         const auto snapshot = net::SharedNetworkInterfaces().GetSnapshot();
         if (!ResolveInterfaceFilter(rule.interfaceName, snapshot).Matches(q)) return false;
     }

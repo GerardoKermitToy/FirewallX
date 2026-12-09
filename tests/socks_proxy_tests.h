@@ -98,6 +98,18 @@ void TestNamesAndArguments() {
     setting.username.clear();
     setting.password.assign(256, L'x');
     Check(!SocksProxy::Valid(setting), "oversized authentication was accepted");
+    setting.username = L"user";
+    Check(!SocksProxy::Valid(setting), "oversized password with a username was accepted");
+    setting.password = L"password";
+    setting.username.assign(256, L'u');
+    Check(!SocksProxy::Valid(setting), "oversized username was accepted");
+    setting.username = std::wstring(L"u\0ser", 5);
+    Check(!SocksProxy::Valid(setting), "embedded NUL in a username was accepted");
+    setting.username = L"user";
+    setting.password = std::wstring(L"pass\0word", 9);
+    Check(!SocksProxy::Valid(setting), "embedded NUL in a password was accepted");
+    setting.password.assign(128, L'я');
+    Check(!SocksProxy::Valid(setting), "UTF-8 password length was measured in UTF-16 units");
 }
 
 void TestCredentialNames() {

@@ -601,7 +601,7 @@ FlowStore::ConnectionRecord& FlowStore::StartOtherConnectionLocked(
     ConnectionRecord* current = nullptr;
     for (auto& item : process.connections) {
         ConnectionRecord& candidate = item.second;
-        if (!(candidate.key == key) || candidate.retired) continue;
+        if (candidate.retired || !(candidate.key == key)) continue;
         if (!current || candidate.generation > current->generation)
             current = &candidate;
     }
