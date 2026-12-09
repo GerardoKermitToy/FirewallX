@@ -2,6 +2,7 @@
 #include "AppRulesEditor.h"
 #include "RuleDb.h"
 #include "SocksProxy.h"
+#include <winsqlite/winsqlite3.h>
 #include <source_location>
 
 namespace {
@@ -384,6 +385,193 @@ void TestSocksProxyEditorRollback() {
     }
 }
 
+struct SocksApplyFailureProbe {
+    static inline SocksApplyFailureProbe* active = nullptr;
+    AppSocksSetting attempted;
+    RuleStore* store = nullptr;
+    std::wstring database;
+    HWND window = nullptr;
+    HANDLE ready = nullptr, stop = nullptr;
+    UINT_PTR deadline = 0;
+    unsigned stage = 1, launches = 0, reads = 0;
+    bool failSave = false, shared = false, original = false, failRestore = false;
+    bool completed = false, errorShown = false, correct = true;
+
+    void Sql(const char* sql) {
+        sqlite3* connection = nullptr;
+        Check(sqlite3_open16(database.c_str(), &connection) == SQLITE_OK, "cannot open failed-enable fixture");
+        const int result = sqlite3_exec(connection, sql, nullptr, nullptr, nullptr);
+        sqlite3_close(connection);
+        Check(result == SQLITE_OK, "cannot update failed-enable fixture");
+    }
+    static DWORD Launch(const AppSocksSetting& setting, HANDLE& process) {
+        auto& probe = *active;
+        ++probe.launches;
+        std::wstring name;
+        Check(SocksProxy::InterfaceName(setting, name), "cannot identify failed-enable tunnel");
+        probe.ready = OpenEventW(EVENT_MODIFY_STATE | SYNCHRONIZE, FALSE,
+            (L"Global\\WintunSocks.Completed." + name).c_str());
+        Check(probe.ready && SetEvent(probe.ready), "cannot publish failed-enable tunnel readiness");
+        // Событие заменяет работающий дочерний процесс: настоящий прокси не запускается.
+        process = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        return process ? ERROR_SUCCESS : GetLastError();
+    }
+    static DWORD Addresses(const std::wstring&, bool, SocksProxy::Addresses& addresses) {
+        auto& probe = *active;
+        ++probe.reads;
+        addresses.v4 = {10, 27, 28, 29};
+        if (probe.stage == 1 && probe.failSave) {
+            probe.Sql("CREATE TRIGGER reject_failed_socks BEFORE INSERT ON app_socks "
+                      "BEGIN SELECT RAISE(FAIL, 'isolated save failure'); END;");
+        }
+        return ERROR_SUCCESS;
+    }
+    bool StopIsCorrect() const {
+        return WaitForSingleObject(stop, 0) == (shared || original ? WAIT_TIMEOUT : WAIT_OBJECT_0);
+    }
+    static LRESULT CALLBACK DismissError(int code, WPARAM wp, LPARAM lp) {
+        if (code == HCBT_ACTIVATE) {
+            auto& probe = *active;
+            HWND popup = reinterpret_cast<HWND>(wp);
+            wchar_t name[32]{};
+            GetClassNameW(popup, name, static_cast<int>(std::size(name)));
+            if (wcscmp(name, L"#32770") == 0 && GetWindow(popup, GW_OWNER) == probe.window) {
+                probe.errorShown = true;
+                probe.correct &= probe.StopIsCorrect() && !IsWindowEnabled(GetDlgItem(probe.window, IDCANCEL));
+                PostMessageW(popup, WM_COMMAND, IDCANCEL, 0);
+            }
+        }
+        return CallNextHookEx(nullptr, code, wp, lp);
+    }
+    static void CALLBACK Timeout(HWND, UINT, UINT_PTR timer, DWORD) {
+        KillTimer(nullptr, timer);
+        auto& probe = *active;
+        probe.correct = false;
+        if (HWND popup = Ui::ModalWindow(); popup && popup != probe.window)
+            PostMessageW(popup, WM_COMMAND, IDCANCEL, 0);
+        PostMessageW(probe.window, WM_COMMAND, IDCANCEL, 0);
+    }
+    static LRESULT CALLBACK Subclass(HWND window, UINT message, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+        const LRESULT result = DefSubclassProc(window, message, wp, lp);
+        if (message != WM_COMMAND || LOWORD(wp) != 421) return result;
+        auto& probe = *active;
+        if (probe.stage == 0) {
+            probe.correct &= probe.store->GetSocksProxy(probe.attempted.appPath).enabled;
+            SendDlgItemMessageW(window, 416, BM_CLICK, 0, 0);
+            probe.correct &= !probe.store->GetSocksProxy(probe.attempted.appPath).enabled &&
+                             WaitForSingleObject(probe.stop, 0) == WAIT_TIMEOUT;
+            probe.stage = 1;
+            if (probe.failRestore) PostMessageW(window, WM_COMMAND, IDCANCEL, 0);
+            else SendDlgItemMessageW(window, 416, BM_CLICK, 0, 0);
+        } else if (probe.stage == 1) {
+            probe.completed = true;
+            probe.correct &= probe.errorShown && probe.StopIsCorrect() &&
+                !probe.store->GetSocksProxy(probe.attempted.appPath).enabled &&
+                SendDlgItemMessageW(window, 416, BM_GETCHECK, 0, 0) == BST_UNCHECKED;
+            if (probe.failSave) probe.Sql("DROP TRIGGER reject_failed_socks;");
+            probe.stage = 2;
+            PostMessageW(window, WM_COMMAND, IDCANCEL, 0);
+        } else {
+            probe.correct &= probe.original && probe.store->GetSocksProxy(probe.attempted.appPath).enabled &&
+                             WaitForSingleObject(probe.stop, 0) == WAIT_TIMEOUT;
+        }
+        return result;
+    }
+    static void CALLBACK Inspect(HWND, UINT, UINT_PTR timer, DWORD) {
+        HWND window = Ui::ModalWindow();
+        if (!window) return;
+        KillTimer(nullptr, timer);
+        auto& probe = *active;
+        probe.window = window;
+        Check(SetWindowSubclass(window, Subclass, 4, 0), "cannot observe failed-enable editor");
+        probe.deadline = SetTimer(nullptr, 0, 10000, Timeout);
+        if (!probe.original) {
+            SetDlgItemTextW(window, 417, probe.attempted.endpoint.c_str());
+            SendDlgItemMessageW(window, 416, BM_CLICK, 0, 0);
+        } else SetEvent(probe.ready);
+    }
+};
+
+void TestSocksProxyEditorApplyFailures() {
+    for (unsigned scenario = 0; scenario < 8; ++scenario) {
+        SocksApplyFailureProbe probe;
+        probe.failSave = (scenario & 1) != 0;
+        probe.shared = scenario == 2 || scenario == 3;
+        probe.original = scenario >= 4;
+        probe.failRestore = scenario >= 6;
+        probe.stage = probe.original ? 0 : 1;
+        probe.attempted.appPath = LR"(C:\SocksProxyTests\failed-enable.exe)";
+        probe.attempted.endpoint = L"FX-Socks-Apply-Failure-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+                                   std::to_wstring(scenario) + L".example:1080";
+        probe.attempted.enabled = true;
+        std::wstring name;
+        Check(SocksProxy::InterfaceName(probe.attempted, name), "cannot identify failed-enable fixture");
+        probe.stop = CreateEventW(nullptr, TRUE, FALSE, (L"Global\\WintunSocks.Stop." + name).c_str());
+        if (probe.shared || probe.original)
+            probe.ready = CreateEventW(nullptr, TRUE, probe.shared ? TRUE : FALSE,
+                (L"Global\\WintunSocks.Completed." + name).c_str());
+        Check(probe.stop && (!(probe.shared || probe.original) || probe.ready), "cannot create failed-enable events");
+        wchar_t directory[MAX_PATH]{}, database[MAX_PATH]{};
+        Check(GetTempPathW(MAX_PATH, directory) && GetTempFileNameW(directory, L"fxs", 0, database),
+              "cannot create failed-enable database");
+        probe.database = database;
+        SocksApplyFailureProbe::active = &probe;
+        SocksProxy::PrepareHooks hooks{SocksApplyFailureProbe::Launch, SocksApplyFailureProbe::Addresses, 5000};
+        SocksProxy::SetPrepareHooks(&hooks);
+        {
+            RuleStore store;
+            probe.store = &store;
+            std::wstring error;
+            Check(store.AttachDatabase(database, error), "cannot attach failed-enable database");
+            store.SetAppInterfaceHandler([](const auto&, uint64_t) { return true; }, [] { return true; });
+            store.SetAppSourceHandler([&](const auto& path, const auto& addresses) -> DWORD {
+                return path == probe.attempted.appPath && probe.stage == 1 && !probe.failSave && addresses.v4[0] != 0
+                    ? ERROR_WRITE_FAULT : ERROR_SUCCESS;
+            });
+            SocksProxy::Addresses addresses;
+            addresses.v4 = {10, 27, 28, 29};
+            auto original = probe.attempted;
+            if (probe.shared) {
+                original.appPath += L".shared.exe";
+                // Разный текст endpoint обозначает тот же нормализованный туннель.
+                original.endpoint = L"socks5://" + original.endpoint;
+                Check(store.SetSocksProxy(original, &addresses, error), "cannot seed shared failed-enable tunnel");
+            } else if (probe.original) {
+                Check(store.SetSocksProxy(original, &addresses, error), "cannot seed original failed-enable tunnel");
+            }
+            const HHOOK hook = SetWindowsHookExW(WH_CBT, SocksApplyFailureProbe::DismissError, nullptr, GetCurrentThreadId());
+            Check(hook != nullptr, "cannot observe failed-enable error");
+            const UINT_PTR timer = SetTimer(nullptr, 0, 20, SocksApplyFailureProbe::Inspect);
+            Check(timer != 0, "cannot schedule failed-enable editor");
+            const bool accepted = AppRulesEditor::Run(nullptr, GetModuleHandleW(nullptr), store,
+                                                     probe.attempted.appPath, L"failed-enable.exe");
+            KillTimer(nullptr, timer);
+            if (probe.deadline) KillTimer(nullptr, probe.deadline);
+            UnhookWindowsHookEx(hook);
+            if (!probe.correct || !probe.completed)
+                std::cerr << "SOCKS apply-failure scenario=" << scenario << ", stage=" << probe.stage <<
+                    ", launches=" << probe.launches << ", reads=" << probe.reads << '\n';
+            Check(!accepted && probe.correct && probe.completed && probe.errorShown && probe.StopIsCorrect() &&
+                  probe.launches == (probe.shared || probe.original ? 0u : 1u) &&
+                  probe.reads == (probe.original ? 3u : 1u),
+                  "failed enabling left an unused tunnel or stopped a shared/original tunnel");
+            Check(store.GetSocksProxy(probe.attempted.appPath).enabled == probe.original,
+                  "failed enabling changed the final SOCKS setting");
+            RuleDb persisted;
+            std::vector<AppSocksSetting> settings;
+            Check(persisted.OpenReadOnly(database, error) && persisted.LoadAppSocks(settings, error) &&
+                  settings.size() == (probe.shared || probe.original ? 1u : 0u) &&
+                  (settings.empty() || settings.front() == original),
+                  "failed enabling changed persisted SOCKS settings");
+        }
+        SocksProxy::SetPrepareHooks(nullptr);
+        SocksApplyFailureProbe::active = nullptr;
+        if (probe.ready) CloseHandle(probe.ready);
+        CloseHandle(probe.stop);
+        DeleteFileW(database);
+    }
+}
+
 struct SocksSignatureProbe {
     static inline SocksSignatureProbe* active = nullptr;
     HWND window = nullptr;
@@ -637,6 +825,7 @@ void TestSocksProxyEditor() {
         CloseHandle(probe.ready);
     }
     TestSocksProxyEditorRollback();
+    TestSocksProxyEditorApplyFailures();
     AppRulesEditor::SetWintunSignatureTestPath({});
 }
 } // namespace

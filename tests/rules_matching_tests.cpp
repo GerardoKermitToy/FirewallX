@@ -2732,6 +2732,11 @@ int main(int argc, char** argv) {
         std::cout << "Service control tests passed\n";
         return 0;
     }
+    if (argc == 2 && std::strcmp(argv[1], "--database-storage-only") == 0) {
+        RuleDbStorageTests::Run();
+        std::cout << "Rule database storage tests passed\n";
+        return 0;
+    }
     SocksProxyTests::Run();
     ServiceShutdownTests::Run();
     if (argc == 2 && std::strcmp(argv[1], "--socks-only") == 0) {

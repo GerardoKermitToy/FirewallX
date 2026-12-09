@@ -13,9 +13,9 @@ namespace {
 // ---------------------------------------------------------------------------
 // Схема базы правил.
 //
-// При несовпадении версии таблица создаётся заново. Версия — PRAGMA user_version, поэтому
-// опознание не зависит ни от состава колонок, ни от порядка их появления;
-// молчаливое чтение чужого формата исключено.
+// Совместимость определяется известными полями, а не номером user_version.
+// Совместимые данные сохраняются; неизвестные поля и несовместимые таблицы
+// удаляются при приведении к текущей схеме. Все изменения выполняются атомарно.
 //
 // Отличия от прежнего формата:
 //   * протокол хранится ОДНИМ полем ip_proto — номером 0..255. Колонок proto
@@ -139,25 +139,79 @@ int ScalarInt(sqlite3* db, const char* sql, int def) {
     return v;
 }
 
-// Версия задаёт полный формат правил; несовместимый набор создаётся заново.
-bool EnsureSchema(sqlite3* db, std::wstring& error) {
-    const int version = ScalarInt(db, "PRAGMA user_version;", 0);
-    const int exists  = ScalarInt(db,
-        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='rules';", 0);
+struct TableSchema {
+    const char* name;
+    const char* create;
+    const char* columns;
+};
 
-    if (exists > 0 && version != kSchemaVersion) {
-        if (!RunSql(db, "DROP TABLE rules;", error)) return false;
+bool EnsureTable(sqlite3* db, const TableSchema& schema, std::wstring& error) {
+    const std::string name = schema.name;
+    const std::string kindSql = "SELECT COALESCE((SELECT CASE type WHEN 'table' THEN 1 ELSE 2 END"
+        " FROM sqlite_master WHERE name='" + name + "' COLLATE NOCASE AND type IN ('table','view')), 0);";
+    const int kind = ScalarInt(db, kindSql.c_str(), -1);
+    if (kind < 0) { error = SqlError(db); return false; }
+    if (kind == 0) return RunSql(db, schema.create, error);
+
+    std::string select = "SELECT " + std::string(schema.columns) + " FROM main." + name;
+    if (name == "rules") select += " WHERE typeof(id)='integer'";
+    sqlite3_stmt* statement = nullptr;
+    const int status = sqlite3_prepare_v2(db, select.c_str(), -1, &statement, nullptr);
+    const bool readable = status == SQLITE_OK;
+    const int knownColumns = readable ? sqlite3_column_count(statement) : 0;
+    sqlite3_finalize(statement);
+    // Нехватку памяти или другую ошибку SQLite нельзя принимать за чужой формат.
+    if (!readable && status != SQLITE_ERROR) { error = SqlError(db); return false; }
+    if (readable && kind == 1) {
+        const std::string countSql = "SELECT COUNT(*) FROM pragma_table_xinfo('" + name + "');";
+        const int columns = ScalarInt(db, countSql.c_str(), -1);
+        // Имена полей ещё не гарантируют совместимость ключа: TEXT либо составной
+        // PRIMARY KEY допускает ID, которые текущий INTEGER PRIMARY KEY не сохранит.
+        const int currentId = name == "rules" ? ScalarInt(db,
+            "SELECT CASE WHEN COUNT(*)=1 AND MIN(name)='id' COLLATE NOCASE"
+            " AND MIN(type)='INTEGER' COLLATE NOCASE THEN 1 ELSE 0 END"
+            " FROM pragma_table_info('rules') WHERE pk>0;", -1) : 1;
+        if (columns < 0 || currentId < 0) { error = SqlError(db); return false; }
+        if (columns == knownColumns && currentId == 1) return true;
     }
-    if (!RunSql(db, kSchema, error) || !RunSql(db, kInheritanceSchema, error) ||
-        !RunSql(db, kAppInterfaceSchema, error) || !RunSql(db, kAppInterfaceBlockSchema, error) ||
-        !RunSql(db, kAppSocksSchema, error)) return false;
 
-    // PRAGMA параметров не принимает, поэтому подставляем константу.
+    // Лишние поля отбрасываем, но известные данные переносим средствами SQLite,
+    // не загружая всю таблицу в память. Без обязательных полей её смысл неизвестен.
+    constexpr char temporary[] = "firewallx_schema_migration";
+    if (readable && !RunSql(db, ("CREATE TEMP TABLE " + std::string(temporary) + " AS " + select + ";").c_str(), error))
+        return false;
+    const std::string drop = std::string(kind == 1 ? "DROP TABLE main." : "DROP VIEW main.") + name + ";";
+    if (!RunSql(db, drop.c_str(), error) || !RunSql(db, schema.create, error)) return false;
+    if (!readable) return true;
+    // Строки, нарушающие ограничения текущей схемы, также несовместимы.
+    const std::string copy = "INSERT OR IGNORE INTO main." + name + " (" + schema.columns +
+        ") SELECT " + schema.columns + " FROM temp." + temporary + "; DROP TABLE temp." + temporary + ";";
+    return RunSql(db, copy.c_str(), error);
+}
+
+bool EnsureSchema(sqlite3* db, std::wstring& error) {
+    if (!RunSql(db, "BEGIN IMMEDIATE;", error)) return false;
+    const auto rollback = [&] {
+        std::wstring ignored;
+        RunSql(db, "ROLLBACK;", ignored);
+        return false;
+    };
+    const TableSchema tables[] = {
+        {"rules", kSchema, "id, scope, priority, name, auto_name, app_path, app_name, enabled,"
+            " conds, ip_proto, dir, action, remote_addrs, local_addrs, remote_ports, local_ports,"
+            " icmp_types, services, interface_name, condition_flags"},
+        {"app_inheritance", kInheritanceSchema, "app_path, mode"},
+        {"app_interfaces", kAppInterfaceSchema, "app_path, interface_name"},
+        {"app_interface_blocks", kAppInterfaceBlockSchema, "app_path"},
+        {"app_socks", kAppSocksSchema, "app_path, endpoint, username, password, ipv6, enabled"},
+    };
+    for (const auto& table : tables)
+        if (!EnsureTable(db, table, error)) return rollback();
+
+    // Номер обновляется только вместе с успешно подготовленной схемой.
     char pragma[64]{};
-    _snprintf_s(pragma, sizeof(pragma), _TRUNCATE, "PRAGMA user_version=%d;",
-                kSchemaVersion);
-    std::wstring ignored;
-    RunSql(db, pragma, ignored);        // не критично: схема уже верна
+    _snprintf_s(pragma, sizeof(pragma), _TRUNCATE, "PRAGMA user_version=%d;", kSchemaVersion);
+    if (!RunSql(db, pragma, error) || !RunSql(db, "COMMIT;", error)) return rollback();
     return true;
 }
 
@@ -334,16 +388,21 @@ bool RuleDb::Open(const std::wstring& path, std::wstring& error) {
     std::wstring ignored;
     Exec("PRAGMA foreign_keys=ON;", ignored);           // не критично
 
-    // Затираем удалённые записи и возвращаем свободные страницы ОС при COMMIT.
-    // Старым базам нужен однократный VACUUM: он включает auto_vacuum и убирает
-    // уже накопившийся мусор, сохраняя действующие правила и настройки.
-    if (!Exec("PRAGMA secure_delete=ON;", error) ||
-        (ScalarInt(db_, "PRAGMA auto_vacuum;", 0) != 1 &&
-         !Exec("PRAGMA auto_vacuum=FULL; VACUUM;", error))) {
+    // Сначала атомарно приводим схему к текущему формату. При ошибке миграции
+    // ни частичная схема, ни предварительный VACUUM не должны менять файл.
+    if (!Exec("PRAGMA secure_delete=ON;", error) || !EnsureSchema(db_, error)) {
         Close();
         return false;
     }
-    if (!EnsureSchema(db_, error)) { Close(); return false; }
+
+    // Затираем удалённые записи и возвращаем свободные страницы ОС при COMMIT.
+    // Старым базам нужен однократный VACUUM: он включает auto_vacuum и убирает
+    // уже накопившийся мусор, сохраняя действующие правила и настройки.
+    if (ScalarInt(db_, "PRAGMA auto_vacuum;", 0) != 1 &&
+        !Exec("PRAGMA auto_vacuum=FULL; VACUUM;", error)) {
+        Close();
+        return false;
+    }
     return true;
 }
 

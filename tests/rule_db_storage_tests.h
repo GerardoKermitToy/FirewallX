@@ -66,13 +66,14 @@ struct Database {
     }
 
     void CheckClean() {
+        // Обычное чтение обновляет снимок соединения после VACUUM из RuleDb.
+        Check(Text("SELECT value FROM settings WHERE key='storage-keep';") == "persisted-setting",
+              "database compaction changed application settings");
         Check(Scalar("PRAGMA auto_vacuum;") == 1,
               "database does not reclaim freed pages automatically");
         Check(Scalar("PRAGMA freelist_count;") == 0,
               "database still contains freed pages after saving");
         Check(Text("PRAGMA integrity_check;") == "ok", "database compaction damaged the file");
-        Check(Text("SELECT value FROM settings WHERE key='storage-keep';") == "persisted-setting",
-              "database compaction changed application settings");
     }
 };
 
@@ -260,9 +261,195 @@ void TestOverlappingAddressLists() {
     }
 }
 
+// Снимок rules из самого раннего доступного коммита (уже user_version=8).
+// Меньшие номера ниже проверяют совместимую структуру, а не выдуманные схемы 1–7.
+const char* kHistoricalRulesSchema =
+    "CREATE TABLE rules ("
+    " id INTEGER PRIMARY KEY, scope INTEGER NOT NULL DEFAULT 0,"
+    " priority INTEGER NOT NULL DEFAULT 0, name TEXT NOT NULL DEFAULT '',"
+    " auto_name INTEGER NOT NULL DEFAULT 1, app_path TEXT NOT NULL DEFAULT '',"
+    " app_name TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1,"
+    " conds INTEGER NOT NULL DEFAULT 0, ip_proto INTEGER NOT NULL DEFAULT 6,"
+    " dir INTEGER NOT NULL DEFAULT 2, action INTEGER NOT NULL DEFAULT 0,"
+    " remote_addrs TEXT NOT NULL DEFAULT '', local_addrs TEXT NOT NULL DEFAULT '',"
+    " remote_ports TEXT NOT NULL DEFAULT '', local_ports TEXT NOT NULL DEFAULT '',"
+    " icmp_types TEXT NOT NULL DEFAULT '', services TEXT NOT NULL DEFAULT '',"
+    " interface_name TEXT NOT NULL DEFAULT '', condition_flags INTEGER NOT NULL DEFAULT 0"
+    ");";
+
+void SeedHistoricalSchema(Database& database) {
+    database.Exec(kHistoricalRulesSchema);
+    database.Exec(
+        "INSERT INTO rules(id, priority, name, auto_name, app_path, app_name, enabled, action)"
+        " VALUES(41, 13, 'preserved rule', 0, 'C:\\SchemaTests\\app.exe', 'app.exe', 0, 2);"
+        "CREATE INDEX preserved_rule_index ON rules(name);"
+        "CREATE TABLE app_inheritance(app_path TEXT PRIMARY KEY NOT NULL, mode INTEGER NOT NULL);"
+        "INSERT INTO app_inheritance VALUES('C:\\SchemaTests\\app.exe', 1);"
+        "CREATE TABLE app_interfaces(app_path TEXT PRIMARY KEY NOT NULL,"
+        " interface_name TEXT NOT NULL CHECK(interface_name <> ''));"
+        "INSERT INTO app_interfaces VALUES('C:\\SchemaTests\\app.exe', 'preserved interface');"
+        "CREATE TABLE app_interface_blocks(app_path TEXT PRIMARY KEY NOT NULL);"
+        "INSERT INTO app_interface_blocks VALUES('C:\\SchemaTests\\app.exe');");
+}
+
+void TestCompatibleSchemaVersions() {
+    for (int version : {-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9}) {
+        Database database;
+        SeedHistoricalSchema(database);
+        const auto pragma = "PRAGMA user_version=" + std::to_string(version) + ";";
+        database.Exec(pragma.c_str());
+        const std::string originalSchema = database.Text("SELECT sql FROM sqlite_master WHERE name='rules';");
+        std::wstring error;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            RuleDb rules;
+            std::vector<Rule> loaded;
+            std::vector<AppInheritanceSetting> inheritance;
+            std::vector<AppInterfaceSetting> interfaces;
+            std::vector<AppSocksSetting> socks;
+            uint64_t maxId = 0;
+            Check(rules.Open(database.path, error) && rules.Load(loaded, maxId, error) &&
+                  rules.LoadInheritance(inheritance, error) && rules.LoadAppInterfaces(interfaces, error) &&
+                  rules.LoadAppSocks(socks, error), "cannot open a compatible historical rules schema");
+            Check(loaded.size() == 1 && maxId == 41 && loaded.front().id == 41 &&
+                  loaded.front().priority == 13 && loaded.front().name == L"preserved rule" &&
+                  !loaded.front().autoName && !loaded.front().enabled &&
+                  loaded.front().action == RuleAction::Drop && loaded.front().appName == L"app.exe" &&
+                  loaded.front().appPath == LR"(C:\SchemaTests\app.exe)",
+                  "opening a compatible schema lost or changed a rule");
+            Check(inheritance.size() == 1 && inheritance.front().mode == RuleInheritance::Enabled &&
+                  interfaces.size() == 2 && interfaces[0].interfaceName == L"preserved interface" &&
+                  interfaces[1].blockOtherInterfaces && socks.empty(),
+                  "opening a historical schema lost application settings");
+            Check(database.Scalar("PRAGMA user_version;") == 8 &&
+                  database.Text("SELECT sql FROM sqlite_master WHERE name='rules';") == originalSchema &&
+                  database.Scalar("SELECT COUNT(*) FROM sqlite_master WHERE name='preserved_rule_index';") == 1,
+                  "schema migration rebuilt the rules table or lost its index");
+            database.CheckClean();
+        }
+    }
+}
+
+void TestFutureSchemaFields() {
+    Database database;
+    SeedHistoricalSchema(database);
+    database.Exec(
+        "PRAGMA user_version=9;"
+        "ALTER TABLE rules ADD COLUMN future_setting TEXT NOT NULL DEFAULT 'future rule data';"
+        "ALTER TABLE app_inheritance ADD COLUMN future_setting TEXT NOT NULL DEFAULT 'future app data';"
+        "CREATE TABLE app_socks(app_path TEXT PRIMARY KEY NOT NULL, endpoint TEXT NOT NULL,"
+        " username TEXT NOT NULL, password TEXT NOT NULL, ipv6 INTEGER NOT NULL, enabled INTEGER NOT NULL,"
+        " future_setting TEXT NOT NULL);"
+        "INSERT INTO app_socks VALUES('C:\\SchemaTests\\app.exe', 'proxy.example:1080', 'user', 'password', 1, 0, 'future socks data');");
+    RuleDb rules;
+    std::wstring error;
+    std::vector<Rule> loaded;
+    std::vector<AppInheritanceSetting> inheritance;
+    std::vector<AppInterfaceSetting> interfaces;
+    std::vector<AppSocksSetting> socks;
+    uint64_t maxId = 0;
+    Check(rules.Open(database.path, error) && rules.Load(loaded, maxId, error) &&
+          rules.LoadInheritance(inheritance, error) && rules.LoadAppInterfaces(interfaces, error) &&
+          rules.LoadAppSocks(socks, error), "cannot adapt a newer schema to the current format");
+    Check(loaded.size() == 1 && maxId == 41 && loaded.front().name == L"preserved rule" &&
+          inheritance.size() == 1 && inheritance.front().mode == RuleInheritance::Enabled &&
+          interfaces.size() == 2 && socks.size() == 1 && socks.front().username == L"user" &&
+          socks.front().password == L"password" && socks.front().ipv6 && !socks.front().enabled,
+          "discarding future schema fields lost compatible rules or application settings");
+    Check(database.Scalar("PRAGMA user_version;") == 8 &&
+          database.Scalar("SELECT COUNT(*) FROM pragma_table_info('rules');") == 20 &&
+          database.Scalar("SELECT COUNT(*) FROM pragma_table_info('app_inheritance');") == 2 &&
+          database.Scalar("SELECT COUNT(*) FROM pragma_table_info('app_socks');") == 6,
+          "newer schema retained unsupported fields");
+    // Обязательные будущие поля больше не мешают обычному сохранению.
+    Check(rules.SaveAll(loaded, error, inheritance, interfaces, socks),
+          "adapted database cannot save the current application format");
+    database.CheckClean();
+}
+
+void TestRuleIdentifierMigration() {
+    for (bool extended : {false, true}) {
+        Database database;
+        SeedHistoricalSchema(database);
+        // В неизвестной схеме ID мог перестать быть INTEGER PRIMARY KEY.
+        // Остальные поля совместимы: терять действительное правило нельзя.
+        database.Exec("CREATE TABLE future_rules AS SELECT * FROM rules;"
+                      "DROP TABLE rules; ALTER TABLE future_rules RENAME TO rules;"
+                      "INSERT INTO rules SELECT * FROM rules;"
+                      "UPDATE rules SET id='unsupported-id' WHERE rowid=2;"
+                      "PRAGMA user_version=9;");
+        if (extended) database.Exec("ALTER TABLE rules ADD COLUMN future_setting TEXT;");
+        RuleDb rules;
+        std::wstring error;
+        std::vector<Rule> loaded;
+        uint64_t maxId = 0;
+        Check(rules.Open(database.path, error) && rules.Load(loaded, maxId, error) &&
+              loaded.size() == 1 && maxId == 41 && loaded.front().name == L"preserved rule",
+              "an incompatible rule identifier prevented migration or lost a compatible rule");
+        database.Exec("INSERT INTO rules(name) VALUES('next rule');");
+        Check(database.Scalar("SELECT COUNT(*) FROM rules WHERE id=42;") == 1,
+              "migration did not restore automatic integer rule identifiers");
+        database.CheckClean();
+    }
+}
+
+void TestIncompatibleDataIsRemoved() {
+    for (unsigned scenario = 0; scenario < 3; ++scenario) {
+        Database database;
+        SeedHistoricalSchema(database);
+        database.Exec("PRAGMA user_version=9;");
+        if (scenario == 0) {
+            // Не угадываем старое кодирование протоколов: эти правила несовместимы.
+            database.Exec("ALTER TABLE rules RENAME COLUMN ip_proto TO proto;");
+        } else if (scenario == 1) {
+            database.Exec("ALTER TABLE app_inheritance RENAME COLUMN mode TO future_mode;");
+        } else {
+            database.Exec("CREATE TABLE app_socks(app_path TEXT PRIMARY KEY, future_data TEXT);"
+                          "INSERT INTO app_socks VALUES('C:\\SchemaTests\\app.exe', 'unsupported');");
+        }
+        RuleDb rules;
+        std::wstring error;
+        std::vector<Rule> loaded;
+        std::vector<AppInheritanceSetting> inheritance;
+        std::vector<AppInterfaceSetting> interfaces;
+        std::vector<AppSocksSetting> socks;
+        uint64_t maxId = 0;
+        Check(rules.Open(database.path, error) && rules.Load(loaded, maxId, error) &&
+              rules.LoadInheritance(inheritance, error) && rules.LoadAppInterfaces(interfaces, error) &&
+              rules.LoadAppSocks(socks, error), "incompatible data prevented opening the rules database");
+        Check(loaded.size() == (scenario == 0 ? 0u : 1u) &&
+              inheritance.size() == (scenario == 1 ? 0u : 1u) && interfaces.size() == 2 && socks.empty(),
+              "schema adaptation removed compatible data or retained incompatible data");
+        Check(rules.SaveAll(loaded, error, inheritance, interfaces, socks),
+              "database with discarded incompatible data cannot save rules");
+        database.CheckClean();
+    }
+}
+
+void TestSchemaMigrationRollback() {
+    Database database;
+    database.Exec(kHistoricalRulesSchema);
+    database.Exec("PRAGMA user_version=7;"
+                  "INSERT INTO rules(id, name) VALUES(52, 'migration rollback');"
+                  "CREATE INDEX app_interfaces ON rules(name);");
+    const auto originalBytes = database.Bytes();
+    RuleDb rules;
+    std::wstring error;
+    Check(!rules.Open(database.path, error) && !rules.opened() && !error.empty(),
+          "schema creation with a conflicting index unexpectedly succeeded");
+    Check(database.Bytes() == originalBytes && database.Scalar("PRAGMA user_version;") == 7 &&
+          database.Scalar("SELECT COUNT(*) FROM rules WHERE id=52;") == 1 &&
+          database.Scalar("SELECT COUNT(*) FROM sqlite_master WHERE name='app_inheritance';") == 0,
+          "failed schema migration left partial changes or lost rules");
+}
+
 } // namespace
 
 void Run() {
+    TestCompatibleSchemaVersions();
+    TestFutureSchemaFields();
+    TestRuleIdentifierMigration();
+    TestIncompatibleDataIsRemoved();
+    TestSchemaMigrationRollback();
     TestSavingAndRemoving();
     TestExistingDatabase();
     TestOverlappingAddressLists();

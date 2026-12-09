@@ -283,10 +283,7 @@ protected:
                     std::wstring error;
                     // При отмене исходный туннель понадобится снова. Его Stop
                     // откладываем до OK, но source-политику снимаем немедленно.
-                    std::wstring originalName, currentName;
-                    const bool preserve = originalSocks_.enabled &&
-                        SocksProxy::InterfaceName(originalSocks_, originalName) &&
-                        SocksProxy::InterfaceName(socks, currentName) && originalName == currentName;
+                    const bool preserve = IsOriginalSocks(socks);
                     if (!store->SetSocksProxy(disabled, nullptr, error, !preserve)) ShowSocksError(error);
                     socks = store->GetSocksProxy(appPath);
                     UpdateSocksControls();
@@ -512,6 +509,12 @@ private:
         Ui::ShowMessage(hwnd(), text.c_str(), LoadStringRes(IDS_ERROR_TITLE).c_str(), MB_ICONERROR);
     }
 
+    bool IsOriginalSocks(const AppSocksSetting& setting) const {
+        std::wstring originalName, currentName;
+        return originalSocks_.enabled && SocksProxy::InterfaceName(originalSocks_, originalName) &&
+            SocksProxy::InterfaceName(setting, currentName) && originalName == currentName;
+    }
+
     bool RestoreSocks(const SocksProxy::Addresses* ready, std::wstring& error) {
         return store->RestoreSocksProxy(originalSocks_, originalPreferredInterface_,
                                         originalBlockOtherInterfaces_, ready, error);
@@ -603,6 +606,10 @@ private:
             SetChecked(IDC_BLOCK_OTHER_INTERFACES, false);
             RefreshPreferredInterfaces();
         } else {
+            // Подготовка уже могла запустить процесс. После отказа политики или БД
+            // убираем только неиспользуемый туннель; исходный нужен для отмены.
+            if (socksError_ == ERROR_SUCCESS && !IsOriginalSocks(startingSocks_))
+                store->StopUnusedSocksProxy(startingSocks_);
             if (error.empty()) {
                 if (!socksSignatureValid_) error = LoadStringRes(IDS_SOCKS_WINTUN_SIGNATURE);
                 else if (socksError_ == ERROR_INVALID_PARAMETER) error = LoadStringRes(IDS_SOCKS_INVALID);

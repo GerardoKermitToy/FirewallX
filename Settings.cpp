@@ -12,8 +12,8 @@ sqlite3*     g_db = nullptr;
 std::wstring g_path;
 std::wstring g_err;
 
-// PRAGMA user_version здесь НЕ трогается: им владеет RuleDb, и запись
-// собственного значения заставила бы его удалить таблицу правил.
+// PRAGMA user_version здесь НЕ трогается: номер описывает схему RuleDb,
+// а не независимую таблицу настроек.
 const char* kSchema =
     "CREATE TABLE IF NOT EXISTS settings ("
     " key TEXT PRIMARY KEY NOT NULL,"
