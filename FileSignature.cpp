@@ -87,14 +87,18 @@ bool VerifyCatalog(const std::wstring& path, HANDLE file, PCWSTR algorithm) {
         hashSize > 0 && hashSize <= hash.size()) {
         HCATINFO catalog = CryptCATAdminEnumCatalogFromHash(
             admin, hash.data(), hashSize, 0, nullptr);
-        if (catalog) {
+        while (catalog) {
             CATALOG_INFO catalogInfo{};
             catalogInfo.cbStruct = sizeof(catalogInfo);
             if (CryptCATCatalogInfoFromContext(catalog, &catalogInfo, 0))
                 trusted = VerifyCatalogFile(catalogInfo.wszCatalogFile, path, file, admin,
                                             hash.data(), hashSize);
-            CryptCATAdminReleaseCatalogContext(admin, catalog, 0);
+            if (trusted) break;
+            // При продолжении перечисления API освобождает предыдущий контекст.
+            catalog = CryptCATAdminEnumCatalogFromHash(
+                admin, hash.data(), hashSize, 0, &catalog);
         }
+        if (catalog) CryptCATAdminReleaseCatalogContext(admin, catalog, 0);
         if (!trusted) trusted = VerifyPackageCatalog(path, file, admin, hash.data(), hashSize);
     }
     CryptCATAdminReleaseContext(admin, 0);
