@@ -524,6 +524,8 @@ private:
         ULONGLONG now, bool forceNew);
     ConnectionRecord& StartOtherConnectionLocked(
         const FlowKey& key, DWORD pid, ULONGLONG now, bool forceNew);
+    ConnectionRecord& StartPidFourConnectionLocked(
+        const FlowKey& key, ConnectionOwnerIndexEntry& owner, ULONGLONG now);
     ConnectionRecord* NoteConnectionLocked(const FlowKey& key,
                                             const ConnEvent& event,
                                             ULONGLONG now);
@@ -543,8 +545,7 @@ private:
     void ApplyTcpSnapshotLocked(const std::vector<SystemTcpConnection>& rows,
                                 uint16_t family, uint64_t revision,
                                 ULONGLONG now);
-    void ApplyUdpSnapshotLocked(const std::vector<SystemUdpEndpoint>& rows,
-                                uint16_t family, uint64_t revision,
+    void ApplyUdpSnapshotLocked(uint16_t family, uint64_t revision,
                                 ULONGLONG now);
     void FinishSystemSnapshotsLocked(uint8_t validCategories,
                                      ULONGLONG now);

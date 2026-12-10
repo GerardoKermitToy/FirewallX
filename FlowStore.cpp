@@ -475,8 +475,8 @@ FlowStore::ConnectionRecord* FlowStore::VerdictConnectionLocked(
 
 void FlowStore::FreezeConnectionLocked(ConnectionRecord& connection) {
     const DriverDetails* current = DriverDetailsOf(connection);
-    if (current && current->frozenCountersKnown) return;
-
+    // Поздние отчёты после END уточняют итог до смены поколения. Повторное
+    // замораживание перед retired сохраняет эти байты, не меняя срок удаления.
     if (connection.systemTrafficAuthoritative) {
         DriverDetails& details = EnsureDriverDetails(connection);
         details.frozenSent = connection.lastSystemSent;
@@ -559,14 +559,17 @@ void FlowStore::MoveCurrentFlowLocked(const FlowKey& key,
 FlowStore::ConnectionRecord& FlowStore::StartConnectionLocked(
     const FlowKey& key, ConnectionOwnerIndexEntry& owner, DWORD pid,
     ULONGLONG now, bool forceNew) {
+    ConnectionRecord* current = owner.connectionGeneration
+        ? CurrentConnectionLocked(key, owner) : nullptr;
     if (forceNew && owner.connectionGeneration) [[unlikely]] {
-        if (ConnectionRecord* previous = CurrentConnectionLocked(key, owner)) {
-            previous->retired = true;
-            if (!previous->removeAfter)
-                previous->removeAfter = now + kFinishedGraceMs;
-            FreezeConnectionLocked(*previous);
+        if (current) {
+            current->retired = true;
+            if (!current->removeAfter)
+                current->removeAfter = now + kFinishedGraceMs;
+            FreezeConnectionLocked(*current);
         }
         owner.connectionGeneration = 0;
+        current = nullptr;
     }
 
     if (!owner.connectionGeneration) [[unlikely]]
@@ -576,6 +579,13 @@ FlowStore::ConnectionRecord& FlowStore::StartConnectionLocked(
     owner.pid = pid;
     owner.ended = false;
     owner.endReceived = false;
+
+    // При owner.pid=0 поколение уже может храниться у PID 4. Событие без PID
+    // использует ту же запись, не создавая её копию в группе неизвестного PID.
+    if (current) {
+        current->ownerAmbiguous = owner.ownerAmbiguous;
+        return *current;
+    }
 
     ProcessConnections& process = GroupLocked(pid);
     const uint64_t id = owner.connectionGeneration;
@@ -618,6 +628,30 @@ FlowStore::ConnectionRecord& FlowStore::StartOtherConnectionLocked(
     connection.pid = pid;
     return process.connections.emplace(connection.generation,
                                        std::move(connection)).first->second;
+}
+
+FlowStore::ConnectionRecord& FlowStore::StartPidFourConnectionLocked(
+    const FlowKey& key, ConnectionOwnerIndexEntry& owner, ULONGLONG now) {
+    const bool reopen = owner.ended;
+    if (reopen) {
+        if (ConnectionRecord* previous = CurrentConnectionLocked(key, owner)) {
+            previous->retired = true;
+            if (!previous->removeAfter)
+                previous->removeAfter = now + kFinishedGraceMs;
+            FreezeConnectionLocked(*previous);
+        }
+        // Новый tuple не наследует PID завершённого поколения. Сам PID 4
+        // по-прежнему не подтверждает владельца индекса из события драйвера.
+        owner.pid = 0;
+    }
+    ConnectionRecord& connection = StartOtherConnectionLocked(key, 4, now, reopen);
+    if (reopen || !owner.connectionGeneration) {
+        owner.connectionGeneration = connection.generation;
+        owner.ended = false;
+        owner.endReceived = false;
+        connection.ownerAmbiguous = owner.ownerAmbiguous;
+    }
+    return connection;
 }
 
 DWORD FlowStore::ResolveEventOwner(DWORD reportedPid, const FlowKey& key,
@@ -733,11 +767,7 @@ FlowStore::ConnectionRecord* FlowStore::NoteConnectionLocked(
         if (event.pid == 4 && owner.pid != 4) {
             // PID 4 учитывается в основном контейнере, но именно событие драйвера
             // не меняет PID индекса — это отдельное явное требование.
-            ConnectionRecord& item = StartOtherConnectionLocked(
-                key, 4, now, false);
-            if (!owner.connectionGeneration)
-                owner.connectionGeneration = item.generation;
-            connection = &item;
+            connection = &StartPidFourConnectionLocked(key, owner, now);
         } else {
             const bool forceNew = owner.ended;
             connection = &StartConnectionLocked(
@@ -902,10 +932,7 @@ void FlowStore::NoteAllowed(const FlowKey& key, const ConnEvent& event,
             connection = CurrentConnectionLocked(key, owner);
             if (!connection) return;
         } else if (event.pid == 4 && owner.pid != 4) {
-            connection = &StartOtherConnectionLocked(
-                key, 4, now, false);
-            if (!owner.connectionGeneration)
-                owner.connectionGeneration = connection->generation;
+            connection = &StartPidFourConnectionLocked(key, owner, now);
         } else {
             connection = &StartConnectionLocked(
                 key, owner, pid, now, false);
@@ -968,10 +995,7 @@ void FlowStore::NoteBlocked(const FlowKey& key, const ConnEvent& event,
         }
 
         if (event.pid == 4 && owner.pid != 4) {
-            connection = &StartOtherConnectionLocked(
-                key, 4, now, false);
-            if (!owner.connectionGeneration)
-                owner.connectionGeneration = connection->generation;
+            connection = &StartPidFourConnectionLocked(key, owner, now);
         } else {
             connection = &StartConnectionLocked(
                 key, owner, pid, now, owner.ended);
@@ -1346,8 +1370,7 @@ void FlowStore::ApplyTcpSnapshotLocked(
                 const ULONGLONG countersAt = row.countersAt
                     ? row.countersAt : now;
                 const bool hasTraffic = row.sent != 0 || row.recv != 0;
-                if (connection->systemTrafficAuthoritative &&
-                    connection->lastSystemReadAt &&
+                if (connection->lastSystemReadAt &&
                     countersAt > connection->lastSystemReadAt &&
                     row.sent >= connection->lastSystemSent &&
                     row.recv >= connection->lastSystemRecv) {
@@ -1372,13 +1395,9 @@ void FlowStore::ApplyTcpSnapshotLocked(
     }
 }
 
-void FlowStore::ApplyUdpSnapshotLocked(
-    const std::vector<SystemUdpEndpoint>& rows, uint16_t family,
-    uint64_t revision, ULONGLONG now) {
+void FlowStore::ApplyUdpSnapshotLocked(uint16_t family, uint64_t revision,
+                                       ULONGLONG now) {
     LocalSocketTable* sockets = SocketTableFor(localSockets_, Proto::Udp, family);
-    for (const SystemUdpEndpoint& row : rows)
-        AddSocketOwner(*sockets, row.local, row.port, row.pid);
-    TrimHashTable(*sockets);
 
     FlowKey selector;
     selector.proto = Proto::Udp;
@@ -1631,22 +1650,33 @@ void FlowStore::ReplaceSystemSnapshot(const SystemSnapshot& snapshot) {
         if (!revision) [[unlikely]] ++revision;
         ApplyTcpSnapshotLocked(rows, family, revision, now);
     };
-    const auto replaceUdp = [&](const std::vector<SystemUdpEndpoint>& rows,
-                                uint16_t family, bool valid) {
+    const auto prepareUdpSockets = [&](const std::vector<SystemUdpEndpoint>& rows,
+                                       uint16_t family, bool valid) {
+        if (!valid) [[unlikely]] return;
+        BeginSystemCategoryLocked(Proto::Udp, family);
+        LocalSocketTable* sockets = SocketTableFor(localSockets_, Proto::Udp, family);
+        for (const SystemUdpEndpoint& row : rows)
+            AddSocketOwner(*sockets, row.local, row.port, row.pid);
+        TrimHashTable(*sockets);
+    };
+    const auto replaceUdp = [&](uint16_t family, bool valid) {
         if (!valid) [[unlikely]] return;
         const size_t category = CategoryIndex(Proto::Udp, family);
         validCategories |= uint8_t{ 1 } << category;
-        BeginSystemCategoryLocked(Proto::Udp, family);
         uint64_t& revision = systemRevision_[category];
         ++revision;
         if (!revision) [[unlikely]] ++revision;
-        ApplyUdpSnapshotLocked(rows, family, revision, now);
+        ApplyUdpSnapshotLocked(family, revision, now);
     };
 
     replaceTcp(snapshot.tcpV4, AF_INET, snapshot.tcpV4Valid);
     replaceTcp(snapshot.tcpV6, AF_INET6, snapshot.tcpV6Valid);
-    replaceUdp(snapshot.udpV4, AF_INET, snapshot.udpV4Valid);
-    replaceUdp(snapshot.udpV6, AF_INET6, snapshot.udpV6Valid);
+    // Поиск IPv4-владельца также читает IPv6 wildcard: сначала заменяем обе
+    // успешно прочитанные таблицы сокетов и лишь затем связываем exact tuple.
+    prepareUdpSockets(snapshot.udpV4, AF_INET, snapshot.udpV4Valid);
+    prepareUdpSockets(snapshot.udpV6, AF_INET6, snapshot.udpV6Valid);
+    replaceUdp(AF_INET, snapshot.udpV4Valid);
+    replaceUdp(AF_INET6, snapshot.udpV6Valid);
     if (validCategories)
         FinishSystemSnapshotsLocked(validCategories, now);
 
@@ -1771,7 +1801,11 @@ bool FlowStore::ExpireConnectionLocked(
                     owner->second.connectionGeneration == connection.generation &&
                     !owner->second.ended;
             }
-            if (!localListener && staleCounters) {
+            // Актуальный exact tuple ОС сохраняет накопленные байты TCP даже
+            // без listener и EStats: отсутствие новых отчётов означает простой.
+            const bool systemTcp = connection.key.proto == Proto::Tcp &&
+                                   connection.systemBacked;
+            if (!localListener && staleCounters && !systemTcp) {
                 DriverDetails& mutableDetails = EnsureDriverDetails(connection);
                 mutableDetails.countersActive = false;
                 mutableDetails.sent = mutableDetails.recv = 0;

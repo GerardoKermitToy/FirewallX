@@ -3186,9 +3186,251 @@ void TestSystemTcpStatesDoNotSetDirection() {
     }
 }
 
+void TestUdpSnapshotPublishesSocketFamiliesBeforeBinding() {
+    FlowStore& store = FlowStore::Instance();
+    const DWORD currentPid = GetCurrentProcessId();
+    const FlowKey key = Udp4(48102);
+    for (int variant = 0; variant < 4; ++variant) {
+        store.Reset();
+        FlowStore::SystemSnapshot snapshot;
+        snapshot.udpV4Valid = snapshot.udpV6Valid = true;
+        snapshot.udpV6.push_back({ V6(0), key.lport, 4 });
+        store.ReplaceSystemSnapshot(snapshot);
+        store.NoteConnection(key, Event(0));
+
+        // Замена, удаление, конфликт и неуспешное чтение IPv6-категории.
+        snapshot.udpV6[0].pid = currentPid;
+        if (variant == 1) snapshot.udpV6.clear();
+        if (variant == 2) snapshot.udpV4.push_back({ key.local, key.lport, 4 });
+        if (variant == 3) snapshot.udpV6Valid = false;
+        const DWORD expectedPid = variant == 0 ? currentPid : variant == 3 ? 4 : 0;
+        for (int repeat = 0; repeat < 2; ++repeat) {
+            store.ReplaceSystemSnapshot(snapshot);
+            bool found = false;
+            bool ambiguous = false;
+            Check(store.ResolveEventOwner(0, key, &found, &ambiguous) == expectedPid &&
+                  found && ambiguous == (variant == 2),
+                  "UDP exact owner used a stale socket family from the previous snapshot");
+        }
+    }
+}
+
+void TestPidFourReuseUpdatesIndexedGeneration() {
+    FlowStore& store = FlowStore::Instance();
+    for (const FlowKey& key : { Tcp4(48100), Tcp6(48100), Udp4(48100), Udp6(48100) })
+    for (DWORD initialPid : { DWORD{ 0 }, DWORD{ 4 }, GetCurrentProcessId() })
+    for (int variant = 0; variant < 3; ++variant) {
+        store.Reset();
+        OpenDriverFlow(key, initialPid);
+        store.AddBandwidth(key, 10, 5);
+        store.CloseFlow(key, initialPid, Dir::Out);
+        const auto closed = Take();
+        const auto* previous = Connection(Process(closed, initialPid), key);
+        Check(previous && previous->endReceived, "PID 4 reuse has no closed predecessor");
+        const uint64_t oldGeneration = previous->generation;
+        const ULONGLONG deadline = previous->removeAfter;
+
+        if (variant == 0) OpenDriverFlow(key, 4);
+        else if (variant == 1) store.NoteBlocked(key, Event(4));
+        else store.NoteBlockedConnection(key, Event(4));
+        store.AddBandwidth(key, 3, 2);
+        const auto reopened = Take();
+        const auto* current = Connection(Process(reopened, 4), key);
+        const auto& owners = key.proto == Proto::Tcp
+            ? (key.local.family == AF_INET ? reopened.ownerIndexes.tcpV4 : reopened.ownerIndexes.tcpV6)
+            : (key.local.family == AF_INET ? reopened.ownerIndexes.udpV4 : reopened.ownerIndexes.udpV6);
+        const auto& owner = owners.at(key);
+        Check(current && current->generation != oldGeneration && !current->endReceived &&
+              current->driver && current->driver->sent == 3 && current->driver->recv == 2 &&
+              owner.pid == 0 && owner.connectionGeneration == current->generation &&
+              owner.ended == (variant != 0) && !owner.endReceived,
+              "PID 4 reuse kept the previous generation or its ended owner in the index");
+        const uint64_t currentGeneration = current->generation;
+        const auto& old = Process(reopened, initialPid).connections.at(oldGeneration);
+        Check(old.retired && old.endReceived && old.removeAfter == deadline && old.driver &&
+              old.driver->sent == 10 && old.driver->recv == 5,
+              "PID 4 reuse changed the previous generation or its counters");
+
+        store.CloseFlow(key, 4, Dir::Out);
+        const auto ended = Take();
+        const auto& currentEnd = Process(ended, 4).connections.at(currentGeneration);
+        Check(currentEnd.endReceived && currentEnd.removeAfter,
+              "END did not close the reopened PID 4 generation");
+    }
+}
+
+void TestUnknownEventsReusePidFourGeneration() {
+    FlowStore& store = FlowStore::Instance();
+    for (const FlowKey& key : { Tcp4(48101), Tcp6(48101), Udp4(48101), Udp6(48101) })
+    for (auto publish : {
+        +[](FlowStore& target, const FlowKey& key) { target.NoteConnection(key, Event(0)); },
+        +[](FlowStore& target, const FlowKey& key) { target.NoteAllowed(key, Event(0)); },
+        +[](FlowStore& target, const FlowKey& key) { target.NoteBlocked(key, Event(0)); } }) {
+        store.Reset();
+        OpenDriverFlow(key, 4);
+        store.AddBandwidth(key, 10, 5);
+        const auto before = Take();
+        const uint64_t generation = Connection(Process(before, 4), key)->generation;
+        publish(store, key);
+        store.AddBandwidth(key, 3, 2);
+        const auto after = Take();
+        const auto* current = Connection(Process(after, 4), key);
+        Check(after.processes.size() == 1 && current && current->generation == generation &&
+              current->driver && current->driver->sent == 13 && current->driver->recv == 7,
+              "unknown event duplicated the PID 4 generation or split its counters");
+        Check(store.ResolveEventOwner(0, key) == 0,
+              "reusing the PID 4 record assigned PID 4 to the owner index");
+    }
+}
+
+void TestIdleSystemTcpRetainsDriverTotals() {
+    FlowStore& store = FlowStore::Instance();
+    const DWORD pid = GetCurrentProcessId();
+    for (const FlowKey& key : { Tcp4(48103), Tcp6(48103) })
+    for (Dir dir : { Dir::Unknown, Dir::Out, Dir::In })
+    for (bool countersRead : { false, true })
+    for (bool includeConnections : { false, true }) {
+        store.Reset();
+        OpenDriverFlow(key, pid, dir);
+        store.AddBandwidth(key, 100, 50);
+        FlowStore::SystemSnapshot snapshot;
+        snapshot.tcpV4Valid = key.local.family == AF_INET;
+        snapshot.tcpV6Valid = key.local.family == AF_INET6;
+        auto& rows = snapshot.tcpV4Valid ? snapshot.tcpV4 : snapshot.tcpV6;
+        rows.push_back({ key, pid, MIB_TCP_STATE_ESTAB });
+        rows[0].countersRead = countersRead;
+        store.ReplaceSystemSnapshot(snapshot);
+        const auto before = Take();
+        const auto* previous = Connection(Process(before, pid), key);
+        const ULONGLONG idleAt = previous->lastActivity + FlowStore::kInactiveMs + 1;
+        FlowStore::DisplayView display;
+        StorageTestAccess::TakeDisplayAt(display, idleAt, true, includeConnections);
+        Check(DisplayProcess(display, pid).connCount == 1,
+              "idle established TCP disappeared from the display summary");
+        StorageTestAccess::TakeDisplayAt(display, idleAt);
+        const auto* current = DisplayConnection(DisplayProcess(display, pid), key);
+        Check(current && current->flowGeneration == previous->generation &&
+              current->sent == 100 && current->recv == 50 &&
+              current->bytesFrom == BytesDriver && current->bytesPerSecond() == 0.0,
+              "idle system-backed TCP lost its cumulative driver counters");
+    }
+}
+
+void TestRetiredCountersIncludeLateSamples() {
+    FlowStore& store = FlowStore::Instance();
+    for (const FlowKey& key : { Tcp4(48104), Tcp6(48104), Udp4(48104), Udp6(48104) })
+    for (bool systemCounters : { false, true }) {
+        if (systemCounters && key.proto != Proto::Tcp) continue;
+        store.Reset();
+        OpenDriverFlow(key, 0);
+        store.AddBandwidth(key, 10, 4);
+        FlowStore::SystemSnapshot snapshot;
+        if (systemCounters) {
+            snapshot.tcpV4Valid = key.local.family == AF_INET;
+            snapshot.tcpV6Valid = key.local.family == AF_INET6;
+            auto& rows = snapshot.tcpV4Valid ? snapshot.tcpV4 : snapshot.tcpV6;
+            rows.push_back({ key, 0, MIB_TCP_STATE_ESTAB });
+            rows[0].sent = 10;
+            rows[0].recv = 4;
+            rows[0].countersRead = true;
+            rows[0].countersAt = 1000;
+            store.ReplaceSystemSnapshot(snapshot);
+        }
+        store.CloseFlow(key, 0, Dir::Out);
+        const auto closed = Take();
+        const auto* previous = Connection(Process(closed, 0), key);
+        const uint64_t generation = previous->generation;
+        const ULONGLONG deadline = previous->removeAfter;
+        store.AddBandwidth(key, 3, 2);
+        if (systemCounters) {
+            auto& row = (snapshot.tcpV4Valid ? snapshot.tcpV4 : snapshot.tcpV6)[0];
+            row.sent = 13;
+            row.recv = 6;
+            row.countersAt = 2000;
+            store.ReplaceSystemSnapshot(snapshot);
+        }
+        FlowStore::DisplayView display;
+        store.TakeDisplay(display);
+        const auto* late = DisplayConnection(DisplayProcess(display, 0), key);
+        Check(late && late->sent == 13 && late->recv == 6,
+              "late counter sample did not update the finished flow");
+
+        OpenDriverFlow(key, 0);
+        store.AddBandwidth(key, 1, 1);
+        store.TakeDisplay(display);
+        const FlowStore::DisplayConnection* retired = nullptr;
+        const FlowStore::DisplayConnection* current = nullptr;
+        for (const auto& row : DisplayProcess(display, 0).connections) {
+            if (row.flowGeneration == generation) retired = &row;
+            else if (row.key == key) current = &row;
+        }
+        Check(retired && retired->sent == 13 && retired->recv == 6 &&
+              retired->removeAfter == deadline && retired->period.elapsedMs() == 0 &&
+              retired->bytesFrom == (systemCounters ? BytesEstats : BytesDriver) &&
+              current && current->sent == 1 && current->recv == 1,
+              "tuple reuse discarded late final counters or mixed generations");
+        Check(previous->driver && previous->driver->frozenSent == 10 &&
+              previous->driver->frozenRecv == 4,
+              "late counter update mutated an already published diagnostic snapshot");
+    }
+}
+
+void TestInitialZeroEstatsSampleStartsRateBaseline() {
+    FlowStore& store = FlowStore::Instance();
+    for (const FlowKey& key : { Tcp4(48105), Tcp6(48105) })
+    for (bool validZero : { false, true }) {
+        store.Reset();
+        OpenDriverFlow(key, 0);
+        store.AddBandwidth(key, 40, 20);
+        FlowStore::SystemSnapshot snapshot;
+        snapshot.tcpV4Valid = key.local.family == AF_INET;
+        snapshot.tcpV6Valid = key.local.family == AF_INET6;
+        auto& rows = snapshot.tcpV4Valid ? snapshot.tcpV4 : snapshot.tcpV6;
+        rows.push_back({ key, 0, MIB_TCP_STATE_ESTAB });
+        auto& row = rows[0];
+        row.countersRead = validZero;
+        row.countersAt = 1000;
+        store.ReplaceSystemSnapshot(snapshot);
+        FlowStore::DisplayView display;
+        store.TakeDisplay(display);
+        const auto* current = DisplayConnection(DisplayProcess(display, 0), key);
+        Check(current && current->bytesFrom == BytesDriver && current->sent == 40 &&
+              current->recv == 20,
+              "zero EStats baseline incorrectly superseded driver counters");
+
+        row.countersAt = 1500;
+        row.countersRead = false;
+        store.ReplaceSystemSnapshot(snapshot);
+        store.TakeDisplay(display);
+        row.countersAt = 2000;
+        row.countersRead = true;
+        row.sent = 100;
+        row.recv = 50;
+        store.ReplaceSystemSnapshot(snapshot);
+        store.TakeDisplay(display);
+        current = DisplayConnection(DisplayProcess(display, 0), key);
+        Check(current && current->sent == 100 && current->recv == 50 &&
+              current->bytesFrom == BytesEstats &&
+              current->period.elapsedMs() == (validZero ? 1000u : 0u) &&
+              current->periodSent == (validZero ? 100u : 0u) &&
+              current->periodRecv == (validZero ? 50u : 0u) &&
+              current->bytesPerSecond() == (validZero ? 150.0 : 0.0),
+              "first EStats increment ignored a valid zero baseline or used a failed read");
+        store.TakeDisplay(display);
+        Check(DisplayConnection(DisplayProcess(display, 0), key)->bytesPerSecond() == 0.0,
+              "display refresh counted the first EStats increment twice");
+    }
+}
+
 } // namespace
 
 int main() {
+    TestUdpSnapshotPublishesSocketFamiliesBeforeBinding();
+    TestPidFourReuseUpdatesIndexedGeneration();
+    TestUnknownEventsReusePidFourGeneration();
+    TestIdleSystemTcpRetainsDriverTotals();
+    TestRetiredCountersIncludeLateSamples();
+    TestInitialZeroEstatsSampleStartsRateBaseline();
     TestNdisFlows();
     TestSnapshotArrayLifetime();
     TestDisplayFlatStorage();
