@@ -3,7 +3,9 @@
 #include "VerdictSession.h"
 #include <cstddef>
 
-// Счётчики существуют только в тестовой сборке Ingest.cpp.
+namespace pmkext { class KextClient; }
+
+// Счётчики и подмены существуют только в тестовой сборке Ingest.cpp.
 namespace IngestWorkProbe {
 struct Counts {
     size_t shapeHashes = 0;
@@ -15,6 +17,8 @@ struct Counts {
 inline thread_local Counts counts;
 inline thread_local void (*beforePolicyMatch)() = nullptr;
 inline thread_local void (*afterServicePolicyLoad)() = nullptr;
+inline thread_local bool (*enableRoutePolicies)() = nullptr;
+void SetRoutePolicyDriver(pmkext::KextClient* driver);
 }
 
 DriverVerdictRequest test_register_driver_verdict_request(uint64_t externalConnectionId);

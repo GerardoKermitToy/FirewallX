@@ -259,6 +259,18 @@ public:
         return flushed;
     }
 
+    HANDLE DuplicateDisconnectEvent() noexcept
+    {
+        HANDLE event = nullptr;
+        const HANDLE process = GetCurrentProcess();
+        AcquireSRWLockShared(&connectionLock_);
+        if (connection_ != nullptr)
+            DuplicateHandle(process, connection_->CancelEvent(), process, &event,
+                            SYNCHRONIZE, FALSE, 0);
+        ReleaseSRWLockShared(&connectionLock_);
+        return event;
+    }
+
     bool BeginDrain(const HANDLE completed, const HANDLE failed) noexcept
     {
         HANDLE completedCopy = nullptr;
@@ -486,6 +498,11 @@ RPC_STATUS Client::SendRaw(
 bool Client::FlushSent() noexcept
 {
     return impl_ != nullptr && impl_->FlushSent();
+}
+
+HANDLE Client::DuplicateDisconnectEvent() noexcept
+{
+    return impl_ != nullptr ? impl_->DuplicateDisconnectEvent() : nullptr;
 }
 
 bool Client::BeginDrain(const HANDLE completed, const HANDLE failed) noexcept

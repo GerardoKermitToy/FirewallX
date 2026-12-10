@@ -31,6 +31,9 @@ public:
     RPC_STATUS SendRaw(const byte* data, unsigned long dataSize) noexcept;
     // Перед закрытием дождаться, пока служба прочитает отправленные команды.
     bool FlushSent() noexcept;
+    // Копия события отмены текущего соединения; вызывающий закрывает дескриптор.
+    // Не сбрасывается при переподключении и переживает Stop/уничтожение клиента.
+    HANDLE DuplicateDisconnectEvent() noexcept;
     void SetReceiveCallback(ReceiveCallback callback, void* context) noexcept;
     void SetConnectionCallback(ConnectionCallback callback, void* context) noexcept;
 

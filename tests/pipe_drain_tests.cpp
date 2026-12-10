@@ -63,6 +63,10 @@ struct Fixture {
         observed.blockFirst.store(blockFirst);
         if (reply) observed.reply = &client;
         client.SetReceiveCallback(Receive, &observed);
+        Connect();
+    }
+
+    void Connect() {
         DWORD serverStatus = ERROR_IO_PENDING;
         std::thread handshake([&] {
             serverStatus = pipe_transport::ConnectNamedPipeCancelable(server.Pipe(), server.CancelEvent());
@@ -102,6 +106,73 @@ bool WaitDrain(duplex_pipe::DrainWait& drain, duplex_pipe::Client& client) {
     waiter.join();
     Check(finishedInTime, "drain did not complete");
     return result;
+}
+
+void TestDisconnectEventLifetime() {
+    Handle disconnected;
+    {
+        Fixture fixture;
+        disconnected.Reset(fixture.client.DuplicateDisconnectEvent());
+        Check(disconnected.IsValid() &&
+              WaitForSingleObject(disconnected.Get(), 0) == WAIT_TIMEOUT,
+              "active pipe has no unsignalled disconnect event");
+        fixture.client.Stop();
+        Check(WaitForSingleObject(disconnected.Get(), 0) == WAIT_OBJECT_0,
+              "client stop did not signal the disconnect event");
+        Check(DisconnectNamedPipe(fixture.server.Pipe()) != FALSE,
+              "cannot reset the test server for reconnect");
+        fixture.Connect();
+        Handle current{fixture.client.DuplicateDisconnectEvent()};
+        Check(current.IsValid() && WaitForSingleObject(current.Get(), 0) == WAIT_TIMEOUT &&
+              WaitForSingleObject(disconnected.Get(), 0) == WAIT_OBJECT_0,
+              "reconnect reset the old session's disconnect event");
+    }
+    Check(WaitForSingleObject(disconnected.Get(), 0) == WAIT_OBJECT_0,
+          "client destruction invalidated the duplicated event");
+    duplex_pipe::Client stopped;
+    Handle missing{stopped.DuplicateDisconnectEvent()};
+    Check(!missing.IsValid(), "unconnected client returned a disconnect event");
+}
+
+void TestHandoffWait(bool acknowledge, bool disconnectBeforeWait) {
+    Fixture fixture;
+    Handle disconnected{fixture.client.DuplicateDisconnectEvent()};
+    Handle request{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
+    Handle ready{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
+    Handle completed{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    Check(disconnected.IsValid() && request.IsValid() && ready.IsValid() && completed.IsValid(),
+          "cannot create handoff wait handles");
+    if (disconnectBeforeWait) {
+        Check(DisconnectNamedPipe(fixture.server.Pipe()) != FALSE,
+              "cannot disconnect before handoff wait");
+        Check(WaitForSingleObject(disconnected.Get(), 5000) == WAIT_OBJECT_0,
+              "pipe disconnect did not cancel the connection");
+        // При одновременном подтверждении обрыв исходной сессии важнее.
+        SetEvent(ready.Get());
+    }
+    bool acknowledged = false;
+    std::thread waiter([&] {
+        const HANDLE waits[] = {disconnected.Get(), ready.Get()};
+        acknowledged = SetEvent(request.Get()) &&
+            WaitForMultipleObjects(2, waits, FALSE, INFINITE) == WAIT_OBJECT_0 + 1;
+        SetEvent(completed.Get());
+    });
+    const bool requested = WaitForSingleObject(request.Get(), 5000) == WAIT_OBJECT_0;
+    bool actionSucceeded = true;
+    if (acknowledge) actionSucceeded = SetEvent(ready.Get()) != FALSE;
+    else if (!disconnectBeforeWait)
+        actionSucceeded = DisconnectNamedPipe(fixture.server.Pipe()) != FALSE;
+    const bool finished = WaitForSingleObject(completed.Get(), 5000) == WAIT_OBJECT_0;
+    // При регрессии освобождаем waiter, не оставляя зависший тестовый процесс.
+    if (!finished) SetEvent(ready.Get());
+    waiter.join();
+    Check(requested && actionSucceeded && finished && acknowledged == acknowledge,
+          "handoff wait lost a disconnect or rejected a service acknowledgement");
+    if (acknowledge) {
+        duplex_pipe::DrainWait drain;
+        Check(drain.Start(fixture.client) && WaitDrain(drain, fixture.client),
+              "successful handoff could not drain the pipe");
+    }
 }
 
 void TestIdleAndRepeatedHandoffs() {
@@ -230,6 +301,10 @@ void TestDisconnectDuringCallback() {
 
 int main() {
     try {
+        TestDisconnectEventLifetime();
+        TestHandoffWait(true, false);
+        TestHandoffWait(false, false);
+        TestHandoffWait(false, true);
         TestIdleAndRepeatedHandoffs();
         TestCallbacksAndBufferedRecords();
         TestLargeRecords();

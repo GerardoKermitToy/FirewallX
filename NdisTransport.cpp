@@ -554,15 +554,20 @@ bool firewallxndisfilter_service_connected() {
 }
 
 bool firewallxndisfilter_service_process_locally() {
+    Event disconnected;
     AcquireSRWLockShared(&g_lock);
     const uint64_t expected = g_pipe ? g_session.active() : 0;
+    if (expected) disconnected.Reset(g_pipe->DuplicateDisconnectEvent());
     ReleaseSRWLockShared(&g_lock);
     if (!expected) return true;
+    if (!disconnected.IsValid()) return false;
     Event request{ OpenEventW(EVENT_MODIFY_STATE, FALSE, kLocalRequest) };
     Event ready{ OpenEventW(SYNCHRONIZE | EVENT_MODIFY_STATE, FALSE, kLocalReady) };
     if (!request.IsValid() || !ready.IsValid()) return false;
     ResetEvent(ready.Get());
-    if (!SetEvent(request.Get()) || WaitForSingleObject(ready.Get(), INFINITE) != WAIT_OBJECT_0)
+    const HANDLE waits[] = { disconnected.Get(), ready.Get() };
+    if (!SetEvent(request.Get()) ||
+        WaitForMultipleObjects(2, waits, FALSE, INFINITE) != WAIT_OBJECT_0 + 1)
         return false;
 
     duplex_pipe::DrainWait drain;

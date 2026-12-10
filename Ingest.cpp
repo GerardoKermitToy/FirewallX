@@ -14,6 +14,7 @@
 #include "network_interface_watcher.h"
 #include "duplex_pipe/duplex_pipe_client.h"
 #include "duplex_pipe/duplex_pipe_server.h"
+#include "duplex_pipe/pipe_transport.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1143,13 +1144,26 @@ DWORD portmaster_set_app_sources(const std::wstring& path, const SocksProxy::Add
     return !v4 ? error4 : v6 ? ERROR_SUCCESS : g_driver->lastError();
 }
 
+#ifdef FIREWALLX_TEST_VERDICTS
+void IngestWorkProbe::SetRoutePolicyDriver(pmkext::KextClient* driver) {
+    const DriverControlLock lock;
+    g_driver = driver;
+    if (driver) BeginVerdictSessionLocked(VerdictTransport::Direct);
+    else EndVerdictSessionLocked();
+}
+#endif
+
 bool portmaster_enable_route_policies() {
     const DriverControlLock lock;
-    static bool called = false;
     static bool enabled = false;
-    if (!called && g_driver && g_verdictSession.active()) {
-        called = true;
+    // Успех кешируется, но временный отказ не запрещает явную повторную попытку.
+    if (!enabled && g_driver && g_verdictSession.active()) {
+#ifdef FIREWALLX_TEST_VERDICTS
+        enabled = IngestWorkProbe::enableRoutePolicies
+            ? IngestWorkProbe::enableRoutePolicies() : g_driver->enableRoutePolicies();
+#else
         enabled = g_driver->enableRoutePolicies();
+#endif
     }
     return enabled;
 }
@@ -1166,12 +1180,15 @@ bool portmaster_service_connected() {
 }
 
 bool portmaster_service_process_locally() {
+    pipe_transport::UniqueHandle disconnected;
     AcquireSRWLockShared(&g_driverLock);
     const uint64_t expected = g_servicePipe ? g_verdictSession.active() : 0;
+    if (expected) disconnected.Reset(g_servicePipe->DuplicateDisconnectEvent());
     ReleaseSRWLockShared(&g_driverLock);
 
     bool acknowledged = true;
     if (expected) {
+        if (!disconnected.IsValid()) return false;
         HANDLE request = OpenEventW(
             EVENT_MODIFY_STATE, FALSE, AppInfo::kServiceLocalRequestEvent);
         if (!request) return false;
@@ -1185,9 +1202,12 @@ bool portmaster_service_process_locally() {
         }
 
         ResetEvent(ready);
+        // Событие принадлежит исходному pipe-соединению: быстрый reconnect
+        // не сбросит отмену и не оставит UI ждать подтверждение старой службы.
+        const HANDLE waits[] = { disconnected.Get(), ready };
         const bool signalled = SetEvent(request) != FALSE;
         acknowledged = signalled &&
-            WaitForSingleObject(ready, INFINITE) == WAIT_OBJECT_0;
+            WaitForMultipleObjects(2, waits, FALSE, INFINITE) == WAIT_OBJECT_0 + 1;
         CloseHandle(ready);
         CloseHandle(request);
 

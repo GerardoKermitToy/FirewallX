@@ -102,6 +102,46 @@ void SetServices(DWORD pid, std::initializer_list<const wchar_t*> names) {
     hostedByPid[pid] = std::make_shared<const std::vector<ServiceEntry>>(std::move(services));
 }
 
+void TestRoutePolicyRetry() {
+    static unsigned attempts = 0;
+    static bool available = false;
+    attempts = 0;
+    available = false;
+    pmkext::KextClient driver;
+    struct Reset {
+        ~Reset() {
+            IngestWorkProbe::SetRoutePolicyDriver(nullptr);
+            IngestWorkProbe::enableRoutePolicies = nullptr;
+        }
+    } reset;
+    // Настройки сети не меняются: подменяется только нижний вызов включения.
+    IngestWorkProbe::enableRoutePolicies = [] {
+        ++attempts;
+        return available;
+    };
+    Check(!portmaster_enable_route_policies() && attempts == 0,
+          "route policies attempted without a driver session");
+    IngestWorkProbe::SetRoutePolicyDriver(&driver);
+    Check(!portmaster_enable_route_policies() && attempts == 1,
+          "first route policy failure was not propagated");
+    Check(!portmaster_enable_route_policies() && attempts == 2,
+          "route policy failure prevented a retry in the same session");
+    IngestWorkProbe::SetRoutePolicyDriver(nullptr);
+    Check(!portmaster_enable_route_policies() && attempts == 2,
+          "route policies retried without an active session");
+    available = true;
+    IngestWorkProbe::SetRoutePolicyDriver(&driver);
+    Check(portmaster_enable_route_policies() && attempts == 3,
+          "route policies did not recover after a new session");
+    available = false;
+    Check(portmaster_enable_route_policies() && attempts == 3,
+          "successful route policy activation was not cached");
+    IngestWorkProbe::SetRoutePolicyDriver(nullptr);
+    IngestWorkProbe::SetRoutePolicyDriver(&driver);
+    Check(portmaster_enable_route_policies() && attempts == 3,
+          "new driver session discarded a successful global route policy activation");
+}
+
 void TestServiceEarlyRejection() {
     const DWORD pid = GetCurrentProcessId();
     const auto path = ProcessImagePathRef(pid);
@@ -9290,6 +9330,12 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string(argv[1]) == "--dns-labels-only") {
             TestDnsConnectionLabels();
             std::cout << "DNS connection label tests passed\n";
+            WSACleanup();
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--route-policy-retry-only") {
+            TestRoutePolicyRetry();
+            std::cout << "Route policy retry tests passed\n";
             WSACleanup();
             return 0;
         }
