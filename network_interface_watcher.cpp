@@ -192,8 +192,7 @@ public:
     }
 
     bool IsRunning() const noexcept {
-        std::lock_guard<std::mutex> lock(state_mutex_);
-        return running_;
+        return running_.load(std::memory_order_acquire);
     }
 
     SnapshotPtr GetSnapshot() const {
@@ -694,7 +693,7 @@ private:
     std::uint64_t snapshot_generation_ = 0;
     std::atomic<std::uint64_t> snapshot_version_{0};
     std::atomic<std::uint64_t> reverse_ndis_indices_{0};
-    bool running_ = false;
+    std::atomic<bool> running_{false};
     std::atomic<std::uint32_t> last_error_{ERROR_SUCCESS};
     static thread_local Impl* current_callback_owner_;
 };

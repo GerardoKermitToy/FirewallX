@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <functional>
+#include <thread>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -1116,6 +1117,9 @@ int main() {
         TestLifecycleAndCoalescing();
         TestMacros();
         TestMacroConstantsBuiltOnce();
+        TestMacroRuleCacheVersion();
+        TestMacroShutdownDuringCallback();
+        TestMacroFallbackDoesNotDelayUnconditionalVerdict();
         TestMacroPrefixIndex();
         TestMacroLargeIndex();
         TestMacroAddressFamilies();

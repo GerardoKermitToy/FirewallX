@@ -47,6 +47,212 @@ void TestMacroConstantsBuiltOnce() {
     }
 }
 
+void TestMacroRuleCacheVersion() {
+    for (bool notifications : {true, false}) {
+        ResetFixture();
+        auto source = SampleAdapters();
+        SetAdapters(source);
+        if (!notifications) {
+            std::lock_guard lock(fixtureMutex);
+            notificationError = ERROR_ACCESS_DENIED;
+        }
+        auto& watcher = net::SharedNetworkInterfaces();
+        {
+            RuleStore store;
+            Rule rule;
+            rule.scope = RuleScope::Global;
+            rule.conds = CondRemoteAddr;
+            AddrItem address;
+            address.macro = AddrMacro::DnsServers;
+            rule.remoteAddrs = {address};
+            rule.action = RuleAction::Block;
+            store.Add(rule);
+            Rule fallback = rule;
+            fallback.id = 0;
+            fallback.conds = CondNone;
+            fallback.action = RuleAction::Allow;
+            store.Add(fallback);
+            Check(store.macroConds() && !store.serviceConds() &&
+                  store.canCacheMatches() == notifications,
+                  "macro cache ignored notification health or service conditions");
+            MatchQuery query;
+            query.remoteAddr = Ip4(1, 1, 1, 1);
+            RuleAction action = RuleAction::Allow;
+            uint64_t matchedVersion = 0;
+            Check(store.MatchVerdict(query, action, matchedVersion) && action == RuleAction::Block,
+                  "macro cache fixture did not match its initial resolver");
+            auto version = store.version();
+            const auto reads = enumerationCalls.load();
+            for (size_t i = 0; i < 1000; ++i)
+                Check(store.version() == version, "stable macros invalidated the rule cache");
+            Check(enumerationCalls == reads, "stable macro cache checks enumerated adapters");
+            source.front().dns_servers = {Ip4(8, 8, 4, 4)};
+            SetAdapters(source);
+            if (notifications) {
+                // Обновление опубликовано, но callback RuleStore не нужен:
+                // version обязан заметить новое поколение синхронно.
+                Check(watcher.Refresh(), "cannot refresh the macro cache fixture");
+            } else {
+                macroTick += AddrMacros::kCacheTtlMs;
+                const auto before = enumerationCalls.load();
+                Check(store.version() == version && enumerationCalls == before,
+                      "macro version check performed fallback enumeration");
+                Check(store.MatchVerdict(query, action) && action == RuleAction::Allow,
+                      "direct macro matching did not recover the DNS snapshot");
+            }
+            Check(store.version() != version,
+                  "DNS change did not invalidate cached rule decisions");
+            version = store.version();
+            Check(store.MatchVerdict(query, action, matchedVersion) && action == RuleAction::Allow &&
+                  matchedVersion == version,
+                  "old resolver retained a cached matching macro rule");
+            query.remoteAddr = Ip4(8, 8, 4, 4);
+            Check(store.MatchVerdict(query, action, matchedVersion) && action == RuleAction::Block,
+                  "new resolver did not match after cache invalidation");
+            Check(watcher.Refresh() && store.version() == version,
+                  "identical macro values invalidated the rule cache");
+            // Локальное макроусловие использует то же поколение, не только DNS.
+            rule.conds = CondLocalAddr;
+            address.macro = AddrMacro::AllMyAddresses;
+            rule.localAddrs = {address};
+            Check(store.Update(rule), "cannot update the local macro cache fixture");
+            query.localAddr = Ip4(10, 23, 4, 5);
+            Check(store.MatchVerdict(query, action) && action == RuleAction::Block,
+                  "local macro fixture did not match its own address");
+            version = store.version();
+            source.front().unicast.front().address = Ip4(10, 23, 4, 6);
+            SetAdapters(source);
+            if (notifications) Check(watcher.Refresh(), "cannot refresh local macro values");
+            else {
+                macroTick += AddrMacros::kCacheTtlMs;
+                Check(store.MatchVerdict(query, action) && action == RuleAction::Allow,
+                      "direct macro matching did not recover its local address");
+            }
+            Check(store.version() != version && store.MatchVerdict(query, action) &&
+                  action == RuleAction::Allow,
+                  "local address change retained an obsolete macro result");
+        }
+        AddrMacros::Shutdown();
+    }
+}
+
+void TestMacroShutdownDuringCallback() {
+    ResetFixture();
+    auto source = SampleAdapters();
+    SetAdapters(source);
+    auto& watcher = net::SharedNetworkInterfaces();
+    HANDLE entered = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE release = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE stopped = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    Check(entered && release && stopped, "cannot create shutdown test events");
+    std::atomic<bool> restarted{false};
+    const auto gate = watcher.Subscribe([&](const auto&) {
+        SetEvent(entered);
+        WaitForSingleObject(release, INFINITE);
+        // Даже обычное разрешение макроса из callback не должно перезапустить
+        // watcher или ждать его lifecycle mutex во время Shutdown.
+        AddrMacros::Version();
+        restarted = watcher.IsRunning();
+    });
+    {
+        RuleStore store;
+        Rule rule;
+        rule.scope = RuleScope::Global;
+        rule.conds = CondRemoteAddr;
+        AddrItem address;
+        address.macro = AddrMacro::DnsServers;
+        rule.remoteAddrs = {address};
+        store.Add(rule);
+        AddrMacros::Version();
+        source.front().dns_servers = {Ip4(8, 8, 4, 4)};
+        SetAdapters(source);
+        NotifyAddress();
+        Check(WaitForSingleObject(entered, 3000) == WAIT_OBJECT_0,
+              "watcher did not enter the shutdown callback");
+        std::thread shutdown([&] {
+            AddrMacros::Shutdown();
+            SetEvent(stopped);
+        });
+        WaitUntil([&] { return !watcher.IsRunning(); });
+        const auto reads = enumerationCalls.load();
+        SetEvent(release);
+        if (WaitForSingleObject(stopped, 3000) != WAIT_OBJECT_0) {
+            std::cerr << "macro shutdown deadlocked with its watcher callback\n";
+            std::_Exit(1);
+        }
+        shutdown.join();
+        Check(!restarted && enumerationCalls == reads && registrations == 0,
+              "shutdown callback restarted the watcher or enumerated adapters");
+    }
+    watcher.Unsubscribe(gate);
+    CloseHandle(entered);
+    CloseHandle(release);
+    CloseHandle(stopped);
+    Check(watcher.Start(), "watcher cannot restart after macro shutdown");
+    AddrMacros::Shutdown();
+}
+
+void TestMacroFallbackDoesNotDelayUnconditionalVerdict() {
+    for (unsigned failure = 0; failure < 3; ++failure) {
+        ResetFixture();
+        SetAdapters(SampleAdapters());
+        if (failure == 0) {
+            std::lock_guard lock(fixtureMutex);
+            notificationError = ERROR_ACCESS_DENIED;
+        }
+        auto& watcher = net::SharedNetworkInterfaces();
+        {
+            RuleStore store;
+            Rule fast;
+            fast.scope = RuleScope::Global;
+            fast.conds = CondNone;
+            fast.action = RuleAction::Allow;
+            store.Add(fast);
+            Rule macro;
+            macro.scope = RuleScope::Global;
+            macro.conds = CondRemoteAddr;
+            AddrItem address;
+            address.macro = AddrMacro::DnsServers;
+            macro.remoteAddrs = {address};
+            macro.action = RuleAction::Block;
+            store.Add(macro);
+            AddrMacros::Version();
+            if (failure == 1) watcher.Stop();
+            if (failure == 2) {
+                {
+                    std::lock_guard lock(fixtureMutex);
+                    enumerationError = ERROR_GEN_FAILURE;
+                }
+                Check(!watcher.Refresh(), "cannot fail watcher enumeration");
+                std::lock_guard lock(fixtureMutex);
+                enumerationError = ERROR_SUCCESS;
+            }
+            macroTick += AddrMacros::kCacheTtlMs;
+            const auto reads = enumerationCalls.load();
+            const auto version = store.version();
+            Check(!store.canCacheMatches(), "unhealthy macro snapshot remained cacheable");
+            MatchQuery query;
+            query.remoteAddr = Ip4(8, 8, 4, 4);
+            RuleAction action = RuleAction::Drop;
+            for (unsigned i = 0; i < 100; ++i) {
+                Check(store.version() == version && store.MatchVerdict(query, action) &&
+                      action == RuleAction::Allow,
+                      "unconditional verdict changed during macro fallback");
+            }
+            Check(enumerationCalls == reads,
+                  "unconditional verdict or version check enumerated adapters");
+            auto source = SampleAdapters();
+            source.front().dns_servers = {query.remoteAddr};
+            SetAdapters(source);
+            Check(store.Remove(fast.id), "cannot remove the unconditional rule");
+            Check(store.MatchVerdict(query, action) && action == RuleAction::Block &&
+                  enumerationCalls > reads,
+                  "reaching a macro rule no longer recovers its fallback snapshot");
+        }
+        AddrMacros::Shutdown();
+    }
+}
+
 void TestMacroPrefixIndex() {
     const std::vector<MacroEntry> examples{
         {MacroIp(L"10.12.34.56"), 16}, {MacroIp(L"10.12.34.200"), -1},

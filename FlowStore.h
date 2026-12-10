@@ -556,10 +556,13 @@ private:
     void ProbeDeadProcesses(std::vector<DeadProcessProbe>& out) const;
     void PrepareProcessesLocked(const std::vector<DeadProcessProbe>& dead,
                                 ULONGLONG now);
+    static void ResetPeriodLocked(ConnectionRecord& connection);
     void ResetPeriodsLocked();
     void TakeDisplayLocked(DisplayView& out, ULONGLONG now,
                            ULONGLONG inactiveMs, bool showPassive,
                            bool includeConnections);
+    void TakeTrayDisplayLocked(DisplayView& out, ULONGLONG now,
+                               ULONGLONG inactiveMs, bool showPassive);
 
     bool ExpireConnectionLocked(ConnectionRecord& connection,
                                 ULONGLONG now, ULONGLONG inactiveMs,

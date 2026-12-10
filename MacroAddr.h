@@ -82,6 +82,8 @@ std::wstring ValuesText(AddrMacro m, size_t maxItems = 12);
 // использует снимок NetworkInterfaceWatcher; refresh = true перечитывает его
 // синхронно (подготовка правил до запуска транспорта).
 uint64_t Version(bool refresh = false);
+// Версия опубликованного снимка: не запускает watcher и не опрашивает адаптеры.
+uint64_t CachedVersion();
 void Invalidate();            // запросить объединяемое фоновое обновление
 void Shutdown();              // остановить watcher после остановки транспорта
 

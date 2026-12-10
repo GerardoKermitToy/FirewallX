@@ -419,16 +419,22 @@ void TestSocksOtherInterfaces() {
                   "SOCKS match hot path enumerated adapters or reapplied driver policies");
 
             auto version = store.version();
+            auto interfacesVersion = store.interfaceVersion();
             ethernet.unicast.push_back({query.remoteAddr, 32});
             SetAdapters({ethernet, tunnel});
             Check(watcher.Refresh() && store.version() != version,
                   "own-address change did not invalidate SOCKS cached verdicts");
+            Check(store.interfaceVersion() != interfacesVersion,
+                  "own-address change did not notify the UI to recheck SOCKS pending requests");
             check(false);
             version = store.version();
+            interfacesVersion = store.interfaceVersion();
             ethernet.unicast.pop_back();
             SetAdapters({ethernet, tunnel});
             Check(watcher.Refresh() && store.version() != version,
                   "removed own address did not invalidate SOCKS cached verdicts");
+            Check(store.interfaceVersion() != interfacesVersion,
+                  "removed own address did not notify the UI to recheck SOCKS pending requests");
             check(true);
             version = store.version();
             Check(watcher.Refresh() && store.version() == version,

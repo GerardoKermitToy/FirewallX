@@ -804,16 +804,22 @@ void RuleStore::RefreshInterfaces() const {
 
 void RuleStore::SyncInterfacesLocked() const {
     auto& watcher = net::SharedNetworkInterfaces();
+    // Проверка версии читает только опубликованный снимок. Восстановление
+    // после отказа уведомлений не должно задерживать посторонние вердикты.
     if (interfaceSnapshotVersion_.load(std::memory_order_relaxed) == watcher.SnapshotVersion()) [[likely]] return;
     const auto snapshot = watcher.GetSnapshot();
     if (!snapshot) return;
     bool changed = SyncAppInterfacesLocked(snapshot);
-    // SOCKS зависит также от MY_COMPUTER: смена собственных IP должна
-    // сбросить кеш решений даже при неизменных индексах туннеля.
-    if (!appSocksInterfaces_.empty()) {
-        const auto macroVersion = AddrMacros::Version();
-        changed |= socksMacroVersion_ != macroVersion;
-        socksMacroVersion_ = macroVersion;
+    // Макроусловия и SOCKS используют те же значения адресов. Новое поколение
+    // правил инвалидирует оба пользовательских кеша, но не кеш драйвера.
+    bool macrosChanged = false;
+    if (macrosUsed_.load(std::memory_order_relaxed) || !appSocksInterfaces_.empty()) {
+        const auto macroVersion = AddrMacros::CachedVersion();
+        macrosChanged = macroVersion_ != macroVersion;
+        macroVersion_ = macroVersion;
+        // Для SOCKS сохраняем также прежнее уведомление UI о смене локальных
+        // адресов: оно перепроверяет уже ожидающие решения, не только кеш.
+        if (!appSocksInterfaces_.empty()) changed |= macrosChanged;
     }
     for (auto& [hash, bucket] : appSocksInterfaces_) {
         (void)hash;
@@ -858,6 +864,7 @@ void RuleStore::SyncInterfacesLocked() const {
         changed = true;
     }
     if (!changed) {
+        if (macrosChanged) ++version_;
         interfaceSnapshotVersion_.store(snapshot->version, std::memory_order_release);
         return;
     }
@@ -1293,8 +1300,9 @@ void RuleStore::SyncProcessVersionLocked() const {
 }
 
 uint64_t RuleStore::version() const {
+    auto& watcher = net::SharedNetworkInterfaces();
     const bool interfacesChanged = interfaceSnapshotVersion_.load(std::memory_order_acquire) !=
-        net::SharedNetworkInterfaces().SnapshotVersion();
+        watcher.SnapshotVersion();
     if (interfacesChanged || (inheritanceUsed_.load(std::memory_order_relaxed) &&
         processVersion_.load(std::memory_order_relaxed) != processes_.version())) [[unlikely]] {
         std::lock_guard<std::mutex> lock(mtx_);
@@ -1439,8 +1447,8 @@ void RuleStore::RebuildIndexLocked() {
     const auto interfaceSnapshot = net::SharedNetworkInterfaces().GetSnapshot();
     std::unordered_map<std::wstring_view, uint32_t> interfaceFilterIndices;
     for (auto& group : interfaces_) { group.items = {}; group.rules = group.enabled = 0; }
-    servicesUsed_ = false;
-    macrosUsed_ = false;
+    bool servicesUsed = false;
+    bool macrosUsed = false;
     volatileConds_ = false;
 
     idxId_.reserve(rules_.size());
@@ -1484,10 +1492,10 @@ void RuleStore::RebuildIndexLocked() {
             idxId_.try_emplace(r.id, i);
             if (!r.enabled) continue;
 
-            if (r.conds & CondService) servicesUsed_ = true;
+            if (r.conds & CondService) servicesUsed = true;
             if (((r.conds & CondRemoteAddr) && ListHasMacro(r.remoteAddrs)) ||
                 ((r.conds & CondLocalAddr) && ListHasMacro(r.localAddrs)))
-                macrosUsed_ = true;
+                macrosUsed = true;
             if (r.hasVolatileConds()) volatileConds_ = true;
 
             Cand& c = idxCandidates_[candidate++];
@@ -1530,6 +1538,9 @@ void RuleStore::RebuildIndexLocked() {
         }
         first = last;
     }
+    servicesUsed_.store(servicesUsed, std::memory_order_release);
+    macrosUsed_.store(macrosUsed, std::memory_order_release);
+    if (macrosUsed) macroVersion_ = AddrMacros::CachedVersion();
     TrimHashTable(idxId_);
     TrimHashTable(idxApp_);
     TrimCapacity(interfaceFilters_);
@@ -1699,8 +1710,14 @@ bool RuleStore::volatileConds() const {
 }
 
 bool RuleStore::serviceConds() const {
-    std::lock_guard<std::mutex> lk(mtx_);
-    return servicesUsed_;
+    return servicesUsed_.load(std::memory_order_relaxed);
+}
+
+bool RuleStore::canCacheMatches() const {
+    if (servicesUsed_.load(std::memory_order_relaxed)) return false;
+    if (!macrosUsed_.load(std::memory_order_relaxed)) return true;
+    const auto& watcher = net::SharedNetworkInterfaces();
+    return watcher.IsRunning() && watcher.LastError() == ERROR_SUCCESS;
 }
 
 bool RuleStore::macroConds() const {

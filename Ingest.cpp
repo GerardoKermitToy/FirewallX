@@ -2171,7 +2171,7 @@ void Ingest::Attach(RuleStore* rules, HWND ui, IngestMode mode,
     verdicts_ = decltype(verdicts_){};
     verdictExpiry_.clear();
     rulesVersion_ = rules_ ? rules_->version() : 0;
-    shapeCacheOn_ = rules_ && !rules_->volatileConds();
+    shapeCacheOn_ = rules_ && rules_->canCacheMatches();
     inheritanceOn_ = source_ == TrafficSource::Host && rules_ && rules_->inheritanceConds();
     shapeCacheRules_ = rules_;
 }
@@ -2282,7 +2282,7 @@ void Ingest::BeginDriverSession(uint64_t session) {
             if (mode() != IngestMode::Service) rules_->SetAppInterfacesActive(true);
         }
         rulesVersion_ = rules_ ? rules_->version() : 0;
-        shapeCacheOn_ = rules_ && !rules_->volatileConds();
+        shapeCacheOn_ = rules_ && rules_->canCacheMatches();
         inheritanceOn_ = source_ == TrafficSource::Host && rules_ && rules_->inheritanceConds();
         shapeCacheRules_ = rules_;
     }
@@ -2599,20 +2599,21 @@ size_t Ingest::Fire(std::vector<Answer>& out) {
 // ---------------------------------------------------------------------------
 // Согласование с набором правил.
 //
-// version() обычно читает только атомики; родство также меняет версию. Пока версия та же,
-// кеш формы соединения действителен; при смене он сбрасывается целиком, и
-// тогда же (ОДИН раз, а не на событие) выясняется, допустимо ли кеширование
-// вообще: условия с изменчивым значением его запрещают.
+// version() обычно читает только атомики; родство и значения макроадресов также
+// меняют версию. При смене версии или пригодности кеш формы сбрасывается.
+// Сервисы и макроусловия при отказе watcher проверяются напрямую, без
+// принудительного опроса адаптеров из проверки версии.
 // ---------------------------------------------------------------------------
 bool Ingest::SyncRulesLocked() {
     if (!rules_) return false;
     const uint64_t ver = rules_->version();
-    if (ver == rulesVersion_) [[likely]] return shapeCacheOn_;
+    const bool cacheOn = rules_->canCacheMatches();
+    if (ver == rulesVersion_ && cacheOn == shapeCacheOn_) [[likely]] return cacheOn;
 
     verdicts_ = decltype(verdicts_){};
     verdictExpiry_.clear();
     rulesVersion_ = ver;
-    shapeCacheOn_ = !rules_->volatileConds();
+    shapeCacheOn_ = cacheOn;
     inheritanceOn_ = source_ == TrafficSource::Host && rules_->inheritanceConds();
     shapeCacheRules_ = rules_;
     return shapeCacheOn_;

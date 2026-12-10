@@ -361,6 +361,170 @@ struct StorageTestAccess {
                   << ", diagnostic=" << sizeof(FlowStore::ProcessConnectionRecord) << '\n';
     }
 
+    static void TestTrayGroupsAfterShrink() {
+        FlowStore store;
+        constexpr ULONGLONG now = 1000000;
+        for (DWORD pid = 0; pid < 64; ++pid) {
+            FlowStore::ConnectionRecord connection;
+            connection.key = StorageKey(pid);
+            connection.pid = pid;
+            connection.generation = pid + 1;
+            connection.state = MIB_TCP_STATE_ESTAB;
+            connection.systemBacked = true;
+            connection.lastActivity = now;
+            connection.ownerAmbiguous = true;
+            store.GroupLocked(pid).connections.emplace(pid + 1, std::move(connection));
+        }
+        FlowStore::DisplayView summary;
+        store.TakeTrayDisplayLocked(summary, now, FlowStore::kInactiveMs, true);
+        CheckStorage(summary.processes.size() == 64, "tray fixture lost visible groups");
+        std::vector<DWORD> removed;
+        for (DWORD pid = 0; pid < 64; ++pid) if (pid != 3) removed.push_back(pid);
+        store.RemoveProcessesLocked(removed);
+        store.TakeTrayDisplayLocked(summary, now + 1000, FlowStore::kInactiveMs, true);
+        CheckStorage(summary.processes.size() == 1 && summary.flowCount == 1 &&
+                     summary.processes[0].group == TrafficGroupKey::Host(3) &&
+                     summary.processes[0].connCount == 1 && summary.processes[0].ownerAmbiguous &&
+                     summary.processes[0].connections.empty(),
+                     "shrinking tray group capacity erased the filled summary");
+        auto& connection = store.processes_.at(3).connections.begin()->second;
+        connection.state = MIB_TCP_STATE_TIME_WAIT;
+        store.TakeTrayDisplayLocked(summary, now + 2000, FlowStore::kInactiveMs, true);
+        CheckStorage(summary.processes.empty() && !summary.processes.data() && summary.flowCount == 1,
+                     "invisible tray groups retained summary rows or lost live flows");
+        connection.state = MIB_TCP_STATE_ESTAB;
+        store.TakeTrayDisplayLocked(summary, now + 3000, FlowStore::kInactiveMs, true);
+        CheckStorage(summary.processes.size() == 1 && summary.processes[0].connCount == 1 &&
+                     summary.processes[0].group == TrafficGroupKey::Host(3),
+                     "a visible tray group did not return after an empty summary");
+    }
+
+    static void TestSocketIndexOwnership() {
+        for (bool tcp : {false, true})
+        for (uint16_t family : {uint16_t{AF_INET}, uint16_t{AF_INET6}}) {
+            FlowStore store;
+            FlowStore::SystemSnapshot snapshot;
+            const FlowKey key = StorageKey(1, tcp ? Proto::Tcp : Proto::Udp, family == AF_INET6);
+            auto* table = FlowStore::SocketTableFor(store.localSockets_, key.proto, family);
+            auto& valid = tcp ? (family == AF_INET ? snapshot.tcpV4Valid : snapshot.tcpV6Valid)
+                              : (family == AF_INET ? snapshot.udpV4Valid : snapshot.udpV6Valid);
+            valid = true;
+            auto& tcpRows = family == AF_INET ? snapshot.tcpV4 : snapshot.tcpV6;
+            auto& udpRows = family == AF_INET ? snapshot.udpV4 : snapshot.udpV6;
+            const auto rows = [&](std::initializer_list<DWORD> pids) {
+                tcpRows.clear();
+                udpRows.clear();
+                for (DWORD pid : pids) {
+                    if (tcp) {
+                        FlowStore::SystemTcpConnection row;
+                        row.key = key;
+                        row.pid = pid;
+                        row.state = MIB_TCP_STATE_LISTEN;
+                        tcpRows.push_back(row);
+                    } else {
+                        udpRows.push_back({key.local, key.lport, pid});
+                    }
+                }
+            };
+            rows({111, 222});
+            store.ReplaceSystemSnapshot(snapshot);
+            const auto endpoint = MakeIpEndpoint(key.local, key.lport);
+            CheckStorage(table->at(endpoint).pid == 0 && table->at(endpoint).ownerAmbiguous,
+                         "socket index chose one of two conflicting owners");
+            for (size_t pass = 0; pass < 300; ++pass) {
+                rows({111, 0, 111});
+                store.ReplaceSystemSnapshot(snapshot);
+                CheckStorage(table->at(endpoint).pid == 111 &&
+                             !table->at(endpoint).ownerAmbiguous &&
+                             store.ResolveLocalEndpoint(key.proto, key.local, key.lport) == 111,
+                             "socket refresh retained previous ambiguity");
+                rows({222});
+                store.ReplaceSystemSnapshot(snapshot);
+                CheckStorage(table->at(endpoint).pid == 222 &&
+                             !table->at(endpoint).ownerAmbiguous,
+                             "socket refresh retained an owner from the previous snapshot");
+            }
+            rows({});
+            valid = false;
+            store.ReplaceSystemSnapshot(snapshot);
+            CheckStorage(table->at(endpoint).pid == 222,
+                         "failed socket snapshot discarded the last complete index");
+            valid = true;
+            store.ReplaceSystemSnapshot(snapshot);
+            CheckStorage(table->empty(), "socket index retained a disappeared endpoint");
+        }
+    }
+
+    static void TestSocketIndexChurn() {
+        static_assert(sizeof(FlowStore::LocalSocketOwner) == 8);
+        for (bool tcp : {false, true})
+        for (uint16_t family : {uint16_t{AF_INET}, uint16_t{AF_INET6}}) {
+            FlowStore store;
+            FlowStore::SystemSnapshot snapshot;
+            auto& tcpRows = family == AF_INET ? snapshot.tcpV4 : snapshot.tcpV6;
+            auto& udpRows = family == AF_INET ? snapshot.udpV4 : snapshot.udpV6;
+            (tcp ? (family == AF_INET ? snapshot.tcpV4Valid : snapshot.tcpV6Valid)
+                 : (family == AF_INET ? snapshot.udpV4Valid : snapshot.udpV6Valid)) = true;
+            const auto proto = tcp ? Proto::Tcp : Proto::Udp;
+            const auto key = StorageKey(1, proto, family == AF_INET6);
+            auto* table = FlowStore::SocketTableFor(store.localSockets_, proto, family);
+            constexpr size_t count = 2048;
+            const auto fill = [&](size_t pass, size_t unchanged = 0, size_t size = 2048) {
+                tcpRows.clear();
+                udpRows.clear();
+                for (size_t i = 0; i < size; ++i) {
+                    const auto port = static_cast<uint16_t>(10000 + i +
+                        (i < unchanged ? 0 : (pass % 2) * 10000));
+                    if (tcp) {
+                        FlowStore::SystemTcpConnection row;
+                        row.key = key;
+                        row.key.lport = port;
+                        row.pid = 111;
+                        row.state = MIB_TCP_STATE_LISTEN;
+                        tcpRows.push_back(row);
+                    } else udpRows.push_back({key.local, port, 111});
+                }
+                if (tcp) {
+                    auto duplicate = tcpRows.front();
+                    duplicate.pid = 222;
+                    tcpRows.push_back(duplicate);
+                } else {
+                    auto duplicate = udpRows.front();
+                    duplicate.pid = 222;
+                    udpRows.push_back(duplicate);
+                }
+            };
+            fill(0);
+            store.ReplaceSystemSnapshot(snapshot);
+            const auto buckets = table->bucket_count();
+            for (size_t pass = 1; pass <= 8; ++pass) {
+                fill(pass);
+                store.ReplaceSystemSnapshot(snapshot);
+                CheckStorage(table->size() == count && table->bucket_count() == buckets,
+                             "disjoint socket generations expanded the bucket allocation");
+                for (const auto& item : *table) {
+                    const auto firstPort = static_cast<uint16_t>(10000 + (pass % 2) * 10000);
+                    CheckStorage(item.second.ownerAmbiguous == (item.first.port == firstPort) &&
+                                 item.second.pid == (item.first.port == firstPort ? 0u : 111u),
+                                 "rebuilt socket owner retained old PID or ambiguity");
+                }
+            }
+            fill(1, count * 3 / 4);
+            store.ReplaceSystemSnapshot(snapshot);
+            CheckStorage(table->size() == count && table->bucket_count() == buckets &&
+                         table->at(MakeIpEndpoint(key.local, 10001)).pid == 111,
+                         "mixed socket churn lost a surviving owner or expanded buckets");
+            fill(0, 0, count * 2);
+            store.ReplaceSystemSnapshot(snapshot);
+            CheckStorage(table->size() == count * 2,
+                         "socket rebuild lost rows when the snapshot grew");
+            fill(1, 0, 16);
+            store.ReplaceSystemSnapshot(snapshot);
+            CheckStorage(table->size() == 16 && table->bucket_count() < buckets / 8,
+                         "shrinking a churned socket index retained stale nodes or buckets");
+        }
+    }
+
     static void TestNdisStorage() {
         constexpr size_t count = 20000;
         for (bool display : {false, true}) {
@@ -868,6 +1032,9 @@ int main(int argc, char* argv[]) {
         TestCapacityStorage();
         TestTableBufferStorage();
         StorageTestAccess::TestFlowStore();
+        StorageTestAccess::TestSocketIndexOwnership();
+        StorageTestAccess::TestSocketIndexChurn();
+        StorageTestAccess::TestTrayGroupsAfterShrink();
         StorageTestAccess::TestNdisStorage();
         StorageTestAccess::TestMonitor();
         StorageTestAccess::TestInterfaceIdentity();

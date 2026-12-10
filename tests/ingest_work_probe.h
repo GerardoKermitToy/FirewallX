@@ -10,6 +10,7 @@ struct Counts {
     size_t tcpReads = 0;
     size_t dnsParses = 0;
     size_t processPathReads = 0;
+    size_t policyMatches = 0;
 };
 inline thread_local Counts counts;
 inline thread_local void (*beforePolicyMatch)() = nullptr;

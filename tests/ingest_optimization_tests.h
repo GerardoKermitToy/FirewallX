@@ -1,6 +1,7 @@
 #pragma once
 
 #include <span>
+#include "network_interface_watcher.h"
 
 namespace {
 namespace IngestOptimization {
@@ -114,6 +115,119 @@ void ImmediateBlocked() {
     ingest->EndDriverSession(session.End());
     captureSession = nullptr;
     flows.Reset();
+}
+
+template <class Fixed>
+void MacroShapeCache() {
+    for (const auto mode : {IngestMode::Desktop, IngestMode::Service}) {
+        DriverVerdictSession session;
+        captureSession = &session;
+        sentVerdicts.clear();
+        RuleStore rules;
+        Rule rule;
+        rule.scope = RuleScope::Global;
+        rule.conds = CondRemoteAddr;
+        AddrItem address;
+        address.macro = AddrMacro::MyComputer;
+        rule.remoteAddrs = {address};
+        rule.action = RuleAction::Block;
+        rules.Add(rule);
+        auto ingest = IngestTestAccess::Create();
+        ingest->Attach(&rules, nullptr, mode, FirewallPolicy::Block);
+        ingest->BeginDriverSession(session.Begin());
+        auto event = Event<Fixed>(22);
+        const auto loopback = Ip(sizeof(event.remote_ip) == 4 ? L"127.0.0.1" : L"::1");
+        std::copy_n(loopback.b, sizeof(event.remote_ip), event.remote_ip);
+        uint64_t id = 0;
+        for (const auto action : {RuleAction::Block, RuleAction::Allow, RuleAction::Drop}) {
+            rule.action = action;
+            Check(rules.Update(rule), "cannot update the cached macro action");
+            for (size_t repeat = 0; repeat < 3; ++repeat) {
+                event.external_connection_id = ++id;
+                IngestWorkProbe::beforePolicyMatch = [] { ++IngestWorkProbe::counts.policyMatches; };
+                IngestWorkProbe::counts = {};
+                Receive(*ingest, event, Packet(event, 0x010));
+                const bool matched = IngestWorkProbe::counts.policyMatches != 0;
+                IngestWorkProbe::beforePolicyMatch = nullptr;
+                Check(sentVerdicts.size() == id &&
+                      sentVerdicts.back().second == ExpectedPersistentVerdict(action) &&
+                      IngestTestAccess::HasCurrentShapeCache(*ingest),
+                      "macro rules did not cache their current matching verdict");
+                Check(matched == (repeat == 0),
+                      "macro cache repeated a matcher pass or reused an obsolete action");
+            }
+        }
+        rule.conds = CondService;
+        rule.services = {{L"MissingCacheTestService", L""}};
+        Check(rules.Update(rule), "cannot switch the cache fixture to a service condition");
+        event.external_connection_id = ++id;
+        Receive(*ingest, event, Packet(event, 0x010));
+        Check(!IngestTestAccess::HasCurrentShapeCache(*ingest) &&
+              IngestTestAccess::NoCachedVerdicts(*ingest),
+              "service conditions incorrectly reused the macro shape cache");
+        Check(ingest->waiting() == 0 && ingest->calls() == ingest->answered(),
+              "macro cache optimization lost a driver verdict obligation");
+        ingest->EndDriverSession(session.End());
+        captureSession = nullptr;
+    }
+}
+
+template <class Fixed>
+void MacroCacheWatcherRecovery() {
+    DriverVerdictSession session;
+    captureSession = &session;
+    sentVerdicts.clear();
+    const auto clears = driverCacheClears;
+    RuleStore rules;
+    Rule fast;
+    fast.scope = RuleScope::Global;
+    fast.conds = CondNone;
+    fast.action = RuleAction::Allow;
+    rules.Add(fast);
+    Rule macro;
+    macro.scope = RuleScope::Global;
+    macro.conds = CondRemoteAddr;
+    AddrItem address;
+    address.macro = AddrMacro::MyComputer;
+    macro.remoteAddrs = {address};
+    macro.action = RuleAction::Block;
+    rules.Add(macro);
+    auto ingest = IngestTestAccess::Create();
+    ingest->Attach(&rules, nullptr, IngestMode::Service, FirewallPolicy::Block);
+    ingest->BeginDriverSession(session.Begin());
+    auto event = Event<Fixed>(22);
+    uint64_t id = 0;
+    const auto receive = [&] {
+        event.external_connection_id = ++id;
+        Receive(*ingest, event, Packet(event, 0x010));
+        Check(sentVerdicts.size() == id &&
+              sentVerdicts.back().second == pmkext::Verdict::PermanentAccept,
+              "macro watcher recovery changed the unconditional driver verdict");
+    };
+    receive();
+    Check(IngestTestAccess::HasCurrentShapeCache(*ingest), "healthy macro cache was not populated");
+    auto& watcher = net::SharedNetworkInterfaces();
+    watcher.Stop();
+    const auto version = rules.version();
+    for (unsigned repeat = 0; repeat < 3; ++repeat) {
+        receive();
+        Check(!watcher.IsRunning() && !rules.canCacheMatches() &&
+              IngestTestAccess::NoCachedVerdicts(*ingest),
+              "stopped watcher was restarted by an unrelated verdict or retained its cache");
+    }
+    Check(watcher.Start() && rules.version() == version,
+          "unchanged watcher recovery modified the rule generation");
+    receive();
+    Check(IngestTestAccess::HasCurrentShapeCache(*ingest),
+          "macro shape cache did not resume without a rule version change");
+    IngestWorkProbe::counts = {};
+    IngestWorkProbe::beforePolicyMatch = [] { ++IngestWorkProbe::counts.policyMatches; };
+    receive();
+    IngestWorkProbe::beforePolicyMatch = nullptr;
+    Check(IngestWorkProbe::counts.policyMatches == 0 && driverCacheClears == clears,
+          "recovered macro cache missed or cleared the driver cache");
+    ingest->EndDriverSession(session.End());
+    captureSession = nullptr;
 }
 
 template <class Fixed>
@@ -383,6 +497,10 @@ void TestIngestOptimizations() {
     IngestOptimization::HttpConnectionLabels<pmkext::ConnectionFixedV6>();
     flows.Enable(false);
     IngestTestAccess::TestPreparedShapeKey();
+    IngestOptimization::MacroShapeCache<pmkext::ConnectionFixedV4>();
+    IngestOptimization::MacroShapeCache<pmkext::ConnectionFixedV6>();
+    IngestOptimization::MacroCacheWatcherRecovery<pmkext::ConnectionFixedV4>();
+    IngestOptimization::MacroCacheWatcherRecovery<pmkext::ConnectionFixedV6>();
     IngestOptimization::TcpVerdicts<pmkext::ConnectionFixedV4>();
     IngestOptimization::TcpVerdicts<pmkext::ConnectionFixedV6>();
     IngestOptimization::PolicyPaths<pmkext::ConnectionFixedV4>();

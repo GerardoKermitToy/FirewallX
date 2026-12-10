@@ -1906,22 +1906,25 @@ void FlowStore::PrepareProcessesLocked(
     RemoveProcessesLocked(removePids);
 }
 
-void FlowStore::ResetPeriodsLocked() {
-    // Приращение относится к интервалу между двумя снимками. Накопительные
-    // значения и время последнего изменения остаются нетронутыми.
-    for (auto& process : processes_) {
-        for (auto& item : process.second.connections) {
-            ConnectionRecord& connection = item.second;
-            connection.systemPeriodSent = 0;
-            connection.systemPeriodRecv = 0;
-            connection.systemPeriod = TrafficPeriod{};
-            if (!connection.driver) continue;
-            DriverDetails& details = EnsureDriverDetails(connection);
-            details.periodSent = 0;
-            details.periodRecv = 0;
-            details.period = TrafficPeriod{};
-        }
+inline void FlowStore::ResetPeriodLocked(ConnectionRecord& connection) {
+    // Накопительные счётчики и время активности не зависят от видимости окна.
+    const DriverDetails* details = DriverDetailsOf(connection);
+    if (details && (details->periodSent || details->periodRecv || details->period.end)) {
+        DriverDetails& mutableDetails = EnsureDriverDetails(connection);
+        mutableDetails.periodSent = 0;
+        mutableDetails.periodRecv = 0;
+        mutableDetails.period = TrafficPeriod{};
     }
+    connection.systemPeriodSent = 0;
+    connection.systemPeriodRecv = 0;
+    connection.systemPeriod = TrafficPeriod{};
+}
+
+void FlowStore::ResetPeriodsLocked() {
+    // Приращение относится к интервалу между двумя снимками.
+    for (auto& process : processes_)
+        for (auto& item : process.second.connections)
+            ResetPeriodLocked(item.second);
 }
 
 void FlowStore::Take(View& out, ULONGLONG inactiveMs) {
@@ -1993,12 +1996,14 @@ void FlowStore::TakeDisplay(DisplayView& out, ULONGLONG inactiveMs,
     std::lock_guard<std::mutex> lock(mtx_);
     const ULONGLONG now = GetTickCount64();
     PrepareProcessesLocked(dead, now);
-    TakeDisplayLocked(out, now, inactiveMs, showPassive, includeConnections);
+    if (includeConnections) TakeDisplayLocked(out, now, inactiveMs, showPassive, true);
+    else TakeTrayDisplayLocked(out, now, inactiveMs, showPassive);
 }
 
 void FlowStore::TakeDisplayLocked(DisplayView& out, ULONGLONG now,
                                   ULONGLONG inactiveMs, bool showPassive,
                                   bool includeConnections) {
+
     idleHiddenUdp_ = 0;
     out.flowCount = 0;
     out.hiddenCount = 0;
@@ -2137,6 +2142,64 @@ void FlowStore::TakeDisplayLocked(DisplayView& out, ULONGLONG now,
                 connectionBegin, connectionIndex - connectionBegin);
         }
     }
+    ExpireOwnerIndexesLocked(now, inactiveMs);
+    out.removedConnections = removedSinceTake_;
+    removedSinceTake_ = 0;
+    lastTakeAt_ = now;
+}
+
+void FlowStore::TakeTrayDisplayLocked(DisplayView& out, ULONGLONG now,
+                                      ULONGLONG inactiveMs, bool showPassive) {
+    idleHiddenUdp_ = 0;
+    out.flowCount = 0;
+    out.hiddenCount = 0;
+    out.driverOnlyFlows = 0;
+    out.processes.truncate(0);
+    out.connections.reset();
+    // Компактный проход отделён от полного: его ветви и сброс интервалов
+    // не меняют код горячего цикла заполнения строк открытого окна.
+    for (auto processItem = processes_.begin(); processItem != processes_.end();) {
+        ProcessConnections& process = processItem->second;
+        size_t visible = 0;
+        bool ownerAmbiguous = false;
+        for (auto it = process.connections.begin(); it != process.connections.end();) {
+            ConnectionRecord& stored = it->second;
+            if (ExpireConnectionLocked(stored, now, inactiveMs,
+                                       process.removeAfter != 0)) [[unlikely]] {
+                it = process.connections.erase(it);
+                continue;
+            }
+            ++it;
+            ++out.flowCount;
+            if (stored.driverBacked && !stored.systemBacked) ++out.driverOnlyFlows;
+            if (stored.idleHidden) {
+                ++idleHiddenUdp_;
+            } else if (IsDisplayState(stored)) {
+                const bool passive = DisplayTrafficOf(process, stored, lastTakeAt_, now).passive;
+                if (passive) ++out.hiddenCount;
+                if (showPassive || !passive) {
+                    ++visible;
+                    ownerAmbiguous |= stored.ownerAmbiguous;
+                }
+            }
+            // Пассивность вычислена до сброса; накопительные байты не меняются.
+            ResetPeriodLocked(stored);
+        }
+        if (visible) {
+            out.processes.append(DisplayProcess{
+                processItem->first, process.removeAfter, 0.0,
+                visible, ownerAmbiguous, {}});
+        }
+        if (process.connections.empty() && !process.removeAfter) {
+            processItem = processes_.erase(processItem);
+        } else {
+            TrimHashTable(process.connections);
+            ++processItem;
+        }
+    }
+    TrimHashTable(processes_);
+    TrimHashTable(ndisConnections_);
+    out.processes.reset(out.processes.size());
     ExpireOwnerIndexesLocked(now, inactiveMs);
     out.removedConnections = removedSinceTake_;
     removedSinceTake_ = 0;

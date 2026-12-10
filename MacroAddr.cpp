@@ -114,6 +114,7 @@ struct State {
     Snapshot snapshot;
     ULONGLONG attemptTick = 0;
     bool attempted = false;
+    bool stopping = false;
     net::NetworkInterfaceWatcher& watcher = net::SharedNetworkInterfaces();
 };
 
@@ -297,11 +298,12 @@ void BuildFromInterfaces(Snapshot& s, const net::NetworkInterfaceWatcher::Snapsh
     }
 }
 
-const Snapshot& Current(State& state, bool refresh) { // вызывается под state.mutex
+const Snapshot& Current(State& state, bool refresh, bool recover = true) { // вызывается под state.mutex
     const ULONGLONG now = GetTickCount64();
-    // На горячем пути читается только снимок. Проверка здоровья watcher тоже
-    // ограничена TTL, но при исправном наблюдении не вызывает системного опроса.
-    if (!state.attempted || refresh || now - state.attemptTick >= AddrMacros::kCacheTtlMs) {
+    // Внешним кешам нужна только версия уже опубликованных значений. Аварийное
+    // восстановление остаётся у разрешения макроса, когда matcher дошёл до него.
+    if (recover && !state.stopping &&
+        (!state.attempted || refresh || now - state.attemptTick >= AddrMacros::kCacheTtlMs)) {
         const bool running = state.watcher.IsRunning();
         if (!state.attempted || refresh || !running || state.watcher.LastError() != ERROR_SUCCESS) {
             if (running) {
@@ -442,6 +444,12 @@ uint64_t Version(bool refresh) {
     return Current(state, refresh).version;
 }
 
+uint64_t CachedVersion() {
+    State& state = Cache();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    return Current(state, false, false).version;
+}
+
 void Invalidate() {
     State& state = Cache();
     std::lock_guard<std::mutex> lock(state.mutex);
@@ -451,9 +459,16 @@ void Invalidate() {
 
 void Shutdown() {
     State& state = Cache();
-    std::lock_guard<std::mutex> lock(state.mutex);
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        state.stopping = true;
+    }
+    // Callback RuleStore может читать макроадреса. Не удерживаем его mutex
+    // при join и не разрешаем Current заново запускать останавливаемый watcher.
     state.watcher.Stop();
+    std::lock_guard<std::mutex> lock(state.mutex);
     state.attempted = false;
+    state.stopping = false;
 }
 
 } // namespace AddrMacros

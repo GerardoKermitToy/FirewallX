@@ -146,10 +146,8 @@ void AppendPart(std::wstring& text, const std::wstring& part,
 
 template <class T>
 void ResizeSystemRows(std::vector<T>& rows, size_t count) {
-    if (rows.capacity() != count)
-        rows = std::vector<T>(count);
-    else
-        rows.resize(count);
+    rows.resize(count);
+    TrimCapacity(rows);
 }
 
 std::wstring FlowFacts(const ConnItem& connection, ULONGLONG now) {
@@ -645,8 +643,8 @@ void Monitor::PruneCaches(bool cacheRuleMatches) {
 }
 
 void Monitor::BuildSnapshot(Snapshot& out, bool buildDisplay) {
-    // Snapshot возвращается worker-у после O(1)-обмена с UI. Массивы имеют
-    // точный текущий размер, без запаса ёмкости и отдельных массивов на процесс.
+    // Snapshot возвращается worker-у после O(1)-обмена с UI. Логический размер
+    // массивов точный; небольшие колебания числа строк переиспользуют ёмкость.
     out.displayReady = buildDisplay;
     out.connCount = 0;
     out.hiddenCount = 0;
@@ -674,13 +672,13 @@ void Monitor::BuildSnapshot(Snapshot& out, bool buildDisplay) {
     out.driverOnlyFlows = view_.driverOnlyFlows;
     out.closedDropped = view_.removedConnections;
 
-    // Volatile-условия всё равно требуют нового matcher-прохода. В этом режиме
-    // не держим пустой RuleCacheEntry для десятков тысяч соединений.
+    // Макроадреса входят в поколение RuleStore. При отказе наблюдения
+    // сохраняем прямое сопоставление с прежним аварийным TTL макроадресов.
     // Один снимок использует одну политику; крайние режимы не приписывают
     // соединению действие правила, которое Ingest намеренно обошёл.
     const FirewallPolicy currentPolicy = policy_.load(std::memory_order_relaxed);
     const bool useRules = buildDisplay && FirewallPolicies::UsesRules(currentPolicy);
-    const bool cacheRuleMatches = useRules && rules_ && !rules_->volatileConds();
+    const bool cacheRuleMatches = useRules && rules_ && rules_->canCacheMatches();
     const uint64_t rulesVersion = useRules && rules_ ? rules_->version() : 0;
 
     out.procs.reset(view_.processes.size());

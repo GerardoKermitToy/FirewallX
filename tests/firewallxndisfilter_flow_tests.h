@@ -12,8 +12,10 @@ struct StorageTestAccess {
                               bool includeConnections = true) {
         FlowStore& store = FlowStore::Instance();
         std::lock_guard<std::mutex> lock(store.mtx_);
-        store.TakeDisplayLocked(out, now, FlowStore::kInactiveMs,
-                                showPassive, includeConnections);
+        if (includeConnections)
+            store.TakeDisplayLocked(out, now, FlowStore::kInactiveMs, showPassive, true);
+        else
+            store.TakeTrayDisplayLocked(out, now, FlowStore::kInactiveMs, showPassive);
     }
     static void SetLastTakeAt(ULONGLONG tick) {
         FlowStore& store = FlowStore::Instance();

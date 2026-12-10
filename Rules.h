@@ -162,8 +162,8 @@ struct Rule {
 
     // Значение условия меняется без изменения самого правила: макро-адрес
     // разрешается по текущей конфигурации сети, а состав сервисов — по
-    // текущему состоянию диспетчера служб. Решения по таким правилам
-    // кешировать нельзя (см. RuleStore::volatileConds).
+    // текущему состоянию диспетчера служб. При кешировании нужно учитывать
+    // внешние значения; для макроадресов это делает RuleStore::version.
     bool hasVolatileConds() const;
     // Только включённые адресные условия требуют соответствующую базу GeoIP.
     bool GeoIpUnavailable(uint32_t addressConds = CondRemoteAddr | CondLocalAddr) const;
@@ -463,18 +463,20 @@ public:
                       std::shared_ptr<const std::wstring>* unmatchedInterfaceName = nullptr,
                       bool* preferredInterfaceBlocked = nullptr) const;
 
-    // Среди ВКЛЮЧЁННЫХ правил есть условие, значение которого меняется без
-    // изменения самого правила: макро-адрес (конфигурация сети) либо сервис
-    // (состояние диспетчера служб). Пока это так, кешировать решения по форме
-    // соединения нельзя — см. Ingest.
+    // Среди включённых правил есть макроадреса либо сервисные условия.
+    // RuleStore::version учитывает также родство и значения макроадресов.
+    // Сервисные условия по-прежнему запрещают кеширование по форме соединения.
     bool volatileConds() const;
     // Нужен оконному потоку, чтобы перепроверять pending-группы при изменении
     // состава сервисов без искусственной правки набора правил.
     bool serviceConds() const;
     // Нужен UI для периодической сверки версии значений макро-адресов.
     bool macroConds() const;
+    // При отказе наблюдения макроусловия проверяются напрямую с прежним TTL.
+    // Чтение пригодности кеша не берёт замки и не опрашивает адаптеры.
+    bool canCacheMatches() const;
 
-    // Внешние кеши учитывают также изменения родства, когда оно влияет на правила.
+    // Внешние кеши учитывают также родство и изменения значений макроадресов.
     uint64_t version() const;
     bool inheritanceConds() const { return inheritanceUsed_.load(std::memory_order_relaxed); }
     RuleInheritance GetInheritance(std::wstring_view appPath) const;
@@ -649,7 +651,7 @@ private:
         InterfaceFilter filter;
     };
     mutable std::unordered_map<uint64_t, std::vector<AppSocksInterface>, PreparedHash64> appSocksInterfaces_;
-    mutable uint64_t socksMacroVersion_ = 0;
+    mutable uint64_t macroVersion_ = 0;
     SocksProxy::Runtime socksRuntime_;
     void LoadSocksLocked(std::vector<AppSocksSetting> settings);
     void StopUnusedSocksProxyLocked(const AppSocksSetting& setting) const;
@@ -687,8 +689,8 @@ private:
     std::span<const Cand>                                idxGlobal_;
     std::unordered_map<uint64_t, std::vector<AppBucket>, PreparedHash64> idxApp_;
     std::span<const Cand>                                idxPostApp_;
-    bool                                                  servicesUsed_ = false;
-    bool                                                  macrosUsed_ = false;
+    std::atomic<bool>                                     servicesUsed_{false};
+    std::atomic<bool>                                     macrosUsed_{false};
     bool                                                  volatileConds_ = false;
 
     std::unique_ptr<RuleDb> db_;

@@ -404,7 +404,7 @@ void RunDirect(bool service) {
                     g_ready.store(true, std::memory_order_release);
                     // Запрос статистики независим от таблиц Windows и основного драйвера.
                     HANDLE waits[]{ g_wake, thread, adapterAdded.Get(), localRequest.Get() };
-                    constexpr ULONGLONG kReconcileIntervalMs = 30000;
+                    constexpr ULONGLONG kReconcileIntervalMs = 5 * 60 * 1000;
                     auto nextReconcile = GetTickCount64() + kReconcileIntervalMs;
                     while (!g_stop.load()) {
                         const DWORD result = WaitForMultipleObjects(service ? 4 : 3, waits, FALSE, 1000);

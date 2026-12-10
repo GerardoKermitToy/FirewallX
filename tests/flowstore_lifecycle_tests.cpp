@@ -2463,6 +2463,8 @@ struct SnapshotElement {
     inline static size_t live = 0;
     std::shared_ptr<int> value;
     SnapshotElement() { ++live; }
+    SnapshotElement(const SnapshotElement& other) : value(other.value) { ++live; }
+    SnapshotElement(SnapshotElement&& other) noexcept : value(std::move(other.value)) { ++live; }
     ~SnapshotElement() { --live; }
 };
 
@@ -2480,12 +2482,40 @@ void TestSnapshotArrayLifetime() {
     Check(values.data() == data && !reference.expired() && SnapshotElement::live == 1024,
           "unchanged snapshot size reallocated or cleared the current array");
 
+    values.reset(1025);
+    data = values.data();
+    values[1024].value = std::make_shared<int>(9);
+    const std::weak_ptr<int> tail = values[1024].value;
+    values.reset(1024);
+    Check(values.data() == data && tail.expired() && !reference.expired() &&
+          SnapshotElement::live == 1024,
+          "small snapshot decrease reallocated or retained removed element ownership");
+    for (size_t pass = 0; pass < 100; ++pass) {
+        values.reset(1025);
+        Check(values.data() == data && values.size() == 1025 &&
+              SnapshotElement::live == 1025 && !values[1024].value,
+              "small snapshot growth reallocated or restored removed ownership");
+        values.reset(1024);
+        Check(values.data() == data && SnapshotElement::live == 1024,
+              "fluctuating snapshot size did not reuse its allocation");
+    }
+
+    values.truncate(3);
+    Check(values.size() == 3 && SnapshotElement::live == 3 &&
+          values.data() == data && !reference.expired(),
+          "truncating a filled snapshot reallocated its prefix");
     values.reset(3);
-    Check(values.size() == 3 && SnapshotElement::live == 3 && reference.expired(),
-          "smaller snapshot retained old elements or their nested ownership");
+    Check(values.size() == 3 && SnapshotElement::live == 3 &&
+          values.data() != data && !reference.expired(),
+          "smaller snapshot retained peak storage or lost its live prefix");
+    values[0].value.reset();
+    Check(reference.expired(), "snapshot shrink retained a second owner of the live prefix");
     Check(values.span().data() == values.data() && values.span().size() == 3,
           "snapshot array exposes an incorrect span");
     data = values.data();
+    values = std::move(values);
+    Check(values.data() == data && values.size() == 3 && SnapshotElement::live == 3,
+          "self-move discarded a live snapshot array");
     SnapshotArray<SnapshotElement> moved = std::move(values);
     Check(values.empty() && values.data() == nullptr && moved.data() == data,
           "moving a snapshot array left ownership or a nonempty moved-from array");
