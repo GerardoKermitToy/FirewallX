@@ -183,10 +183,14 @@ void ParseLine(std::string_view line, std::vector<AddrItem>& out) {
         position = left.end;
         IpAddr first, last;
         bool valid = left.complete && ParseLiteral(left.text, first);
-        // Обычные слова и метки вроде http: не поглощают следующий адрес.
-        const bool addressLike = left.bracketed || left.text.find('.') != std::string_view::npos ||
-            std::count(left.text.begin(), left.text.end(), ':') >= 2;
-        if (!valid && !addressLike) continue;
+        // Доменные подписи не поглощают следующий адрес после дефиса или /.
+        // Повреждённые числовые IPv4 и IPv6 остаются единым выражением.
+        const bool addressLike = valid || left.bracketed ||
+            (left.text.find('.') != std::string_view::npos &&
+             std::all_of(left.text.begin(), left.text.end(), [](char c) {
+                 return IsDigit(c) || c == '.' || c == '+';
+             })) || std::count(left.text.begin(), left.text.end(), ':') >= 2;
+        if (!addressLike) continue;
 
         unsigned modifiers = 0;
         bool range = false;
