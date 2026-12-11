@@ -335,8 +335,8 @@ private:
             ListView_InsertItem(lv, &it);
             ListView_SetItemText(lv, static_cast<int>(i), 1,
                 const_cast<LPWSTR>(std::to_wstring(p[i].num).c_str()));
-            ListView_SetItemText(lv, static_cast<int>(i), 2,
-                const_cast<LPWSTR>(p[i].name));
+            std::wstring description = ProtoDesc(p[i].num);
+            ListView_SetItemText(lv, static_cast<int>(i), 2, description.data());
         }
     }
 
@@ -552,7 +552,8 @@ protected:
             const int sel = Selected();
             if (sel < 0) return true;
             items.erase(items.begin() + sel);
-            editIndex_ = -1;
+            if (editIndex_ == sel) editIndex_ = -1;
+            else if (editIndex_ > sel) --editIndex_;
             Fill();
             if (!items.empty()) {
                 Select(sel < static_cast<int>(items.size())

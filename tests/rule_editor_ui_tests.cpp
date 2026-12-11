@@ -13,6 +13,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace {
 
@@ -379,6 +380,8 @@ struct ConditionDialogProbe {
     bool inputBelow;
     bool inspected = false;
     std::string error;
+    int editAddress = -1, deleteAddress = -1;
+    bool accept = false, keyboardDelete = false;
 
     void Fail(const char* text) {
         if (error.empty()) error = text;
@@ -398,6 +401,19 @@ struct ConditionDialogProbe {
             cancel.left != ok.right + m.gap())
             Fail("condition dialog footer buttons moved");
         HWND table = GetDlgItem(dialog, tableId);
+        if (tableId == 101) {
+            size_t count = 0;
+            const KnownProto* protocols = KnownProtos(count);
+            if (ListView_GetItemCount(table) != static_cast<int>(count))
+                Fail("known protocol list has the wrong row count");
+            for (size_t i = 0; i < count; ++i) {
+                wchar_t text[1024]{};
+                ListView_GetItemText(table, static_cast<int>(i), 2, text, static_cast<int>(std::size(text)));
+                const std::wstring expected = ProtoDesc(protocols[i].num);
+                if (expected.empty() || text != expected)
+                    Fail("protocol purpose does not show its localized description");
+            }
+        }
         const RECT list = Bounds(table, dialog);
         if (list.left != m.margin() + 1 || list.bottom >= ok.top)
             Fail("condition dialog list moved");
@@ -436,6 +452,19 @@ struct ConditionDialogProbe {
                 Fail("condition dialog hint is not a separate white field");
             ReleaseDC(hint, dc);
         }
+        if (editAddress >= 0) {
+            ListView_SetItemState(table, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+            ListView_SetItemState(table, editAddress, LVIS_SELECTED | LVIS_FOCUSED,
+                                  LVIS_SELECTED | LVIS_FOCUSED);
+            SendMessageW(dialog, WM_COMMAND, MAKEWPARAM(171, BN_CLICKED), 0);
+            SendMessageW(GetDlgItem(dialog, 164), IPM_SETADDRESS, 0, MAKEIPADDRESS(192, 0, 2, 42));
+            ListView_SetItemState(table, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+            ListView_SetItemState(table, deleteAddress, LVIS_SELECTED | LVIS_FOCUSED,
+                                  LVIS_SELECTED | LVIS_FOCUSED);
+            if (keyboardDelete) SendMessageW(table, WM_KEYDOWN, VK_DELETE, 0);
+            else SendMessageW(dialog, WM_COMMAND, MAKEWPARAM(172, BN_CLICKED), 0);
+            if (ListView_GetItemCount(table) != 2) Fail("address deletion did not remove one row");
+        }
     }
 
     static void CALLBACK Tick(HWND, UINT, UINT_PTR timer, DWORD) {
@@ -444,11 +473,11 @@ struct ConditionDialogProbe {
         KillTimer(nullptr, timer);
         active->inspected = true;
         active->Inspect(dialog);
-        PostMessageW(dialog, WM_COMMAND, IDCANCEL, 0);
+        PostMessageW(dialog, WM_COMMAND, active->accept ? IDOK : IDCANCEL, 0);
     }
 };
 
-void ConditionDialogs(UiLang language) {
+void ConditionDialogs(UiLang language, bool protocolOnly = false) {
     SetUiLang(language);
     const HINSTANCE inst = GetModuleHandleW(nullptr);
     const ConditionDialogProbe cases[] = {
@@ -459,7 +488,8 @@ void ConditionDialogs(UiLang language) {
         {560, 520, 240, 241, 242, 243, true},
         {660, 560, 282, 286, 287, 283, true}
     };
-    for (int i = 0; i < static_cast<int>(std::size(cases)); ++i) {
+    const int caseCount = protocolOnly ? 1 : static_cast<int>(std::size(cases));
+    for (int i = 0; i < caseCount; ++i) {
         ConditionDialogProbe probe = cases[i];
         ConditionDialogProbe::active = &probe;
         const UINT_PTR timer = SetTimer(nullptr, 0, 20, ConditionDialogProbe::Tick);
@@ -482,6 +512,42 @@ void ConditionDialogs(UiLang language) {
         Require(probe.inspected, "condition dialog probe was not called");
         if (!probe.error.empty())
             throw std::runtime_error("condition dialog " + std::to_string(i) + ": " + probe.error);
+    }
+}
+
+void AddressDeletion() {
+    SetUiLang(UiLang::English);
+    for (const auto& indices : {std::pair{0, 2}, std::pair{2, 0}, std::pair{1, 1}})
+    for (bool accept : {false, true})
+    for (bool keyboard : {false, true}) {
+        std::vector<AddrItem> addresses;
+        for (uint8_t last : {uint8_t{1}, uint8_t{2}, uint8_t{3}}) {
+            const uint8_t bytes[]{192, 0, 2, last};
+            addresses.push_back({IpAddr::Raw4(bytes), -1});
+        }
+        auto expected = addresses;
+        if (accept) {
+            const uint8_t bytes[]{192, 0, 2, 42};
+            expected[static_cast<size_t>(indices.first)].addr = IpAddr::Raw4(bytes);
+            expected.erase(expected.begin() + indices.second);
+        }
+        ConditionDialogProbe probe{556, 564, 169, 164, 173, 170, false};
+        probe.editAddress = indices.first;
+        probe.deleteAddress = indices.second;
+        probe.accept = accept;
+        probe.keyboardDelete = keyboard;
+        ConditionDialogProbe::active = &probe;
+        const UINT_PTR timer = SetTimer(nullptr, 0, 20, ConditionDialogProbe::Tick);
+        Require(timer != 0, "could not start pending address edit probe");
+        const bool accepted = RuleDialogs::ChooseAddresses(nullptr, GetModuleHandleW(nullptr), nullptr, addresses);
+        KillTimer(nullptr, timer);
+        ConditionDialogProbe::active = nullptr;
+        Require(probe.inspected && probe.error.empty(), probe.error.empty()
+            ? "pending address edit probe was not called" : probe.error.c_str());
+        Require(accepted == accept, "address editor returned the wrong result");
+        Require(addresses == expected, accept
+            ? "deleting an address lost or misapplied the pending edit"
+            : "cancelled address deletion changed the caller's list");
     }
 }
 
@@ -766,9 +832,11 @@ void TestRuleEditorLayout() {
         Editor(languages[i].lang, RuleScope::App, false);
         Editor(languages[i].lang, RuleScope::PostApp, false, true);
         List(languages[i].lang, false);
+        ConditionDialogs(languages[i].lang, true);
     }
     List(UiLang::English, false, true);
     RuleDeletion();
+    AddressDeletion();
     for (UiLang language : {UiLang::English, UiLang::Russian, UiLang::Arabic}) {
         ConditionDialogs(language);
         FullExplanation(language);

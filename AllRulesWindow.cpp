@@ -113,16 +113,17 @@ protected:
             if (sel < 0) return true;
             const AppEntry e = shown_[static_cast<size_t>(sel)];
             if (e.rules == 0 && (e.global || e.postapp || e.interfaceGroup)) return true;
-            // Здесь подтверждение остаётся: удаляются СРАЗУ ВСЕ правила
-            // приложения и прямо в хранилище — отменить это уже нельзя.
-            // Групп три: у постоянных групп пути нет, и подстановка e.path
-            // в вопрос о приложении дала бы пустую строку.
+            // Подтверждение остаётся: сразу удаляется вся группа правил
+            // прямо из хранилища, поэтому вопрос должен называть её тип.
             std::wstring q;
             if (e.global)
                 q = LoadStringResFmt(IDS_ALLRULES_DEL_GLOBAL_FMT,
                                      static_cast<unsigned>(e.rules));
             else if (e.postapp)
                 q = LoadStringResFmt(IDS_ALLRULES_DEL_POSTAPP_FMT,
+                                     static_cast<unsigned>(e.rules));
+            else if (e.interfaceGroup)
+                q = LoadStringResFmt(IDS_INTERFACE_DELETE_FMT, e.name.c_str(),
                                      static_cast<unsigned>(e.rules));
             else
                 q = LoadStringResFmt(IDS_ALLRULES_DEL_APP_FMT,
