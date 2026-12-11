@@ -877,42 +877,71 @@ void TestDuplicateInterfaceRuleLookup() {
                 values.push_back(std::move(extra));
             }
         }
-        SetAdapters(std::move(values));
+        SetAdapters(values);
         auto& watcher = net::SharedNetworkInterfaces();
         {
             RuleStore store;
-            Rule filter;
-            filter.scope = RuleScope::Global;
-            filter.conds = CondInterface;
-            filter.interfaceName = active.name;
-            filter.action = RuleAction::Block;
-            store.Add(filter);
-            MatchQuery query;
-            Rule found;
-            for (const uint32_t index : {8u, 17u}) {
-                query.interfaceIndex = index;
-                Check(store.Match(query, found) && found.id == filter.id,
-                      "duplicate-name interface filter changed its selected indices");
-            }
-            query.interfaceIndex = 18;
-            Check(!store.Match(query, found), "interface filter used the later IPv6 index");
+            const auto checkIndices = [&](const Rule& rule) {
+                MatchQuery query;
+                Rule found;
+                RuleAction action = RuleAction::Allow;
+                RuleMatchInfo info;
+                for (const uint32_t index : {values[1].number, values[1].ipv6_number}) {
+                    query.interfaceIndex = index;
+                    Check(store.Match(query, found) && found.id == rule.id &&
+                              store.MatchVerdict(query, action) && action == rule.action &&
+                              store.MatchInfo(query, info) && info.id == rule.id &&
+                              RuleStore::MatchesRule(rule, query),
+                          "duplicate-name rule did not match both indices of the active adapter");
+                }
+                for (const uint32_t index : {inactive.number, inactive.ipv6_number}) {
+                    query.interfaceIndex = index;
+                    Check(!store.Match(query, found) && !store.MatchVerdict(query, action) &&
+                              !store.MatchInfo(query, info),
+                          "duplicate-name rule matched an inactive adapter index");
+                    if (rule.scope != RuleScope::Interface)
+                        Check(!RuleStore::MatchesRule(rule, query) &&
+                                  !RuleStore::MatchesRuleConditions(rule, query),
+                              "direct interface filter matched an inactive duplicate");
+                }
+            };
+            for (const auto scope : {RuleScope::Global, RuleScope::Interface}) {
+                store.Clear();
+                Rule rule;
+                rule.scope = scope;
+                if (scope == RuleScope::Interface) {
+                    rule.appPath = active.name;
+                    rule.conds = CondNone;
+                } else {
+                    rule.interfaceName = active.name;
+                    rule.conds = CondInterface;
+                }
+                rule.action = RuleAction::Block;
+                store.Add(rule);
+                checkIndices(rule);
 
-            store.Clear();
-            Rule group;
-            group.scope = RuleScope::Interface;
-            group.appPath = active.name;
-            group.conds = CondNone;
-            group.action = RuleAction::Block;
-            store.Add(group);
-            Check(watcher.Refresh(), "cannot refresh duplicate-name interfaces");
-            (void)store.Interfaces();
-            for (const uint32_t index : {8u, 17u}) {
-                query.interfaceIndex = index;
-                Check(store.Match(query, found) && found.id == group.id,
-                      "duplicate-name interface group changed its selected indices");
+                // Повторный снимок не должен подменять IPv6-индекс активного
+                // адаптера индексом первого одноимённого неактивного.
+                const auto stable = store.version();
+                Check(watcher.Refresh(), "cannot refresh duplicate-name interfaces");
+                checkIndices(rule);
+                Check(store.version() == stable,
+                      "identical duplicate-name snapshot invalidated rule caches");
+
+                // Основной индекс прежний: смена только IPv6 должна обновить
+                // индекс сопоставления и инвалидировать кеш вердиктов.
+                const auto previous = store.version();
+                const auto oldIpv6 = values[1].ipv6_number;
+                values[1].ipv6_number += 10;
+                SetAdapters(values);
+                Check(watcher.Refresh(), "cannot renumber the active duplicate IPv6 index");
+                checkIndices(rule);
+                MatchQuery obsolete;
+                obsolete.interfaceIndex = oldIpv6;
+                Rule found;
+                Check(!store.Match(obsolete, found) && store.version() != previous,
+                      "duplicate-name rule retained an obsolete IPv6 index or cache version");
             }
-            query.interfaceIndex = 18;
-            Check(!store.Match(query, found), "interface group used the later IPv6 index");
         }
         watcher.Stop();
     }

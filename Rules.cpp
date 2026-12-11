@@ -832,7 +832,7 @@ void RuleStore::SyncInterfacesLocked() const {
     for (auto& group : interfaces_) {
         const auto match = snapshot->FindByName(group.name);
         const uint32_t index = match.active ? match.active->number : 0;
-        const uint32_t ipv6 = match.active ? match.first->ipv6_number : 0;
+        const uint32_t ipv6 = match.active ? match.active->ipv6_number : 0;
         changed |= group.index != index || group.ipv6Index != ipv6;
         group.index = index;
         group.ipv6Index = ipv6;
@@ -859,7 +859,7 @@ void RuleStore::SyncInterfacesLocked() const {
         InterfaceGroup group;
         group.name = entry.name;
         group.index = active->number;
-        group.ipv6Index = entry.ipv6_number;
+        group.ipv6Index = active->ipv6_number;
         interfaces_.push_back(std::move(group));
         changed = true;
     }
@@ -891,7 +891,7 @@ RuleStore::InterfaceFilter RuleStore::ResolveInterfaceFilter(
         const auto match = snapshot->FindByName(name);
         if (match.active) {
             filter.index = match.active->number;
-            filter.ipv6Index = match.first->ipv6_number;
+            filter.ipv6Index = match.active->ipv6_number;
         }
     } else {
         filter.index = net::SharedNetworkInterfaces().GetInterfaceNumberByName(name).value_or(0);
@@ -1476,7 +1476,7 @@ void RuleStore::RebuildIndexLocked() {
                     const auto match = snapshot->FindByName(name);
                     if (match.active) {
                         group.index = match.active->number;
-                        group.ipv6Index = match.first->ipv6_number;
+                        group.ipv6Index = match.active->ipv6_number;
                     }
                 } else {
                     group.index = watcher.GetInterfaceNumberByName(name).value_or(0);
