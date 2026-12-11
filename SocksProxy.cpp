@@ -140,7 +140,8 @@ bool EndpointParts(const std::wstring& endpoint, std::string& host, unsigned& po
     }
     if (!port) return false;
     host = WideToUtf8(std::wstring(address));
-    return !host.empty();
+    // wintun обрезает хост до 100 байт UTF-8: более длинные адреса могут совпасть.
+    return !host.empty() && host.size() <= 100;
 }
 
 DWORD ReadAddresses(const std::wstring& name, bool ipv6, Addresses& addresses) {
@@ -216,7 +217,6 @@ bool InterfaceName(const AppSocksSetting& setting, std::wstring& name) {
     name.clear();
     // wintun приводит ASCII адреса к нижнему регистру и заменяет небезопасные байты UTF-8.
     for (unsigned char c : host) {
-        if (name.size() == 100) break;
         if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c - 'A' + 'a');
         const bool safe = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || c == '-';
         name.push_back(safe ? static_cast<wchar_t>(c) : L'_');

@@ -72,8 +72,18 @@ void TestNamesAndArguments() {
           "hostname alias was not normalized like wintun");
     Check(plainName(L"socks5://[FE80::ABCD%12]:01080") && name == L"fe80__abcd_12_1080",
           "IPv6 hexadecimal case changed the named event");
-    Check(plainName(std::wstring(150, L'a') + L":1080") && name == std::wstring(100, L'a') + L"_1080",
-          "long aliases are not truncated like wintun");
+    for (const auto* prefix : {L"", L"socks5://"}) {
+        Check(plainName(prefix + std::wstring(100, L'a') + L":65535") &&
+              name == std::wstring(100, L'a') + L"_65535",
+              "maximum host length was rejected or included the scheme and port");
+        Check(!plainName(prefix + std::wstring(101, L'a') + L":1080"),
+              "host longer than the tunnel name limit was accepted");
+        Check(plainName(prefix + std::wstring(50, L'я') + L":1080") &&
+              name == std::wstring(100, L'_') + L"_1080",
+              "maximum UTF-8 host length was rejected");
+        Check(!plainName(prefix + std::wstring(51, L'я') + L":1080"),
+              "host length was measured in UTF-16 units instead of UTF-8 bytes");
+    }
     Check(plainName(L"я.example:1080") && name == L"___example_1080",
           "alias sanitation did not operate on UTF-8 bytes");
     for (const auto* endpoint : {L"", L"host", L"host:0", L"host:65536", L"host:-1", L"host:12x",
@@ -146,9 +156,10 @@ void TestCredentialNames() {
         setting.endpoint = L"127.0.0.1:1234";
         Check(SocksProxy::Valid(setting) && SocksProxy::InterfaceName(setting, name) && name == L"127_0_0_1_1234" + suffix,
               "full SOCKS credential lengths were not included in the alias");
-        setting.endpoint = std::wstring(150, L'a') + L":65535";
-        Check(SocksProxy::InterfaceName(setting, name) && name == std::wstring(100, L'a') + L"_65535" + suffix,
-              "host truncation removed the port or identity suffix");
+        setting.endpoint = std::wstring(100, L'a') + L":65535";
+        Check(SocksProxy::Valid(setting) && SocksProxy::InterfaceName(setting, name) &&
+              name == std::wstring(100, L'a') + L"_65535" + suffix,
+              "maximum host length removed the port or identity suffix");
         setting.endpoint = L"socks5://[fe80::1%12]:01080";
         Check(SocksProxy::InterfaceName(setting, name) && name == L"fe80__1_12_1080" + suffix,
               "IPv6 transport did not include the identity suffix");
@@ -198,6 +209,41 @@ void TestReadiness() {
     addressError = ERROR_ADDRESS_NOT_ASSOCIATED;
     Check(SocksProxy::Prepare(Setting(), nullptr, addresses) == ERROR_ADDRESS_NOT_ASSOCIATED,
           "missing interface addresses were hidden");
+}
+
+void TestEndpointLengthIsolation() {
+    for (bool authenticated : {false, true}) for (bool ipv6 : {false, true}) {
+        Hooks hooks;
+        auto setting = Setting();
+        const auto hostLength = setting.endpoint.find(L':');
+        setting.endpoint.insert(hostLength, 100 - hostLength, L'a');
+        setting.ipv6 = ipv6;
+        if (authenticated) {
+            setting.username = L"user";
+            setting.password = L"password";
+        }
+        HANDLE ready = CreateEventW(nullptr, TRUE, TRUE, EventName(setting).c_str());
+        HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, EventName(setting, true).c_str());
+        Check(ready && stop, "cannot create maximum-length tunnel fixtures");
+        for (const auto* prefix : {L"", L"socks5://"}) {
+            auto longer = setting;
+            longer.appPath += L".second.exe";
+            longer.endpoint.insert(100, 1, L'b');
+            longer.endpoint.insert(0, prefix);
+            SocksProxy::Addresses addresses;
+            addresses.v4 = {1, 2, 3, 4};
+            Check(!SocksProxy::Valid(longer) &&
+                  SocksProxy::Prepare(longer, nullptr, addresses) == ERROR_INVALID_PARAMETER &&
+                  launches == 0 && reads == 0 && addresses.v4 == std::array<uint8_t, 4>{1, 2, 3, 4},
+                  "oversized endpoint reused the truncated tunnel or changed source addresses");
+            SocksProxy::Stop(longer);
+            Check(WaitForSingleObject(ready, 0) == WAIT_OBJECT_0 &&
+                  WaitForSingleObject(stop, 0) == WAIT_TIMEOUT,
+                  "oversized endpoint changed another tunnel's readiness or stopped it");
+        }
+        CloseHandle(stop);
+        CloseHandle(ready);
+    }
 }
 
 void TestReadinessTimeout() {
@@ -979,6 +1025,7 @@ void Run() {
     TestNamesAndArguments();
     TestCredentialNames();
     TestReadiness();
+    TestEndpointLengthIsolation();
     TestReadinessTimeout();
     TestCaseInsensitiveTunnel();
     TestCredentialIsolation();
