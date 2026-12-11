@@ -2065,6 +2065,7 @@ bool RuleStore::GetInfo(uint64_t id, RuleMatchInfo& out) const {
     const Rule* rule = FindByIdLocked(id);
     if (!rule) return false;
     out.id = rule->id;
+    out.preferredInterfaceReason = 0;
     out.name = rule->name;
     out.scope = rule->scope;
     out.action = rule->action;
@@ -2572,12 +2573,13 @@ RuleStore::FindAppLocked(const MatchQuery& q) const {
 // Индексы сохраняют приоритет внутри группы: они строятся обходом
 // уже упорядоченного rules_.
 // ---------------------------------------------------------------------------
-const Rule* RuleStore::FindLocked(const MatchQuery& q, Hosted& hosted) const {
+const Rule* RuleStore::FindLocked(const MatchQuery& q, Hosted& hosted, bool useRules) const {
     switch (PreferredInterfaceBlockedLocked(q)) {
     case AppInterfaceBlock::Unavailable: return &unavailableInterfaceRule_;
     case AppInterfaceBlock::OtherInterface: return &otherInterfaceRule_;
     case AppInterfaceBlock::None: break;
     }
+    if (!useRules) return nullptr;
     const uint8_t proto = ProtoNumber(q.proto);
     const uint8_t dir   = static_cast<uint8_t>(q.dir);
     const bool dirKnown = q.dir != Dir::Unknown;
@@ -2662,16 +2664,18 @@ bool RuleStore::Match(const MatchQuery& q, Rule& out) const {
 }
 
 bool RuleStore::MatchInfo(const MatchQuery& q, RuleMatchInfo& out,
-                          bool includeName) const {
+                          bool includeName, bool useRules) const {
     std::lock_guard<std::mutex> lk(mtx_);
     SyncInterfacesLocked();
-    if (inheritanceUsed_.load(std::memory_order_relaxed)) SyncProcessVersionLocked();
+    if (useRules && inheritanceUsed_.load(std::memory_order_relaxed)) SyncProcessVersionLocked();
     Hosted hosted;
     hosted.pid = q.pid;
     hosted.process = q.process;
-    const Rule* r = FindLocked(q, hosted);
+    const Rule* r = FindLocked(q, hosted, useRules);
     if (!r) return false;
     out.id = r->id;
+    out.preferredInterfaceReason = r == &unavailableInterfaceRule_ ? IDS_APP_INTERFACE_UNAVAILABLE :
+        r == &otherInterfaceRule_ ? IDS_APP_INTERFACE_OTHER_BLOCKED : 0;
     if (includeName) out.name = r->name;
     else             out.name.clear();
     out.scope = r->scope;

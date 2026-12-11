@@ -47,6 +47,7 @@ inline constexpr bool TcpTransferDone(DWORD state) {
 
 struct ConnItem {
     uint32_t interfaceIndex = 0;
+    UINT preferredInterfaceReason = 0;
     std::shared_ptr<const std::wstring> interfaceName;
     FlowKey key;
     std::shared_ptr<const std::wstring> tlsDomainLabel;
@@ -207,6 +208,7 @@ private:
     // поэтому копировать в ключ весь FlowKey и PID не требуется.
     struct RuleCacheEntry {
         uint32_t interfaceIndex = 0;
+        UINT preferredInterfaceReason = 0;
         std::shared_ptr<const std::wstring> interfaceName;
         uint64_t seenTick = 0;
         uint64_t rulesVersion = 0;
@@ -219,6 +221,7 @@ private:
         int icmpCode = -1;
         std::optional<uint32_t> conditionFlags;
         bool ownerAmbiguous = false;
+        bool useRules = false;
         bool found = false;
     };
 

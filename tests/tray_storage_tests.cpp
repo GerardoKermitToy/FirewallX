@@ -684,6 +684,37 @@ struct AppStorageTestAccess {
         SetUiLang(language);
     }
 
+    static void TestPreferredInterfaceReason(App& app) {
+        const uint64_t process = ProcIdentity(GetCurrentProcessId(), false);
+        const bool expanded = app.IsProcessExpanded(process);
+        if (!expanded) app.expansionOverrides_.insert(process);
+        const auto snapshot = [&](UINT reason) {
+            Snapshot value = FullSnapshot({72});
+            ConnItem& connection = value.conns[0];
+            connection.preferredInterfaceReason = reason;
+            connection.ruleAction = static_cast<int>(RuleAction::Block);
+            connection.blockedAt = 1;
+            return value;
+        };
+        // Меняется только причина: остальные поля сигнатуры и поколение правил прежние.
+        for (UINT id : {IDS_APP_INTERFACE_UNAVAILABLE, IDS_APP_INTERFACE_OTHER_BLOCKED,
+                        IDS_APP_INTERFACE_UNAVAILABLE}) {
+            Apply(app, snapshot(id));
+            CheckTray(app.list_.rows().size() == 2 &&
+                      app.list_.rows()[1].col[ColReason] == LoadStringRes(id) +
+                          LoadStringRes(IDS_MON_SEPARATOR) + LoadStringRes(IDS_ACTION_BLOCK),
+                      "reason column cache lost or retained an old preferred-interface restriction");
+        }
+        Snapshot policy = snapshot(0);
+        policy.conns[0].byPolicy = true;
+        policy.conns[0].policy = FirewallPolicy::AllowAll;
+        Apply(app, std::move(policy));
+        CheckTray(app.list_.rows()[1].col[ColReason].find(
+                      FirewallPolicies::Name(FirewallPolicy::AllowAll)) != std::wstring::npos,
+                  "interface restriction leaked into a policy-based reason");
+        if (!expanded) app.expansionOverrides_.erase(process);
+    }
+
     static void CheckSelection(const App& app, const TreeList::RowKey& key) {
         const int selected = app.list_.Selected();
         CheckTray(selected >= 0 && selected < static_cast<int>(app.list_.rows().size()) &&
@@ -1215,6 +1246,7 @@ struct AppStorageTestAccess {
         app.ShowAtStartup(SW_SHOWNOACTIVATE, false);
         CheckTray(app.WindowShown(), "manual startup did not show the window");
         TestBlacklistReason(app);
+        TestPreferredInterfaceReason(app);
 
         // Фильтр, сортировка и ручное раскрытие должны пережить освобождение строк.
         app.filterText_ = L"192.0.2";

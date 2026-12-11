@@ -210,6 +210,7 @@ struct RuleMatchInfo {
     std::wstring name;
     RuleScope    scope = RuleScope::App;
     RuleAction   action = RuleAction::Allow;
+    UINT         preferredInterfaceReason = 0; // ресурс причины, не ID обычного правила
 
     bool isGlobal() const { return scope == RuleScope::Global; }
 };
@@ -441,8 +442,9 @@ public:
     // Для списка соединений: копирует только поля, которые действительно
     // отображаются, без строк и векторов условий полного Rule. Monitor передаёт
     // includeName=false и получает имя лениво лишь для раскрытой строки.
+    // useRules=false оставляет только ограничения интерфейса для крайних политик.
     bool MatchInfo(const MatchQuery& q, RuleMatchInfo& out,
-                   bool includeName = true) const;
+                   bool includeName = true, bool useRules = true) const;
 
     // ---------------------------------------------------------------------
     // Горячий путь вердиктов.
@@ -581,7 +583,7 @@ private:
     // Чтение по ID выполняется под мьютексом и включает выключенные правила.
     const Rule* FindByIdLocked(uint64_t id) const;
     // Единственная точка поиска: и Match, и MatchVerdict работают через неё.
-    const Rule* FindLocked(const MatchQuery& q, Hosted& hosted) const;
+    const Rule* FindLocked(const MatchQuery& q, Hosted& hosted, bool useRules = true) const;
     std::span<const Cand> FindAppLocked(const MatchQuery& q) const;
     void RebuildIndexLocked();
     void RefreshInterfaces() const;

@@ -235,8 +235,8 @@ std::wstring Monitor::ConnectionStatus(const ConnItem& connection,
     const bool ruleFound = connection.ruleId != 0;
     const bool blocked = connection.blockedAt != 0;
     const bool blacklistBlocked = connection.blacklistBlocked;
-    const bool hasReason = blacklistBlocked || ruleFound || connection.byPolicy ||
-                           connection.autoAllowedIcmp;
+    const bool hasReason = blacklistBlocked || connection.preferredInterfaceReason ||
+                           ruleFound || connection.byPolicy || connection.autoAllowedIcmp;
     std::wstring status;
 
     if (blacklistBlocked) {
@@ -250,6 +250,8 @@ std::wstring Monitor::ConnectionStatus(const ConnItem& connection,
             status += L" ";
             status.append(domain);
         }
+    } else if (connection.preferredInterfaceReason) {
+        status = StringResRef(connection.preferredInterfaceReason);
     } else if (ruleFound) {
         if (connection.ruleGlobal) status = strings.globalPrefix;
         status.append(ruleName);
@@ -674,12 +676,14 @@ void Monitor::BuildSnapshot(Snapshot& out, bool buildDisplay) {
 
     // Макроадреса входят в поколение RuleStore. При отказе наблюдения
     // сохраняем прямое сопоставление с прежним аварийным TTL макроадресов.
-    // Один снимок использует одну политику; крайние режимы не приписывают
-    // соединению действие правила, которое Ingest намеренно обошёл.
+    // Один снимок использует одну политику; крайние режимы проверяют только
+    // ограничения интерфейса, не приписывая соединению обойдённые правила.
     const FirewallPolicy currentPolicy = policy_.load(std::memory_order_relaxed);
     const bool useRules = buildDisplay && FirewallPolicies::UsesRules(currentPolicy);
-    const bool cacheRuleMatches = useRules && rules_ && rules_->canCacheMatches();
-    const uint64_t rulesVersion = useRules && rules_ ? rules_->version() : 0;
+    const bool matchConnections = buildDisplay && rules_ &&
+        (useRules || rules_->preferredInterfaceConds());
+    const bool cacheRuleMatches = matchConnections && rules_->canCacheMatches();
+    const uint64_t rulesVersion = matchConnections ? rules_->version() : 0;
 
     out.procs.reset(view_.processes.size());
     out.conns.reset(view_.connections.size());
@@ -763,7 +767,7 @@ void Monitor::BuildSnapshot(Snapshot& out, bool buildDisplay) {
                 connection.speed = display.bytesPerSecond();
             }
 
-            if (useRules && rules_) {
+            if (matchConnections) {
                 // При попадании в кеш условия сопоставления собирать не нужно.
                 const auto matchInfo = [&](RuleMatchInfo& info) {
                     const std::wstring_view appPath = node.pathInfo
@@ -782,11 +786,12 @@ void Monitor::BuildSnapshot(Snapshot& out, bool buildDisplay) {
                             query, node.pathInfo->folded,
                             node.pathInfo->foldedHash);
                     }
-                    return rules_->MatchInfo(query, info, false);
+                    return rules_->MatchInfo(query, info, false, useRules);
                 };
 
                 bool found = false;
                 uint64_t ruleId = 0;
+                UINT preferredInterfaceReason = 0;
                 RuleScope scope = RuleScope::App;
                 RuleAction action = RuleAction::Allow;
                 if (cacheRuleMatches && node.pathInfo) {
@@ -802,11 +807,13 @@ void Monitor::BuildSnapshot(Snapshot& out, bool buildDisplay) {
                         cached.icmpType == connection.icmp.type &&
                         cached.icmpCode == connection.icmp.code &&
                         cached.conditionFlags == connection.conditionFlags &&
-                        cached.ownerAmbiguous == connection.ownerAmbiguous;
+                        cached.ownerAmbiguous == connection.ownerAmbiguous &&
+                        cached.useRules == useRules;
                     if (!valid) [[unlikely]] {
                         RuleMatchInfo fresh;
                         cached.found = matchInfo(fresh);
                         cached.ruleId = cached.found ? fresh.id : 0;
+                        cached.preferredInterfaceReason = fresh.preferredInterfaceReason;
                         cached.scope = fresh.scope;
                         cached.action = fresh.action;
                         cached.rulesVersion = rulesVersion;
@@ -818,9 +825,11 @@ void Monitor::BuildSnapshot(Snapshot& out, bool buildDisplay) {
                         cached.icmpCode = connection.icmp.code;
                         cached.conditionFlags = connection.conditionFlags;
                         cached.ownerAmbiguous = connection.ownerAmbiguous;
+                        cached.useRules = useRules;
                     }
                     found = cached.found;
                     ruleId = cached.ruleId;
+                    preferredInterfaceReason = cached.preferredInterfaceReason;
                     scope = cached.scope;
                     action = cached.action;
                 } else {
@@ -828,6 +837,7 @@ void Monitor::BuildSnapshot(Snapshot& out, bool buildDisplay) {
                     found = matchInfo(fresh);
                     if (found) {
                         ruleId = fresh.id;
+                        preferredInterfaceReason = fresh.preferredInterfaceReason;
                         scope = fresh.scope;
                         action = fresh.action;
                     }
@@ -835,14 +845,17 @@ void Monitor::BuildSnapshot(Snapshot& out, bool buildDisplay) {
 
                 if (found) {
                     connection.ruleId = ruleId;
+                    connection.preferredInterfaceReason = preferredInterfaceReason;
                     connection.ruleGlobal = scope == RuleScope::Global;
                     connection.ruleAction = static_cast<int>(action);
-                    ++out.ruleMatches;
-                    ++node.ruleHits;
+                    if (ruleId) {
+                        ++out.ruleMatches;
+                        ++node.ruleHits;
+                    }
                 }
             }
 
-            if (!connection.ruleId &&
+            if (!connection.ruleId && !connection.preferredInterfaceReason &&
                 (currentPolicy != FirewallPolicy::Learning ||
                  ProtoIsIcmp(connection.key.proto))) {
                 MatchQuery query;

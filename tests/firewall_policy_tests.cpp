@@ -13,6 +13,14 @@
 #include <cstring>
 #include <iostream>
 
+struct StorageTestAccess {
+    static Snapshot BuildSnapshot(Monitor& monitor) {
+        Snapshot snapshot;
+        monitor.BuildSnapshot(snapshot, true);
+        return snapshot;
+    }
+};
+
 namespace {
 
 void Check(bool value, const char* message) {
@@ -983,6 +991,74 @@ void TestMonitorPolicyReasons() {
     flows.Reset();
 }
 
+void TestMonitorPreferredInterfaceReason() {
+    FlowStore& flows = FlowStore::Instance();
+    flows.Reset();
+    FlowStore::ConnEvent event;
+    event.pid = GetCurrentProcessId();
+    event.dir = Dir::Out;
+    event.interfaceIndex = 99;
+    const auto path = ProcessImagePathRef(event.pid);
+    Check(path && !path->text.empty(), "не удалось получить путь тестового процесса");
+    std::vector<FlowKey> keys;
+    for (Proto proto : { Proto::Tcp, Proto::Udp, Proto::Icmp, Proto::IcmpV6 }) {
+        const bool ipv6 = proto == Proto::IcmpV6;
+        keys.push_back(MakeFlowKey(proto,
+            ipv6 ? V6(1) : V4(192, 0, 2, 1),
+            ipv6 ? V6(2) : V4(198, 51, 100, 2), 41000, 443));
+        event.icmpType = ipv6 ? 135 : 3;
+        event.icmpCode = 0;
+        flows.NoteBlockedConnection(keys.back(), event);
+    }
+
+    RuleStore rules;
+    Rule allow = AnyRule(RuleScope::Global, RuleAction::Allow);
+    rules.Add(allow);
+    Check(rules.SetPreferredInterface(path->text,
+              L"FirewallX missing interface for monitor regression"),
+          "не удалось задать недоступный предпочтительный интерфейс");
+    Monitor monitor;
+    monitor.SetRuleStore(&rules);
+    monitor.SetPolicy(FirewallPolicy::AllowAll);
+    for (auto policy : { FirewallPolicy::AllowAll, FirewallPolicy::AllowAll,
+                         FirewallPolicy::BlockAll, FirewallPolicy::Allow,
+                         FirewallPolicy::Learning, FirewallPolicy::Block,
+                         FirewallPolicy::AllowAll }) {
+        monitor.SetPolicy(policy);
+        const Snapshot snapshot = StorageTestAccess::BuildSnapshot(monitor);
+        for (const FlowKey& key : keys) {
+            const ConnItem* connection = FindConnection(snapshot, key);
+            Check(connection && connection->blockedAt && !connection->byPolicy &&
+                  !connection->autoAllowedIcmp && !connection->ruleId &&
+                  connection->preferredInterfaceReason == IDS_APP_INTERFACE_UNAVAILABLE &&
+                  connection->ruleAction == static_cast<int>(RuleAction::Block),
+                  "ограничение интерфейса показано как политика или обычное правило");
+            const std::wstring status = Monitor::ConnectionStatus(*connection, L"", GetTickCount64());
+            Check(status.find(LoadStringRes(IDS_APP_INTERFACE_UNAVAILABLE)) != std::wstring::npos &&
+                  status.find(FirewallPolicies::Name(policy)) == std::wstring::npos,
+                  "причина блокировки интерфейса заменена названием политики");
+        }
+    }
+
+    // Предпочтение другого EXE оставляет кеш включённым после снятия нашего ограничения.
+    Check(rules.SetPreferredInterface(kApp, L"Another missing interface") &&
+          rules.SetPreferredInterface(path->text, L""), "не удалось снять ограничение интерфейса");
+    for (auto policy : { FirewallPolicy::AllowAll, FirewallPolicy::Learning,
+                         FirewallPolicy::AllowAll, FirewallPolicy::BlockAll }) {
+        monitor.SetPolicy(policy);
+        const Snapshot snapshot = StorageTestAccess::BuildSnapshot(monitor);
+        for (const FlowKey& key : keys) {
+            const ConnItem* connection = FindConnection(snapshot, key);
+            const bool usesRules = FirewallPolicies::UsesRules(policy);
+            Check(connection && !connection->preferredInterfaceReason &&
+                  connection->ruleId == (usesRules ? allow.id : 0) &&
+                  connection->byPolicy == !usesRules,
+                  "смена политики сохранила старое ограничение или игнорируемое правило в кеше");
+        }
+    }
+    flows.Reset();
+}
+
 void TestMonitorBlacklistReason(Proto proto) {
     FlowStore& flows = FlowStore::Instance();
     flows.Reset();
@@ -1155,6 +1231,18 @@ void TestPolicyResources() {
         Check(LoadStringRes(IDS_MON_AUTO_ALLOWED_ICMP) ==
                   ResourceString(IDS_MON_AUTO_ALLOWED_ICMP, langs[i].winLangId),
               "нет перевода статуса автоматического разрешения ICMP");
+        for (UINT id : { IDS_APP_INTERFACE_UNAVAILABLE, IDS_APP_INTERFACE_OTHER_BLOCKED }) {
+            ConnItem connection;
+            connection.key.proto = Proto::Tcp;
+            connection.preferredInterfaceReason = id;
+            connection.blockedAt = 1;
+            connection.byPolicy = true;
+            connection.policy = FirewallPolicy::AllowAll;
+            Check(Monitor::ConnectionStatus(connection, L"", GetTickCount64()) ==
+                      ResourceString(id, langs[i].winLangId) + LoadStringRes(IDS_MON_SEPARATOR) +
+                          LoadStringRes(IDS_ACTION_BLOCK),
+                  "перевод причины ограничения интерфейса потерян или заменён политикой");
+        }
     }
     SetUiLang(original);
 }
@@ -1179,6 +1267,7 @@ int main() {
     TestMonitorServiceName();
     TestMonitorCoordinatedBandwidthPoll();
     TestMonitorPolicyReasons();
+    TestMonitorPreferredInterfaceReason();
     TestMonitorBlacklistReason(Proto::Tcp);
     TestMonitorBlacklistReason(Proto::Udp);
     TestMonitorIcmpExceptions();

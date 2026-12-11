@@ -671,6 +671,7 @@ private:
     struct StatusSig {
         uint64_t rulesVersion = 0;
         uint64_t ruleId = 0;
+        UINT preferredInterfaceReason = 0;
         uint64_t idleSeconds = 0;
         uint64_t packetSent = 0, packetRecv = 0;
         uint64_t driverEvents = 0;
@@ -3139,6 +3140,7 @@ void App::RebuildRows() {
         StatusSig signature;
         signature.rulesVersion = currentRuleVersion;
         signature.ruleId = connection.ruleId;
+        signature.preferredInterfaceReason = connection.preferredInterfaceReason;
         signature.packetSent = connection.pktSent;
         signature.packetRecv = connection.pktRecv;
         signature.driverEvents = connection.driverEvents;

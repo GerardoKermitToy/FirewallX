@@ -57,6 +57,9 @@ void CheckAppInterfaceBlocked(RuleStore& store, std::wstring_view path = kInterf
     RuleAction action = RuleAction::Allow;
     Check(store.Match(query, rule) && rule.blocks() &&
           store.MatchInfo(query, info) && info.action == RuleAction::Block &&
+          info.preferredInterfaceReason == IDS_APP_INTERFACE_UNAVAILABLE &&
+          store.MatchInfo(query, info, false, false) && info.id == 0 && info.name.empty() &&
+          info.preferredInterfaceReason == IDS_APP_INTERFACE_UNAVAILABLE &&
           store.MatchVerdict(query, action, &name) && action == RuleAction::Block && name,
           "preferred-interface blocking differs across match entry points");
 }
@@ -215,8 +218,12 @@ void TestBlockOtherInterfaces() {
             for (uint32_t index : {0u, 99u}) {
                 query.interfaceIndex = index;
                 const auto decision = FirewallPolicies::Evaluate(policy, &store, query);
-                Check(decision.decided && decision.action == RuleAction::Block && decision.preferredInterfaceBlocked,
-                      "other interface bypassed application blocking");
+                RuleMatchInfo info;
+                Check(decision.decided && decision.action == RuleAction::Block && decision.preferredInterfaceBlocked &&
+                      store.MatchInfo(query, info, false, FirewallPolicies::UsesRules(policy)) &&
+                      info.id == 0 && info.name.empty() && info.action == RuleAction::Block &&
+                      info.preferredInterfaceReason == IDS_APP_INTERFACE_OTHER_BLOCKED,
+                      "other interface bypassed application blocking or lost its monitor reason");
             }
         }
         for (uint32_t index : {adapter.number, adapter.ipv6_number, 1u}) {
@@ -224,6 +231,11 @@ void TestBlockOtherInterfaces() {
             Check(FirewallPolicies::Evaluate(FirewallPolicy::AllowAll, &store, query).action == RuleAction::Allow &&
                   FirewallPolicies::Evaluate(FirewallPolicy::Learning, &store, query).action == RuleAction::Allow,
                   "preferred or loopback interface did not reach ordinary rules");
+            RuleMatchInfo info;
+            Check(!store.MatchInfo(query, info, false, false) &&
+                  store.MatchInfo(query, info, false) && info.id == allow.id &&
+                  !info.preferredInterfaceReason,
+                  "extreme-policy monitor matched ordinary rules or retained an interface reason");
         }
         {
             RuleStore ordinaryRules;
