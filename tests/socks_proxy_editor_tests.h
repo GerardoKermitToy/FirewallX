@@ -677,13 +677,18 @@ void TestSocksProxyWintunSignature() {
           WriteFile(file, &value, 1, &count, nullptr) && count == 1, "cannot damage signed signature fixture");
     CloseHandle(file);
 
-    for (unsigned scenario = 0; scenario < 4; ++scenario) {
+    for (unsigned scenario = 0; scenario < 6; ++scenario) {
         SocksSignatureProbe probe;
-        probe.invalidInput = scenario == 1 || scenario == 3;
+        probe.invalidInput = scenario == 1 || scenario == 3 || scenario == 4;
         SetUiLang(scenario == 0 ? UiLang::Russian : UiLang::English);
-        probe.expectedMessage = LoadStringRes(scenario == 3 ? IDS_SOCKS_INVALID : IDS_SOCKS_WINTUN_SIGNATURE);
-        AppRulesEditor::SetWintunSignatureTestPath(scenario == 0 ? std::wstring(unsignedFile) + L".missing" :
-                                                  scenario == 1 ? unsignedFile : scenario == 2 ? damagedFile : trustedPath);
+        if (scenario == 0 || scenario == 4 || scenario == 5) {
+            const DWORD error = scenario == 5 ? ERROR_DIRECTORY : ERROR_FILE_NOT_FOUND;
+            probe.expectedMessage = LoadStringResFmt(IDS_SOCKS_ERROR_FMT, error, FormatWinError(error).c_str());
+        } else {
+            probe.expectedMessage = LoadStringRes(scenario == 3 ? IDS_SOCKS_INVALID : IDS_SOCKS_WINTUN_SIGNATURE);
+        }
+        AppRulesEditor::SetWintunSignatureTestPath(scenario == 0 || scenario == 4 ? std::wstring(unsignedFile) + L".missing" :
+            scenario == 1 ? unsignedFile : scenario == 2 ? damagedFile : scenario == 5 ? directory : trustedPath);
         AppSocksSetting setting;
         setting.appPath = LR"(C:\SocksProxyTests\signature.exe)";
         setting.endpoint = L"FX-Socks-Signature-" + std::to_wstring(GetCurrentProcessId()) + L"-" +

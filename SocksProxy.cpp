@@ -1,4 +1,5 @@
 #include "SocksProxy.h"
+#include "ServiceControl.h"
 #include "AppInfo.h"
 #include "RuleDb.h"
 #include <sddl.h>
@@ -348,11 +349,17 @@ DWORD Prepare(const AppSocksSetting& setting, HANDLE cancel, Addresses& addresse
     if (cancel) waits[count++] = cancel;
     const DWORD processIndex = child ? count : MAXDWORD;
     if (child) waits[count++] = child;
-    const DWORD result = WaitForMultipleObjects(count, waits, FALSE,
+    // При запуске службы сеть и туннель могут готовиться дольше, чем на рабочем столе.
+    const DWORD timeoutMs = FirewallX::IsService() ? 120000 : 60000;
+    const DWORD result =
+#ifdef FIREWALLX_TEST_SOCKS
+        prepareHooks && prepareHooks->waitForReady ? prepareHooks->waitForReady(count, waits, timeoutMs) :
+#endif
+        WaitForMultipleObjects(count, waits, FALSE,
 #ifdef FIREWALLX_TEST_SOCKS
         prepareHooks ? prepareHooks->timeoutMs :
 #endif
-        60000);
+        timeoutMs);
     if (result == WAIT_OBJECT_0) {
         const DWORD error =
 #ifdef FIREWALLX_TEST_SOCKS

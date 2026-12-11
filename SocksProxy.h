@@ -59,6 +59,7 @@ struct PrepareHooks {
     DWORD (*launch)(const AppSocksSetting&, HANDLE&);
     DWORD (*readAddresses)(const std::wstring&, bool, Addresses&);
     DWORD timeoutMs = 60000;
+    DWORD (*waitForReady)(DWORD, const HANDLE*, DWORD) = nullptr;
 };
 void SetPrepareHooks(PrepareHooks* hooks);
 #endif

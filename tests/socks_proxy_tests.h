@@ -1,5 +1,6 @@
 #pragma once
 #include "SocksProxy.h"
+#include "ServiceControl.h"
 #include <shellapi.h>
 #include <memory>
 #include <thread>
@@ -197,6 +198,25 @@ void TestReadiness() {
     addressError = ERROR_ADDRESS_NOT_ASSOCIATED;
     Check(SocksProxy::Prepare(Setting(), nullptr, addresses) == ERROR_ADDRESS_NOT_ASSOCIATED,
           "missing interface addresses were hidden");
+}
+
+void TestReadinessTimeout() {
+    Hooks hooks;
+    static DWORD observedTimeout = 0;
+    hooks.hooks.waitForReady = [](DWORD count, const HANDLE* handles, DWORD timeoutMs) {
+        observedTimeout = timeoutMs;
+        // Проверяем настоящий тайм-аут без минутного ожидания в тесте.
+        return WaitForMultipleObjects(count, handles, FALSE, 0);
+    };
+    const auto previousMode = FirewallX::RunMode();
+    for (auto mode : {FirewallX::Mode::Desktop, FirewallX::Mode::Service}) {
+        FirewallX::g_runMode = mode;
+        SocksProxy::Addresses addresses;
+        const DWORD error = SocksProxy::Prepare(Setting(), nullptr, addresses);
+        FirewallX::g_runMode = previousMode;
+        Check(error == ERROR_SUCCESS && observedTimeout == (mode == FirewallX::Mode::Service ? 120000u : 60000u),
+              "SOCKS readiness timeout does not match the process run mode");
+    }
 }
 
 void TestCaseInsensitiveTunnel() {
@@ -959,6 +979,7 @@ void Run() {
     TestNamesAndArguments();
     TestCredentialNames();
     TestReadiness();
+    TestReadinessTimeout();
     TestCaseInsensitiveTunnel();
     TestCredentialIsolation();
     TestIpv6Isolation();

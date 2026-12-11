@@ -499,7 +499,7 @@ private:
     AppSocksSetting startingSocks_, originalSocks_;
     std::wstring originalPreferredInterface_;
     bool originalBlockOtherInterfaces_ = false, restoringSocks_ = false;
-    bool socksSignatureValid_ = false;
+    bool socksSignatureFailed_ = false;
     SocksProxy::Addresses socksAddresses_;
     DWORD socksError_ = ERROR_SUCCESS;
 
@@ -551,13 +551,20 @@ private:
 #ifdef FIREWALLX_TEST_SOCKS
         if (!wintunSignatureTestPath.empty()) path = wintunSignatureTestPath;
 #endif
-        // Подпись проверяем раньше адреса прокси и любых действий с туннелем.
-        // Дескриптор не даёт заменить DLL до завершения подготовки.
-        FileSignature::TrustedFile wintun(path);
-        self->socksSignatureValid_ = static_cast<bool>(wintun);
-        self->socksError_ = self->socksSignatureValid_
-            ? SocksProxy::Prepare(self->startingSocks_, self->socksCancel_, self->socksAddresses_)
-            : ERROR_INVALID_IMAGE_HASH;
+        self->socksSignatureFailed_ = false;
+        const DWORD attributes = GetFileAttributesW(path.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES) {
+            self->socksError_ = GetLastError();
+        } else if (attributes & FILE_ATTRIBUTE_DIRECTORY) {
+            self->socksError_ = ERROR_DIRECTORY;
+        } else {
+            // Подпись проверяем раньше адреса прокси и любых действий с туннелем.
+            // Дескриптор не даёт заменить DLL до завершения подготовки.
+            FileSignature::TrustedFile wintun(path);
+            self->socksSignatureFailed_ = !wintun;
+            self->socksError_ = self->socksSignatureFailed_ ? ERROR_INVALID_IMAGE_HASH
+                : SocksProxy::Prepare(self->startingSocks_, self->socksCancel_, self->socksAddresses_);
+        }
         PostMessageW(self->hwnd(), WM_COMMAND, IDC_SOCKS_READY, 0);
         return 0;
     }
@@ -611,7 +618,7 @@ private:
             if (socksError_ == ERROR_SUCCESS && !IsOriginalSocks(startingSocks_))
                 store->StopUnusedSocksProxy(startingSocks_);
             if (error.empty()) {
-                if (!socksSignatureValid_) error = LoadStringRes(IDS_SOCKS_WINTUN_SIGNATURE);
+                if (socksSignatureFailed_) error = LoadStringRes(IDS_SOCKS_WINTUN_SIGNATURE);
                 else if (socksError_ == ERROR_INVALID_PARAMETER) error = LoadStringRes(IDS_SOCKS_INVALID);
                 else error = LoadStringResFmt(IDS_SOCKS_ERROR_FMT, socksError_, FormatWinError(socksError_).c_str());
             }

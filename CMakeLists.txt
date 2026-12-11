@@ -1399,6 +1399,11 @@ if(FIREWALLX_BUILD_TESTS)
     add_test(NAME network_interface_watcher COMMAND network_interface_watcher_tests)
     set_tests_properties(network_interface_watcher PROPERTIES TIMEOUT 30)
 
+    foreach(target rules_lookup_bench firewall_policy_tests storage_retention_tests
+                   process_handle_tests network_interface_watcher_tests)
+        target_sources(${target} PRIVATE tests/service_run_mode_stub.cpp)
+    endforeach()
+
     add_executable(network_interface_watcher_live_tests
         tests/network_interface_watcher_live_tests.cpp Settings.cpp Util.cpp StringRes.cpp rules_matching_tests.rc)
     target_link_libraries(network_interface_watcher_live_tests PRIVATE
