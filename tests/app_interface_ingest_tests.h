@@ -1,5 +1,6 @@
 #pragma once
 #include "AppRulesEditor.h"
+#include <netioapi.h>
 
 namespace {
 
@@ -587,6 +588,23 @@ void TestPreferredInterfaceCacheIsolation() {
     flows.Enable(wasEnabled);
 }
 
+// Проверяем отдельные адреса через другой IP Helper API, а не повторяем отбор таблицы из редактора.
+bool PreferredInterfaceHasSourceAddress(const net::NetworkInterfaceWatcher::InterfaceInfo& entry) {
+    for (const auto& unicast : entry.unicast) {
+        MIB_UNICASTIPADDRESS_ROW row{};
+        row.InterfaceLuid.Value = entry.luid;
+        row.Address.si_family = unicast.address.family;
+        if (unicast.address.family == AF_INET) {
+            std::memcpy(&row.Address.Ipv4.sin_addr, unicast.address.b, 4);
+        } else if (unicast.address.family == AF_INET6) {
+            std::memcpy(&row.Address.Ipv6.sin6_addr, unicast.address.b, 16);
+            if (IN6_IS_ADDR_LINKLOCAL(&row.Address.Ipv6.sin6_addr)) continue;
+        } else continue;
+        if (GetUnicastIpAddressEntry(&row) == NO_ERROR && !row.SkipAsSource) return true;
+    }
+    return false;
+}
+
 struct PreferredInterfaceEditorProbe {
     static inline PreferredInterfaceEditorProbe* active = nullptr;
     static constexpr int kCombo = 412;
@@ -625,10 +643,13 @@ struct PreferredInterfaceEditorProbe {
             bool available = probe.initial.empty();
             for (const auto& entry : snapshot->interfaces) {
                 if (!entry.up || !entry.luid || entry.name.empty()) continue;
+                const bool eligible = PreferredInterfaceHasSourceAddress(entry);
+                const bool listed = SendMessageW(combo, CB_FINDSTRINGEXACT, static_cast<WPARAM>(-1),
+                    reinterpret_cast<LPARAM>(entry.name.c_str())) != CB_ERR;
+                probe.complete &= listed == eligible;
+                if (!eligible) continue;
                 ++expected;
                 available |= entry.name == probe.initial;
-                probe.complete &= SendMessageW(combo, CB_FINDSTRINGEXACT, static_cast<WPARAM>(-1),
-                    reinterpret_cast<LPARAM>(entry.name.c_str())) != CB_ERR;
             }
             if (!available) ++expected;
             probe.complete &= SendMessageW(combo, CB_GETCOUNT, 0, 0) == static_cast<LRESULT>(expected);
@@ -656,17 +677,27 @@ struct PreferredInterfaceEditorProbe {
 
 void TestPreferredInterfaceEditor() {
     const UiLang original = CurrentUiLang();
-    const auto entry = FilterTestInterface();
+    Check(net::SharedNetworkInterfaces().Refresh(), "cannot refresh preferred-interface fixture");
+    const auto snapshot = net::SharedNetworkInterfaces().GetSnapshot();
+    const auto eligible = std::find_if(snapshot->interfaces.begin(), snapshot->interfaces.end(), [](const auto& entry) {
+        return entry.up && entry.luid && !entry.name.empty() && PreferredInterfaceHasSourceAddress(entry);
+    });
+    Check(eligible != snapshot->interfaces.end(), "no source-capable interface for preferred-interface fixture");
+    const auto entry = *eligible;
+    const auto excluded = std::find_if(snapshot->interfaces.begin(), snapshot->interfaces.end(), [](const auto& entry) {
+        return entry.up && entry.luid && !entry.name.empty() && !PreferredInterfaceHasSourceAddress(entry);
+    });
     for (UiLang language : {UiLang::Russian, UiLang::English, UiLang::Arabic}) {
         SetUiLang(language);
-        for (int scenario = 0; scenario < 3; ++scenario)
+        for (int scenario = 0; scenario < (excluded != snapshot->interfaces.end() ? 4 : 3); ++scenario)
         for (bool accept : {false, true}) {
             std::vector<uint64_t> commands;
             RuleStore store;
             store.SetAppInterfaceHandler([&](const auto&, uint64_t luid) { commands.push_back(luid); return true; });
             store.SetAppInterfacesActive(true);
             PreferredInterfaceEditorProbe probe;
-            probe.initial = scenario == 0 ? L"" : scenario == 1 ? entry.name : L"Missing interface café 网络";
+            probe.initial = scenario == 0 ? L"" : scenario == 1 ? entry.name :
+                scenario == 2 ? L"Missing interface café 网络" : excluded->name;
             probe.desired = scenario == 0 ? entry.name : scenario == 1 ? L"" : probe.initial;
             probe.initialBlock = scenario != 0;
             probe.desiredBlock = scenario != 2;

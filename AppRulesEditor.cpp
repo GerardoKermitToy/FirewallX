@@ -11,6 +11,7 @@
 #include "StringRes.h"
 #include "UiKit.h"
 #include <commctrl.h>
+#include <netioapi.h>
 #include <windowsx.h>
 #include <algorithm>
 #include <memory>
@@ -640,10 +641,20 @@ private:
         preferredChoices_.clear();
         preferredChoices_.emplace_back();
         const auto snapshot = net::SharedNetworkInterfaces().GetSnapshot();
-        if (snapshot) {
-            for (const auto& entry : snapshot->interfaces)
-                if (entry.up && entry.luid && !entry.name.empty())
-                    preferredChoices_.push_back(entry.name);
+        MIB_UNICASTIPADDRESS_TABLE* addresses = nullptr;
+        if (snapshot && GetUnicastIpAddressTable(AF_UNSPEC, &addresses) == NO_ERROR) {
+            const std::unique_ptr<MIB_UNICASTIPADDRESS_TABLE, decltype(&FreeMibTable)> table(addresses, FreeMibTable);
+            for (const auto& entry : snapshot->interfaces) {
+                if (!entry.up || !entry.luid || entry.name.empty()) continue;
+                // Link-local IPv6 не делает интерфейс пригодным для обычного исходящего трафика.
+                const bool hasSource = std::any_of(addresses->Table, addresses->Table + addresses->NumEntries,
+                    [&entry](const auto& row) {
+                        return row.InterfaceLuid.Value == entry.luid && !row.SkipAsSource &&
+                            (row.Address.si_family == AF_INET ||
+                             (row.Address.si_family == AF_INET6 && !IN6_IS_ADDR_LINKLOCAL(&row.Address.Ipv6.sin6_addr)));
+                    });
+                if (hasSource) preferredChoices_.push_back(entry.name);
+            }
         }
         std::sort(preferredChoices_.begin() + 1, preferredChoices_.end(), [](const auto& a, const auto& b) {
             return CompareNoCase(a, b) < 0;
