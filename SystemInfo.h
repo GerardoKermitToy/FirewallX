@@ -396,6 +396,13 @@ inline ProcessPathRef ProcessImagePathRef(DWORD pid) {
         wchar_t buf[MAX_PATH * 2]{};
         DWORD cch = static_cast<DWORD>(std::size(buf));
         if (QueryFullProcessImageNameW(e.process->h, 0, buf, &cch)) text.assign(buf, cch);
+        else if (GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
+            // Как и в ProcessEvents, большой буфер выделяется только для длинного пути.
+            std::unique_ptr<wchar_t[]> large(new wchar_t[32768]);
+            cch = 32768;
+            if (QueryFullProcessImageNameW(e.process->h, 0, large.get(), &cch))
+                text.assign(large.get(), cch);
+        }
     }
     // Неудача тоже запоминается в текущем объекте пути: это может быть отказ
     // в доступе, завершение процесса или другая ошибка запроса.

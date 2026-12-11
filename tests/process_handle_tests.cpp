@@ -2,6 +2,7 @@
 #include "FirewallPolicy.h"
 #include "SystemInfo.h"
 
+#include <filesystem>
 #include <iostream>
 #include <stdexcept>
 #include <unordered_map>
@@ -19,14 +20,17 @@ void Check(bool value, const char* message) {
 // Деструктор закрывает его и при исключении, чтобы не оставить лишний процесс.
 class ChildProcess {
 public:
-    ChildProcess() {
-        wchar_t path[32768]{};
-        const DWORD size = GetModuleFileNameW(nullptr, path, static_cast<DWORD>(std::size(path)));
-        Check(size && size < std::size(path), "не удалось получить путь теста");
-        std::wstring command = L"\"" + std::wstring(path, size) + L"\"";
+    explicit ChildProcess(std::wstring imagePath = {}) {
+        if (imagePath.empty()) {
+            wchar_t path[32768]{};
+            const DWORD size = GetModuleFileNameW(nullptr, path, static_cast<DWORD>(std::size(path)));
+            Check(size && size < std::size(path), "не удалось получить путь теста");
+            imagePath.assign(path, size);
+        }
+        std::wstring command = L"\"" + imagePath + L"\"";
         STARTUPINFOW startup{};
         startup.cb = sizeof(startup);
-        Check(CreateProcessW(path, command.data(), nullptr, nullptr, FALSE,
+        Check(CreateProcessW(imagePath.c_str(), command.data(), nullptr, nullptr, FALSE,
                              CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, nullptr,
                              &startup, &info_) != FALSE,
               "не удалось создать дочерний процесс");
@@ -102,9 +106,67 @@ MatchQuery Query(DWORD pid, const ProcessPathRef& path) {
     return query;
 }
 
+void TestLongProcessPath() {
+    const auto root = std::filesystem::temp_directory_path() /
+        (L"FirewallX-process-path-" + std::to_wstring(GetCurrentProcessId()) +
+         L"-" + std::to_wstring(GetTickCount64()));
+    Check(std::filesystem::create_directory(root), "не удалось создать временный каталог");
+    struct Cleanup {
+        std::filesystem::path path;
+        ~Cleanup() {
+            std::error_code error;
+            std::filesystem::remove_all(path, error);
+        }
+    } cleanup{ L"\\\\?\\" + root.wstring() };
+
+    // Префикс нужен только файловым API и CreateProcessW; путь из запроса
+    // процесса должен оставаться обычным полным Win32-путём без усечения.
+    auto directory = cleanup.path;
+    for (int i = 0; i < 6; ++i) directory /= std::wstring(120, L'a');
+    std::filesystem::create_directories(directory);
+    const std::wstring imagePath = (directory / L"long-path.exe").wstring();
+    const std::wstring expected = imagePath.substr(4);
+    wchar_t source[32768]{};
+    const DWORD size = GetModuleFileNameW(nullptr, source, static_cast<DWORD>(std::size(source)));
+    Check(size && size < std::size(source), "не удалось получить путь теста");
+    Check(CopyFileW(source, imagePath.c_str(), TRUE) != FALSE,
+          "не удалось скопировать EXE по длинному пути");
+
+    ChildProcess child(imagePath);
+    const ProcessPathRef path = ProcessImagePathRef(child.pid());
+    Check(path->process && path->process->alive(), "исходный дескриптор не сохранён");
+    wchar_t small[MAX_PATH * 2]{};
+    DWORD count = static_cast<DWORD>(std::size(small));
+    Check(!QueryFullProcessImageNameW(path->process->h, 0, small, &count) &&
+          GetLastError() == ERROR_INSUFFICIENT_BUFFER,
+          "тестовый путь не воспроизводит нехватку исходного буфера");
+    Check(EqualNoCase(path->text, expected), "длинный путь процесса потерян или обрезан");
+    Check(path->folded == FoldCaseCopy(path->text) &&
+          path->foldedHash == HashFoldedText(path->folded) &&
+          ProcessImagePathRef(child.pid()) == path,
+          "длинный путь или подготовленный ключ не сохранён в кеше");
+
+    RuleStore store;
+    Check(!store.inheritanceConds(), "наследование не должно быть включено");
+    Rule rule;
+    rule.appPath = expected;
+    rule.conds = CondProto;
+    rule.proto = Proto::Tcp;
+    rule.action = RuleAction::Allow;
+    rule.autoName = false;
+    rule.name = L"long path rule";
+    store.Add(rule);
+    const auto decision = FirewallPolicies::Evaluate(
+        FirewallPolicy::Learning, &store, Query(child.pid(), path));
+    Check(decision.decided && decision.matchedRule && decision.action == RuleAction::Allow,
+          "правило EXE с длинным путём не сработало без наследования");
+    ForgetCachedProcess(child.pid());
+}
+
 void TestLiveAndFinishedServiceOwner() {
     ChildProcess child;
     ProcessPathRef path = ProcessImagePathRef(child.pid());
+    Check(!path->text.empty(), "обычный путь процесса недоступен");
     Check(path->process && path->process->alive(), "исходный дескриптор не сохранён");
     SetServices(child.pid(), L"AllowedSvc");
 
@@ -239,6 +301,7 @@ std::wstring DisplayName(const std::wstring& name) {
 
 int main() {
     try {
+        TestLongProcessPath();
         TestLiveAndFinishedServiceOwner();
         TestPendingOwnerCannotAcquireNewServices();
         TestMissingAndMismatchedHandle();
