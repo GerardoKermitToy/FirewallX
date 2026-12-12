@@ -81,6 +81,39 @@ set_target_properties(firewallx_nsi_import PROPERTIES
     IMPORTED_LOCATION "${FIREWALLX_NSI_LIBRARY}")
 add_dependencies(firewallx_nsi_import firewallx_nsi_library)
 
+# В SDK нет sechost.lib: создаём прямой импорт API уведомлений из sechost.dll.
+set(FIREWALLX_SECHOST_LIBRARY "${CMAKE_CURRENT_BINARY_DIR}/sechost.lib")
+set(FIREWALLX_SECHOST_DEFINITION "${CMAKE_CURRENT_SOURCE_DIR}/sechost.def")
+if(MSVC)
+    if(CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "ARM64")
+        set(FIREWALLX_SECHOST_MACHINE ARM64)
+    elseif(CMAKE_SIZEOF_VOID_P EQUAL 8)
+        set(FIREWALLX_SECHOST_MACHINE X64)
+    else()
+        message(FATAL_ERROR "Service notifications require a 64-bit target.")
+    endif()
+    add_custom_command(OUTPUT "${FIREWALLX_SECHOST_LIBRARY}"
+        COMMAND "${CMAKE_AR}" /nologo "/def:${FIREWALLX_SECHOST_DEFINITION}"
+                "/machine:${FIREWALLX_SECHOST_MACHINE}" "/out:${FIREWALLX_SECHOST_LIBRARY}"
+        DEPENDS "${FIREWALLX_SECHOST_DEFINITION}"
+        BYPRODUCTS "${CMAKE_CURRENT_BINARY_DIR}/sechost.exp"
+        VERBATIM)
+else()
+    if(NOT CMAKE_DLLTOOL OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+        message(FATAL_ERROR "Generating sechost.lib requires a 64-bit target and dlltool.")
+    endif()
+    add_custom_command(OUTPUT "${FIREWALLX_SECHOST_LIBRARY}"
+        COMMAND "${CMAKE_DLLTOOL}" --input-def "${FIREWALLX_SECHOST_DEFINITION}"
+                --output-lib "${FIREWALLX_SECHOST_LIBRARY}"
+        DEPENDS "${FIREWALLX_SECHOST_DEFINITION}"
+        VERBATIM)
+endif()
+add_custom_target(firewallx_sechost_library DEPENDS "${FIREWALLX_SECHOST_LIBRARY}")
+add_library(firewallx_sechost_import STATIC IMPORTED)
+set_target_properties(firewallx_sechost_import PROPERTIES
+    IMPORTED_LOCATION "${FIREWALLX_SECHOST_LIBRARY}")
+add_dependencies(firewallx_sechost_import firewallx_sechost_library)
+
 # Общий источник IP-интерфейсов для продукта и потребителей макроадресов.
 add_library(firewallx_network_interfaces STATIC
     network_interface_watcher.cpp network_interface_watcher.h
@@ -298,7 +331,7 @@ target_compile_definitions(FirewallX PRIVATE
 )
 
 target_link_libraries(FirewallX PRIVATE
-    firewallx_ndis_binding firewallx_network_interfaces firewallx_nsi_import
+    firewallx_ndis_binding firewallx_network_interfaces firewallx_nsi_import firewallx_sechost_import
     winsqlite3
     fwpuclnt
     iphlpapi ws2_32 comctl32 uxtheme gdi32 user32 dwrite
@@ -498,6 +531,20 @@ if(FIREWALLX_BUILD_TESTS)
     endif()
     add_test(NAME process_cache COMMAND process_cache_tests)
     set_tests_properties(process_cache PROPERTIES TIMEOUT 60)
+
+    # Уведомления служб проверяются с подменой SCM, без изменения служб Windows.
+    add_executable(service_info_tests tests/service_info_tests.cpp)
+    target_include_directories(service_info_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_definitions(service_info_tests PRIVATE
+        UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX
+        _WIN32_WINNT=0x0A00 WINVER=0x0A00 NTDDI_VERSION=0x0A000010
+    )
+    target_link_libraries(service_info_tests PRIVATE advapi32 user32)
+    if(MSVC)
+        target_compile_options(service_info_tests PRIVATE /W4 /permissive- /utf-8 /Zc:__cplusplus)
+    endif()
+    add_test(NAME service_info COMMAND service_info_tests)
+    set_tests_properties(service_info PROPERTIES TIMEOUT 30 LABELS "no-driver")
 
     add_executable(runtime_buffer_tests
         tests/runtime_buffer_tests.cpp
@@ -1398,6 +1445,13 @@ if(FIREWALLX_BUILD_TESTS)
     target_link_libraries(network_interface_watcher_tests PRIVATE winsqlite3)
     add_test(NAME network_interface_watcher COMMAND network_interface_watcher_tests)
     set_tests_properties(network_interface_watcher PROPERTIES TIMEOUT 30)
+
+    # Эти цели собирают ServiceInfo.cpp напрямую либо включают его в тест.
+    # auto_rules_tests и tray_storage_tests наследуют импорт от FirewallX.
+    foreach(target runtime_buffer_tests rules_matching_tests rules_lookup_bench
+                   firewall_policy_tests storage_retention_tests network_interface_watcher_tests)
+        target_link_libraries(${target} PRIVATE firewallx_sechost_import)
+    endforeach()
 
     foreach(target rules_lookup_bench firewall_policy_tests storage_retention_tests
                    process_handle_tests network_interface_watcher_tests)

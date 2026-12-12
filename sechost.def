@@ -1,0 +1,4 @@
+LIBRARY sechost.dll
+EXPORTS
+    SubscribeServiceChangeNotifications
+    UnsubscribeServiceChangeNotifications

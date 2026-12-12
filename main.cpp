@@ -1353,7 +1353,7 @@ LRESULT App::WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
         // Службы нужны и для подписей таблицы, даже без сервисных правил.
         // Первый снимок готовится до запуска драйверного маршрута, дальнейшее
-        // периодическое обновление выполняет фоновый монитор.
+        // обновление по уведомлениям SCM выполняет фоновый монитор.
         ServiceInfo::Invalidate();
         serviceInfoVersion_ = ServiceInfo::Version(true);
         ServiceInfo::SetMonitoring(true);

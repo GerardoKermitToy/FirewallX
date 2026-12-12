@@ -193,7 +193,7 @@ void TestHostedServicesStorage() {
         const size_t beforePoll = scmFixture.sizes.size();
         Check(manager.ServicesOfPid(0, true)->empty() &&
               scmFixture.sizes.size() == beforePoll, "zero PID queried SCM");
-        Check(manager.Refresh(true), "runtime service fixture could not be published");
+        Check(manager.Refresh(), "runtime service fixture could not be published");
         const uint64_t version = manager.Version(false);
         auto snapshot = manager.Snapshot();
         Check(snapshot->byPid.size() == 1501 && !snapshot->byPid.count(0),
@@ -223,7 +223,7 @@ void TestHostedServicesStorage() {
         // Старый список остаётся у соединения. После обновления он не должен
         // удерживать ни сам снимок, ни списки остальных полутора тысяч PID.
         scmFixture.displayFill = L'e';
-        Check(manager.Refresh(true) && manager.Version(false) == version,
+        Check(manager.Refresh() && manager.Version(false) == version,
               "display-only service update changed the runtime mapping version");
         Check(oldSnapshot.expired(), "hosted service list retained the whole runtime snapshot");
         Check(otherServices.expired(), "hosted service list retained unrelated process services");
@@ -234,7 +234,7 @@ void TestHostedServicesStorage() {
               "runtime refresh mutated an already published service list");
 
         scmFixture.fail = true;
-        Check(!manager.Refresh(true) && manager.Version(false) == version &&
+        Check(!manager.Refresh() && manager.Version(false) == version &&
               manager.ServicesOfPid(1001, false) == current,
               "failed SCM poll replaced the last complete service list");
         scmFixture.fail = false;
@@ -242,7 +242,7 @@ void TestHostedServicesStorage() {
         otherServices = manager.ServicesOfPid(1002, false);
         current.reset();
         scmFixture.count = 1;
-        Check(manager.Refresh(true) && manager.Version(false) > version &&
+        Check(manager.Refresh() && manager.Version(false) > version &&
               manager.ServicesOfPid(1001, false)->empty() &&
               oldSnapshot.expired() && otherServices.expired(),
               "removing runtime services retained their old snapshot or mapping");

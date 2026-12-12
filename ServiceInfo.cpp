@@ -5,8 +5,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
-#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -18,8 +16,7 @@ namespace {
 constexpr int    kMaxRounds  = 64;
 constexpr size_t kStartBytes = 96 * 1024;
 
-// Дескриптор SCM и рабочий буфер живут между опросами. Раньше каждый секундный
-// такт заново открывал диспетчер и выделял/обнулял 96 КБ.
+// Дескриптор SCM и рабочий буфер сохраняются между перечислениями.
 class Enumerator {
 public:
     ~Enumerator() { Close(); }
@@ -215,26 +212,24 @@ public:
                         std::memory_order_release);
     }
 
-    ~RuntimeManager() { Shutdown(); }
+    ~RuntimeManager() {
+        Shutdown();
+        if (wakeEvent_) CloseHandle(wakeEvent_);
+    }
 
     std::shared_ptr<const RuntimeSnapshot> Snapshot() const {
         return snapshot_.load(std::memory_order_acquire);
     }
 
-    bool Refresh(bool force) {
+    bool Refresh() {
         std::lock_guard<std::mutex> refreshLock(refreshMtx_);
 
-        const ULONGLONG now = GetTickCount64();
-        const ULONGLONG last = lastAttempt_.load(std::memory_order_acquire);
-        if (!force && last && now - last < ServiceInfo::kCacheTtlMs)
-            return Snapshot()->valid;
-        lastAttempt_.store(now, std::memory_order_release);
-
-        // Запрос, пришедший во время перечисления, ждёт следующего опроса:
+        // Запрос, пришедший во время перечисления, ждёт следующего обновления:
         // начатый раньше снимок ещё мог не увидеть новый PID службы.
         uint64_t refreshTicket = 0;
         {
             std::lock_guard<std::mutex> lock(stateMtx_);
+            if (stopping_) return Snapshot()->valid;
             refreshTicket = requestedRefresh_;
             startedRefresh_ = refreshTicket;
         }
@@ -280,7 +275,7 @@ public:
 
     ServiceInfo::HostedServices ServicesOfPid(DWORD pid, bool refresh) {
         if (!pid) return EmptyServices();
-        if (refresh) Refresh(false);
+        if (refresh) Refresh();
 
         const std::shared_ptr<const RuntimeSnapshot> snap = Snapshot();
         if (!snap->valid) [[unlikely]] {
@@ -297,7 +292,7 @@ public:
     }
 
     uint64_t Version(bool refresh) {
-        if (refresh) Refresh(true);
+        if (refresh) Refresh();
         return Snapshot()->version;
     }
 
@@ -306,7 +301,7 @@ public:
         if (!enabled_ || stopping_) return 0;
         if (requestedRefresh_ == startedRefresh_) ++requestedRefresh_;
         refreshRequested_ = true;
-        cv_.notify_all();
+        SetEvent(wakeEvent_);
         return requestedRefresh_;
     }
 
@@ -316,11 +311,18 @@ public:
 
     void SetMonitoring(bool enabled) {
         std::lock_guard<std::mutex> lock(stateMtx_);
-        if (stopping_) return;
-        if (enabled && !worker_.joinable())
-            worker_ = std::thread([this]() { WorkerLoop(); });
+        if (stopping_ || enabled_ == enabled) return;
+        if (enabled) {
+            if (!wakeEvent_)
+                wakeEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            if (!wakeEvent_) return;
+            if (!worker_.joinable())
+                worker_ = std::thread([this]() { WorkerLoop(); });
+            changes_.fetch_or(kDatabaseChanged, std::memory_order_release);
+            refreshRequested_ = true;
+        }
         enabled_ = enabled;
-        cv_.notify_all();
+        SetEvent(wakeEvent_);
     }
 
     void SetNotification(HWND window, UINT message) {
@@ -336,10 +338,11 @@ public:
     }
 
     void Invalidate() {
-        lastAttempt_.store(0, std::memory_order_release);
         std::lock_guard<std::mutex> lock(stateMtx_);
-        if (enabled_) refreshRequested_ = true;
-        cv_.notify_all();
+        if (enabled_ && !stopping_) {
+            refreshRequested_ = true;
+            SetEvent(wakeEvent_);
+        }
     }
 
     void Shutdown() {
@@ -349,7 +352,7 @@ public:
             if (stopping_) return;
             stopping_ = true;
             enabled_ = false;
-            cv_.notify_all();
+            if (wakeEvent_) SetEvent(wakeEvent_);
         }
         if (worker_.joinable()) worker_.join();
 
@@ -359,6 +362,118 @@ public:
     }
 
 private:
+    static constexpr unsigned kStatusChanged = 1;
+    static constexpr unsigned kDatabaseChanged = 2;
+    static constexpr DWORD kFirstRetryMs = 1000;
+    static constexpr DWORD kMaxRetryMs = 30000;
+
+    struct Subscription {
+        explicit Subscription(RuntimeManager* manager, bool isDatabase = false)
+            : owner(manager), database(isDatabase) {}
+        ~Subscription() {
+            // Unsubscribe дожидается callback. Здесь нельзя держать stateMtx_;
+            // контекст и wakeEvent_ остаются живы до завершения отписки.
+            if (registration) UnsubscribeServiceChangeNotifications(registration);
+            if (handle) CloseServiceHandle(handle);
+        }
+
+        RuntimeManager* owner;
+        bool database;
+        SC_HANDLE handle = nullptr;
+        PSC_NOTIFICATION_REGISTRATION registration = nullptr;
+        std::atomic<bool> deleting{ false };
+    };
+
+    static void CALLBACK OnServiceChange(DWORD notify, void* context) {
+        auto* subscription = static_cast<Subscription*>(context);
+        const bool deleting = (notify & SERVICE_NOTIFY_DELETE_PENDING) != 0;
+        if (deleting) subscription->deleting.store(true, std::memory_order_release);
+        auto* owner = subscription->owner;
+        // Callback не берёт блокировки и не вызывает SCM/RPC. Auto-reset event
+        // сохраняет сигнал даже между проверкой флагов и началом ожидания.
+        owner->changes_.fetch_or(subscription->database || deleting || !notify
+            ? kDatabaseChanged : kStatusChanged, std::memory_order_release);
+        SetEvent(owner->wakeEvent_);
+    }
+
+    DWORD Subscribe(Subscription& subscription, SC_EVENT_TYPE type) {
+        PSC_NOTIFICATION_REGISTRATION registration = nullptr;
+        const DWORD error = SubscribeServiceChangeNotifications(subscription.handle, type,
+            &OnServiceChange, &subscription, &registration);
+        if (error == ERROR_SUCCESS) subscription.registration = registration;
+        return error;
+    }
+
+    void ClearSubscriptions() {
+        serviceSubscriptions_.clear();
+        databaseSubscription_.reset();
+    }
+
+    bool UpdateSubscriptions() {
+        if (!databaseSubscription_) {
+            auto subscription = std::make_unique<Subscription>(this, true);
+            subscription->handle = OpenSCManagerW(nullptr, nullptr,
+                SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE);
+            if (!subscription->handle ||
+                Subscribe(*subscription, SC_EVENT_DATABASE_CHANGE) != ERROR_SUCCESS)
+                return false;
+            databaseSubscription_ = std::move(subscription);
+        }
+
+        // Сначала подписка на базу SCM, затем полный список, включая остановленные
+        // службы. После установки подписок Refresh заново читает активные службы:
+        // изменение между перечислением и подпиской не оставит устаревший PID.
+        std::vector<ServiceEntry> all;
+        bool enumerated;
+        {
+            std::lock_guard<std::mutex> lock(refreshMtx_);
+            enumerated = enumerator_.Run(SERVICE_STATE_ALL, all);
+        }
+        if (!enumerated) {
+            ClearSubscriptions();
+            return false;
+        }
+
+        decltype(serviceSubscriptions_) next;
+        next.reserve(all.size());
+        bool complete = true;
+        bool reopenManager = false;
+        for (const auto& entry : all) {
+            auto key = FoldCaseCopy(entry.name);
+            if (next.contains(key)) continue;
+            const auto previous = serviceSubscriptions_.find(key);
+            if (previous != serviceSubscriptions_.end()) {
+                if (!previous->second->deleting.load(std::memory_order_acquire)) {
+                    next.emplace(std::move(key), std::move(previous->second));
+                    continue;
+                }
+                // Открытый handle задерживает удаление службы. DELETE_PENDING
+                // требует отписаться и закрыть его, не дожидаясь удаления из базы.
+                previous->second.reset();
+            }
+
+            auto subscription = std::make_unique<Subscription>(this);
+            subscription->handle = OpenServiceW(databaseSubscription_->handle,
+                entry.name.c_str(), SERVICE_QUERY_STATUS);
+            const DWORD error = subscription->handle
+                ? Subscribe(*subscription, SC_EVENT_STATUS_CHANGE) : GetLastError();
+            if (error == ERROR_SUCCESS) {
+                next.emplace(std::move(key), std::move(subscription));
+            } else if (error != ERROR_SERVICE_DOES_NOT_EXIST &&
+                       error != ERROR_SERVICE_MARKED_FOR_DELETE) {
+                // Отказ доступа не равен полному покрытию. Сохраняем рабочие
+                // подписки, но повторяем попытку с задержкой только при ошибке.
+                complete = false;
+                if (error != ERROR_ACCESS_DENIED) reopenManager = true;
+            }
+        }
+        serviceSubscriptions_.swap(next);
+        // Старые контексты освобождаются только после завершения их callback.
+        next.clear();
+        if (reopenManager) ClearSubscriptions();
+        return complete;
+    }
+
     void NotifyChanged() const {
         const HWND window = notifyWindow_.load(std::memory_order_acquire);
         if (!window) return;
@@ -367,33 +482,46 @@ private:
     }
 
     void WorkerLoop() {
-        std::unique_lock<std::mutex> lock(stateMtx_);
-        while (!stopping_) {
-            if (!enabled_) {
-                cv_.wait(lock, [this]() { return stopping_ || enabled_; });
+        DWORD waitMs = INFINITE;
+        bool recovery = false;
+        for (;;) {
+            if (WaitForSingleObject(wakeEvent_, waitMs) == WAIT_FAILED) break;
+            bool enabled;
+            bool refresh;
+            {
+                std::lock_guard<std::mutex> lock(stateMtx_);
+                if (stopping_) break;
+                enabled = enabled_;
+                refresh = std::exchange(refreshRequested_, false);
+            }
+            if (!enabled) {
+                ClearSubscriptions();
+                recovery = false;
+                waitMs = INFINITE;
                 continue;
             }
 
-            const bool force = refreshRequested_;
-            refreshRequested_ = false;
-            const ULONGLONG now = GetTickCount64();
-            const ULONGLONG last = lastAttempt_.load(std::memory_order_acquire);
-            if (!force && last && now - last < ServiceInfo::kCacheTtlMs) {
-                const ULONGLONG waitMs = ServiceInfo::kCacheTtlMs - (now - last);
-                cv_.wait_for(lock, std::chrono::milliseconds(waitMs), [this]() {
-                    return stopping_ || !enabled_ || refreshRequested_;
-                });
-                continue;
+            const unsigned changes = changes_.exchange(0, std::memory_order_acq_rel);
+            const bool updateSubscriptions = recovery || !databaseSubscription_ ||
+                                             (changes & kDatabaseChanged) != 0;
+            bool healthy = true;
+            if (updateSubscriptions) healthy = UpdateSubscriptions();
+            if (refresh || changes || updateSubscriptions) {
+                // Не замыкаем по healthy: даже неполная подписка не мешает
+                // получить полный снимок и подтвердить явный pending-запрос.
+                if (!Refresh()) healthy = false;
             }
-
-            lock.unlock();
-            Refresh(force);
-            lock.lock();
+            recovery = !healthy;
+            // В штатном режиме таймера нет. Только ошибка SCM/подписки включает
+            // повторные попытки с увеличением задержки до 30 секунд.
+            waitMs = healthy ? INFINITE : waitMs == INFINITE ? kFirstRetryMs
+                : std::min(waitMs * 2, kMaxRetryMs);
         }
+        ClearSubscriptions();
     }
 
     mutable std::atomic<std::shared_ptr<const RuntimeSnapshot>> snapshot_;
-    std::atomic<ULONGLONG> lastAttempt_{ 0 };
+    std::atomic<unsigned> changes_{ 0 };
     std::atomic<HWND> notifyWindow_{ nullptr };
     std::atomic<UINT> notifyMessage_{ 0 };
 
@@ -401,9 +529,12 @@ private:
     Enumerator enumerator_;
     uint64_t versionSeq_ = 0;
 
-    std::mutex              stateMtx_;
-    std::condition_variable cv_;
-    std::thread             worker_;
+    std::unique_ptr<Subscription> databaseSubscription_;
+    std::unordered_map<std::wstring, std::unique_ptr<Subscription>> serviceSubscriptions_;
+
+    std::mutex stateMtx_;
+    HANDLE wakeEvent_ = nullptr;
+    std::thread worker_;
     uint64_t requestedRefresh_ = 0;
     uint64_t startedRefresh_ = 0;
     bool enabled_ = false;
