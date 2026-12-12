@@ -378,12 +378,13 @@ void TestSocksOtherInterfaces() {
                 const auto expected = blocked ? RuleAction::Block : RuleAction::Allow;
                 Check(store.Match(query, full) && full.action == expected &&
                       store.MatchInfo(query, info) && info.action == expected &&
+                      info.preferredInterfaceReason == (blocked ? IDS_APP_INTERFACE_OTHER_BLOCKED : 0u) &&
                       store.MatchVerdict(query, action, &name) && action == expected && name &&
                       (!blocked || *name == LoadStringRes(IDS_APP_INTERFACE_OTHER_BLOCKED)),
                       "SOCKS restriction differs across match entry points");
             };
             for (auto proto : {Proto::Tcp, Proto::Udp, Proto::Icmp, Proto::IcmpV6})
-            for (auto dir : {Dir::In, Dir::Out})
+            for (auto dir : {Dir::Unknown, Dir::In, Dir::Out})
             for (uint32_t index : {0u, 1u, ethernet.number, tunnel.number, tunnel.ipv6_number, 99u})
             for (const auto& remote : {Ip4(198, 51, 100, 1), Ip4(10, 23, 4, 99), Ip6(99), Ip4(127, 12, 34, 56), loopback6,
                                       ethernet.unicast.front().address, ethernet.unicast.back().address,
@@ -393,9 +394,18 @@ void TestSocksOtherInterfaces() {
                 query.interfaceIndex = index;
                 query.remoteAddr = remote;
                 const bool own = AddrMacros::Matches(AddrMacro::MyComputer, remote);
-                check(index != 1 && index != tunnel.number && index != tunnel.ipv6_number && !own);
+                check((dir != Dir::Unknown || index != 0) &&
+                      index != 1 && index != tunnel.number && index != tunnel.ipv6_number && !own);
             }
             query.remoteAddr = Ip4(198, 51, 100, 1);
+            query.dir = Dir::Unknown;
+            query.interfaceIndex = 0;
+            const std::wstring unknownInterface;
+            query.interfaceName = &unknownInterface;
+            check(true);
+            query.interfaceName = nullptr;
+            check(false);
+            query.dir = Dir::Out;
             query.interfaceIndex = tunnel.number;
             const std::wstring previousName = L"Previous interface";
             query.interfaceName = &previousName;

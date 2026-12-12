@@ -1238,6 +1238,11 @@ void RuleStore::SetAppInterfacesActive(bool active) {
 RuleStore::AppInterfaceBlock RuleStore::PreferredInterfaceBlockedLocked(const MatchQuery& query) const {
     if (query.source != TrafficSource::Host || !appInterfacesUsed_.load(std::memory_order_relaxed))
         return AppInterfaceBlock::None;
+    // У строки из таблицы ОС нет направления и данных об интерфейсе:
+    // отсутствие события драйвера не означает трафик через другой адаптер.
+    // Нулевой индекс настоящего события с известным направлением проверяется ниже.
+    if (query.dir == Dir::Unknown && !query.interfaceIndex && !query.interfaceName)
+        return AppInterfaceBlock::None;
     // Только исходный EXE: выбранный источник наследуемых правил здесь не участвует.
     const auto known = query.appPath.empty() ? processes_.rulePath(query.pid, query.lineage) : nullptr;
     const auto path = known ? std::wstring_view(*known->text) : query.appPath;

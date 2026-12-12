@@ -805,6 +805,79 @@ struct StorageTestAccess {
         monitor.Stop();
     }
 
+    static void TestSystemInterfaceMonitor() {
+        ScopedSnapshotTables tables;
+        FlowStore& flows = FlowStore::Instance();
+        RuleStore rules;
+        const auto interfaces = net::SharedNetworkInterfaces().GetSnapshot();
+        CheckStorage(interfaces != nullptr, "system interface test has no snapshot");
+        const auto active = std::find_if(interfaces->interfaces.begin(), interfaces->interfaces.end(),
+            [](const auto& entry) { return entry.up && entry.number > 1 && !entry.name.empty(); });
+        CheckStorage(active != interfaces->interfaces.end(), "system interface test has no active adapter");
+        const DWORD pid = GetCurrentProcessId();
+        const auto path = ProcessImagePathRef(pid);
+        CheckStorage(path && !path->text.empty(), "cannot resolve system interface test process");
+        CheckStorage(rules.SetPreferredInterface(path->text, active->name, true),
+                     "cannot configure system interface preference");
+        Rule allow;
+        allow.scope = RuleScope::Global;
+        allow.conds = CondNone;
+        allow.action = RuleAction::Allow;
+        rules.Add(allow);
+        const BYTE local[]{10, 0, 0, 1}, remote[]{11, 0, 0, 1};
+        const FlowKey key = MakeFlowKey(Proto::Tcp, IpAddr::Raw4(local), IpAddr::Raw4(remote), 40000, 443);
+        Monitor monitor;
+        monitor.estatsOk_ = false;
+        monitor.SetShowPassive(true);
+        monitor.SetRuleStore(&rules);
+        Snapshot snapshot;
+        uint64_t generation = 0;
+        const auto check = [&](Dir dir, uint32_t index, UINT reason) {
+            for (auto policy : {FirewallPolicy::Learning, FirewallPolicy::Learning,
+                                FirewallPolicy::AllowAll, FirewallPolicy::AllowAll,
+                                FirewallPolicy::BlockAll, FirewallPolicy::Block, FirewallPolicy::Allow}) {
+                monitor.SetPolicy(policy);
+                monitor.BuildSnapshot(snapshot, true);
+                const auto connection = std::find_if(snapshot.conns.begin(), snapshot.conns.end(),
+                    [&](const auto& item) { return item.key == key; });
+                CheckStorage(connection != snapshot.conns.end() && connection->dir == dir &&
+                             connection->interfaceIndex == index && connection->preferredInterfaceReason == reason,
+                             "system row without a driver interface was treated as traffic on another adapter");
+                if (generation)
+                    CheckStorage(connection->flowGeneration == generation,
+                                 "driver event replaced the system interface test flow");
+                generation = connection->flowGeneration;
+                const bool useRules = !reason && FirewallPolicies::UsesRules(policy);
+                CheckStorage(connection->ruleId == (useRules ? allow.id : 0) &&
+                             connection->byPolicy == (!reason && !useRules) &&
+                             connection->ruleAction == static_cast<int>(reason || policy == FirewallPolicy::BlockAll
+                                 ? RuleAction::Block : RuleAction::Allow),
+                             "system interface reason hid ordinary rules or reused a stale cached match");
+                if (dir == Dir::Unknown)
+                    CheckStorage(!connection->interfaceName && !connection->driverEvents && !connection->blockedAt,
+                                 "system interface test received unexpected driver metadata");
+                CheckStorage(monitor.ruleCache_.contains(generation),
+                             "system interface test did not exercise the monitor rule cache");
+            }
+        };
+        // До первого события доступны только адреса из таблицы ОС, но не интерфейс.
+        check(Dir::Unknown, 0, 0);
+        FlowStore::ConnEvent event;
+        event.pid = pid;
+        event.dir = Dir::Out;
+        // Нулевой индекс настоящего события по-прежнему не проходит ограничение.
+        CheckStorage(flows.NoteConnection(key, event) == generation,
+                     "driver event did not attach to the system row");
+        check(Dir::Out, 0, IDS_APP_INTERFACE_OTHER_BLOCKED);
+        event.interfaceIndex = active->number;
+        flows.NoteConnection(key, event);
+        check(Dir::Out, active->number, 0);
+        event.interfaceIndex = 0;
+        flows.NoteConnection(key, event);
+        check(Dir::Out, 0, IDS_APP_INTERFACE_OTHER_BLOCKED);
+        monitor.Stop();
+    }
+
     static void TestWfpFlagMonitorCache() {
         ScopedSnapshotTables tables;
         FlowStore& flows = FlowStore::Instance();
@@ -1038,6 +1111,7 @@ int main(int argc, char* argv[]) {
         StorageTestAccess::TestNdisStorage();
         StorageTestAccess::TestMonitor();
         StorageTestAccess::TestInterfaceIdentity();
+        StorageTestAccess::TestSystemInterfaceMonitor();
         StorageTestAccess::TestWfpFlagMonitorCache();
         StorageTestAccess::TestRules();
         std::cout << "storage retention tests passed\n";
