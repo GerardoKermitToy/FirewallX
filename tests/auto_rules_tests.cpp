@@ -1,6 +1,7 @@
 // Проверяет очередь автоправил вместе с настоящими Ingest и RuleStore без драйвера.
 #include "../main.cpp"
 #include "package_test_path.h"
+#include "ingest_work_probe.h"
 
 #include <cstdlib>
 #include <iostream>
@@ -136,6 +137,50 @@ struct AppStorageTestAccess {
             Ingest::Instance().Detach();
         }
     };
+
+    static void ParkDuringHandoff() {
+        IngestWorkProbe::onConnectionsPaused = nullptr;
+        IngestTestAccess::Park(Ingest::Instance(), L"C:\\Apps\\late-service-control.exe", 92, 40092);
+    }
+
+    static void ServiceControlsWaitForQuestions() {
+        for (auto operation : {App::PendingOperation::ServiceStart,
+                               App::PendingOperation::ServiceStop,
+                               App::PendingOperation::ServiceRemove}) {
+            Fixture f;
+            f.app.askBusy_ = true; // проверяем обязательства без настоящего окна Ask
+            CheckAuto(Settings::SetBool(Settings::Key::kAutoCreatePresetRules, false),
+                      "cannot disable automatic rules for the service control test");
+            const auto id = IngestTestAccess::Park(Ingest::Instance(),
+                L"C:\\Apps\\service-control.exe", 91, 40091);
+            if (operation == App::PendingOperation::ServiceRemove) {
+                // Подтверждение удаления уже получено; SCM ещё не вызывался.
+                f.app.pendingOperation_ = operation;
+                f.app.DoServiceRemove();
+            } else {
+                f.app.DoServiceRun(operation == App::PendingOperation::ServiceStart);
+            }
+            CheckAuto(f.app.pendingOperation_ == operation && Ingest::Instance().IsPending(id) &&
+                      Ingest::Instance().waiting() == 1 && verdicts.empty() && f.app.queue_.ready(),
+                      "service control cleared a question or stopped before the user's answer");
+            CheckAuto(Ingest::Instance().AnswerOnce(id, RuleAction::Block) &&
+                      f.app.PrepareTransportStop() && !Ingest::Instance().waiting() && verdicts.size() == 1,
+                      "answered service control did not become ready to stop transport");
+            f.app.pendingOperation_ = App::PendingOperation::None;
+            portmaster_resume_connections();
+        }
+
+        Fixture f;
+        f.app.askBusy_ = true;
+        IngestWorkProbe::onConnectionsPaused = ParkDuringHandoff;
+        f.app.DoServiceRun(false);
+        IngestWorkProbe::onConnectionsPaused = nullptr;
+        CheckAuto(f.app.pendingOperation_ == App::PendingOperation::ServiceStop &&
+                  Ingest::Instance().waiting() == 1 && verdicts.empty() && f.app.queue_.ready(),
+                  "service control lost a request arriving during handoff");
+        f.app.pendingOperation_ = App::PendingOperation::None;
+        portmaster_resume_connections();
+    }
 
     struct BlockedCheck {
         HANDLE gate;
@@ -306,10 +351,66 @@ struct AppStorageTestAccess {
         const auto incoming = IngestTestAccess::ParkIgmp(Ingest::Instance(), 92, L"192.168.0.1", 0,
             ProtoFromNumber(2), Dir::In, true, L"224.0.0.1");
         f.app.DrainIngest();
-        CheckAuto(Ingest::Instance().IsPending(id) && f.app.queue_.contains(id) &&
-                  Ingest::Instance().IsPending(incoming) && f.app.queue_.contains(incoming) &&
-                  f.app.rules_.Count() == 0 && verdicts.empty(),
-                  "ambiguous IGMP request created an automatic rule");
+        CheckAuto(f.app.rules_.Count() == 0, "ambiguous IGMP request created an automatic rule");
+        // Неоднозначный владелец без подходящего правила получает Drop, а не Ask.
+        CheckAuto(!Ingest::Instance().IsPending(id) && !Ingest::Instance().IsPending(incoming) &&
+                  !Ingest::Instance().waiting() && f.app.queue_.empty() &&
+                  f.app.autoRequests_.empty() && !f.app.autoSignature_,
+                  "ambiguous IGMP request remained pending or entered automatic rule processing");
+        CheckAuto(verdicts.size() == 2 &&
+                  std::count(verdicts.begin(), verdicts.end(),
+                             std::pair{uint64_t{37}, pmkext::Verdict::Drop}) == 1 &&
+                  std::count(verdicts.begin(), verdicts.end(),
+                             std::pair{uint64_t{92}, pmkext::Verdict::Drop}) == 1,
+                  "ambiguous IGMP requests did not each receive exactly one Drop verdict");
+    }
+
+    static void IgmpDriverCallbacks() {
+        CheckAuto(Settings::SetBool(Settings::Key::kAutoCreatePresetRules, true), "setting write failed");
+        for (Dir direction : {Dir::Out, Dir::In}) {
+            Fixture f;
+            FlowStore::Instance().Reset();
+            IpAddr local, remote;
+            CheckAuto(ParseIpAddr(direction == Dir::Out ? L"192.0.2.1" : L"224.0.0.1", local) &&
+                      ParseIpAddr(direction == Dir::Out ? L"224.0.0.22" : L"192.168.0.1", remote),
+                      "invalid IGMP callback address");
+            // Проверяем настоящий путь callback без ручной подстановки pending и владельца.
+            pmkext::ConnectionFixedV4 event{};
+            event.external_connection_id = direction == Dir::Out ? 101 : 102;
+            event.direction = direction == Dir::In ? 1 : 0;
+            event.protocol = 2;
+            event.payload_layer = 3;
+            std::memcpy(event.local_ip, local.b, sizeof(event.local_ip));
+            std::memcpy(event.remote_ip, remote.b, sizeof(event.remote_ip));
+            on_connection_v4(&event, nullptr, 0);
+            CheckAuto(Ingest::Instance().waiting() == 1 && verdicts.empty() &&
+                      f.app.rules_.Count() == 0,
+                      "IGMP callback did not wait for automatic rule processing");
+            f.app.DrainIngest();
+            CheckAuto(!Ingest::Instance().waiting() && f.app.queue_.empty() &&
+                      f.app.autoRequests_.empty() && !f.app.autoSignature_ &&
+                      verdicts.size() == 1 && verdicts.front() ==
+                          std::pair{event.external_connection_id, pmkext::Verdict::PermanentAccept},
+                      "IGMP callback was not resolved exactly once by an automatic rule");
+            const auto rules = f.app.rules_.PostApps();
+            const bool outgoing = direction == Dir::Out;
+            CheckAuto(f.app.rules_.Count() == 1 && rules.size() == 1 &&
+                      rules.front().action == RuleAction::Allow &&
+                      rules.front().proto == ProtoFromNumber(2) && rules.front().dir == direction &&
+                      rules.front().conds == (CondProto | CondDirection | CondPidZero |
+                          (outgoing ? CondRemoteAddr : CondLocalAddr)) &&
+                      (outgoing ? rules.front().localAddrs : rules.front().remoteAddrs).empty() &&
+                      (outgoing ? rules.front().remoteAddrs : rules.front().localAddrs).size() == 1 &&
+                      (outgoing ? rules.front().remoteAddrs : rules.front().localAddrs).front().prefix == 4,
+                      "IGMP callback created an unrestricted rule or used the wrong direction");
+            event.external_connection_id += 100;
+            on_connection_v4(&event, nullptr, 0);
+            CheckAuto(!Ingest::Instance().waiting() && f.app.rules_.Count() == 1 &&
+                      verdicts.size() == 2 && verdicts.back() ==
+                          std::pair{event.external_connection_id, pmkext::Verdict::PermanentAccept},
+                      "subsequent IGMP callback did not reuse the automatic rule");
+        }
+        FlowStore::Instance().Reset();
     }
 
     static void IgmpSetting() {
@@ -1745,6 +1846,15 @@ void GenerationDialog() {
 } // анонимное пространство имён
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--service-control-only") {
+        TempDirectory dir;
+        std::wstring error;
+        CheckAuto(Settings::Open(dir.File(L"settings.db"), error), "cannot open test settings");
+        AppStorageTestAccess::ServiceControlsWaitForQuestions();
+        Settings::Close();
+        std::cout << "Service control pending tests passed\n";
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--generation-scan") {
         std::atomic_bool cancel{false};
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
@@ -1856,6 +1966,7 @@ int main(int argc, char** argv) {
     AppStorageTestAccess::IgmpInboundDisabledWhileQueued();
     AppStorageTestAccess::IgmpInboundManualIsolation();
     AppStorageTestAccess::IgmpAmbiguousOwner();
+    AppStorageTestAccess::IgmpDriverCallbacks();
     AppStorageTestAccess::IgmpSetting();
     AppStorageTestAccess::IgmpDisabledWhileQueued();
     AppStorageTestAccess::IgmpOldSession();

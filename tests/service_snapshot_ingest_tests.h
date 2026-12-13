@@ -1,4 +1,6 @@
 #pragma once
+#include "duplex_pipe/pipe_transport.h"
+#include <thread>
 
 namespace {
 
@@ -248,6 +250,135 @@ void TestServiceSnapshotInterfaceIdentity() {
           "SCM deferral did not retain the original interface name before pending");
     Check(ingest->AnswerOnce(pending.front().id, RuleAction::Block), "cannot settle interface identity test");
     ingest->EndDriverSession(fixture.session.End());
+}
+
+struct DesktopConnectionBarrierProbe {
+    static inline HANDLE paused = nullptr;
+    static void Paused() { SetEvent(paused); }
+};
+
+void TestDesktopConnectionBarrier() {
+    using Event = pipe_transport::UniqueHandle;
+    IngestWorkProbe::ResetDesktopConnections();
+    DesktopConnectionAttempt host, ndis;
+    Event paused{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    Event handedOff{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    Event entering{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    Event connected{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    Check(paused.IsValid() && handedOff.IsValid() && entering.IsValid() && connected.IsValid(),
+          "cannot create connection barrier test events");
+    DesktopConnectionBarrierProbe::paused = paused.Get();
+    bool acknowledged = false;
+    std::thread handoff([&] {
+        IngestWorkProbe::onConnectionsPaused = DesktopConnectionBarrierProbe::Paused;
+        acknowledged = portmaster_service_process_locally();
+        IngestWorkProbe::onConnectionsPaused = nullptr;
+        SetEvent(handedOff.Get());
+    });
+    const bool pausedInTime = WaitForSingleObject(paused.Get(), 5000) == WAIT_OBJECT_0;
+    std::thread next([&] {
+        SetEvent(entering.Get());
+        DesktopConnectionAttempt attempt;
+        if (attempt) SetEvent(connected.Get());
+    });
+    WaitForSingleObject(entering.Get(), 5000);
+    const bool noLateConnection = WaitForSingleObject(connected.Get(), 100) == WAIT_TIMEOUT;
+    host.Finish();
+    const bool waitsForBoth = WaitForSingleObject(handedOff.Get(), 100) == WAIT_TIMEOUT;
+    ndis.Finish();
+    const bool completed = WaitForSingleObject(handedOff.Get(), 5000) == WAIT_OBJECT_0;
+    const bool stillPaused = WaitForSingleObject(connected.Get(), 100) == WAIT_TIMEOUT;
+    portmaster_resume_connections();
+    handoff.join();
+    next.join();
+    Check(pausedInTime && noLateConnection && waitsForBoth && completed && acknowledged &&
+              stillPaused && WaitForSingleObject(connected.Get(), 0) == WAIT_OBJECT_0,
+          "handoff missed an in-flight connection or allowed a late session");
+
+    // Остановка должна разбудить заблокированную попытку, но не разрешить сессию.
+    Check(portmaster_service_process_locally(), "cannot pause an idle connection gate");
+    bool started = true;
+    std::thread stopping([&] { DesktopConnectionAttempt attempt; started = bool(attempt); });
+    portmaster_stop();
+    stopping.join();
+    Check(!started, "transport stop admitted a waiting connection attempt");
+    IngestWorkProbe::ResetDesktopConnections();
+}
+
+struct ServiceProxyHandoffProbe {
+    RuleStore& writer;
+    RuleStore& service;
+    ServiceSnapshotTestScope& fixture;
+    const AskRequest& request;
+    bool host;
+    uint64_t finalVersion = 0;
+    static inline ServiceProxyHandoffProbe* active = nullptr;
+
+    static void Stage(unsigned phase) {
+        auto& probe = *active;
+        if (phase == 0 && probe.host) {
+            Check(serviceMonitoring && Ingest::Instance().waiting() == 1,
+                  "desktop connection stopped SCM while a local verdict was pending");
+            probe.fixture.Publish(probe.request.pid, {L"ServiceA", L"ServiceB"});
+            Ingest::Instance().FlushVerdicts();
+            Check(!Ingest::Instance().waiting() && sentVerdicts.size() == 1 &&
+                      sentVerdicts.front().second == pmkext::Verdict::Block,
+                  "local SCM request was lost or never settled after desktop connected");
+        }
+        if (phase == 1) {
+            Check(probe.service.Count() == 2, "handoff did not load the initial rules");
+            Check(RulePresets::ApplyGenerated(probe.writer, RulePresets::GenerateIgmp()) == 2,
+                  "cannot save the late IGMP rules after handoff");
+            Check(probe.service.Count() == 2, "service unexpectedly shares desktop rule memory");
+        }
+        if (phase == 2) {
+            Check(probe.service.Count() == 4 && probe.service.PostApps().size() == 2,
+                  "disconnect after handoff retained stale service rules");
+            probe.finalVersion = probe.service.version();
+        }
+        if (phase == 3)
+            Check(probe.service.version() == probe.finalVersion,
+                  "duplicate disconnect reloaded service rules a second time");
+    }
+};
+
+void TestServiceProxyHandoff() {
+    for (bool host : {true, false}) {
+        ServiceSnapshotTestScope fixture;
+        wchar_t directory[MAX_PATH]{}, path[MAX_PATH]{};
+        Check(GetTempPathW(MAX_PATH, directory) && GetTempFileNameW(directory, L"fxh", 0, path),
+              "cannot create isolated handoff database");
+        struct Cleanup {
+            const wchar_t* path;
+            ~Cleanup() {
+                for (const wchar_t* suffix : {L"", L"-wal", L"-shm"})
+                    DeleteFileW((std::wstring(path) + suffix).c_str());
+            }
+        } cleanup{path};
+        RuleStore writer, service;
+        std::wstring error;
+        Check(writer.AttachDatabase(path, error), "cannot attach handoff rules database");
+        const AskRequest request = Request(L"C:\\Apps\\service-handoff.exe", Proto::Udp, 50001);
+        AddSharedServiceRules(writer, request, RuleScope::Global, RuleAction::Allow);
+        Check(service.LoadOnce(path, error), "cannot load initial handoff rules");
+        Ingest::Instance().Attach(&service, nullptr, IngestMode::Service);
+        Ingest::Instance().BeginDriverSession(fixture.session.Begin());
+        serviceMonitoring = true;
+        if (host) {
+            fixture.Publish(request.pid, {L"ServiceA"});
+            serviceSnapshotCurrent = false;
+            IngestTestAccess::ReceivePacket(Ingest::Instance(), fixture.session, request, 88, {});
+            Check(Ingest::Instance().waiting() == 1 && sentVerdicts.empty(),
+                  "handoff test did not park a local SCM request");
+        }
+        ServiceProxyHandoffProbe probe{writer, service, fixture, request, host};
+        ServiceProxyHandoffProbe::active = &probe;
+        if (host) IngestWorkProbe::ServiceProxyHandoff(path, ServiceProxyHandoffProbe::Stage);
+        else IngestWorkProbe::NdisServiceProxyHandoff(path, ServiceProxyHandoffProbe::Stage);
+        ServiceProxyHandoffProbe::active = nullptr;
+        Ingest::Instance().EndDriverSession(fixture.session.End());
+        Ingest::Instance().Detach();
+    }
 }
 
 } // namespace

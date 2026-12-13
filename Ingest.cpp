@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstdio>
 #include <cwctype>
 #include <iterator>
@@ -40,6 +41,36 @@ namespace {
 SRWLOCK                     g_driverLock = SRWLOCK_INIT;
 // Оба маршрута службы перечитывают общую БД и политику независимо друг от друга.
 std::mutex                  g_serviceReloadMutex;
+// Общий барьер двух desktop-транспортов. Он не держит замки вердиктов и
+// не мешает reader-ам дочитать запросы, пока UI ждёт завершения подключения.
+std::mutex                  g_desktopConnectionsMutex;
+std::condition_variable     g_desktopConnectionsChanged;
+unsigned                    g_desktopConnectionAttempts = 0;
+bool                        g_desktopConnectionsPaused = false;
+bool                        g_desktopConnectionsStopped = false;
+
+void ResetDesktopConnections() {
+    std::lock_guard lock(g_desktopConnectionsMutex);
+    g_desktopConnectionsPaused = false;
+    g_desktopConnectionsStopped = false;
+    g_desktopConnectionsChanged.notify_all();
+}
+
+void PauseDesktopConnections() {
+    std::unique_lock lock(g_desktopConnectionsMutex);
+    g_desktopConnectionsPaused = true;
+#ifdef FIREWALLX_TEST_VERDICTS
+    if (IngestWorkProbe::onConnectionsPaused) IngestWorkProbe::onConnectionsPaused();
+#endif
+    g_desktopConnectionsChanged.wait(lock, [] { return !g_desktopConnectionAttempts; });
+}
+
+void StopDesktopConnections() {
+    std::lock_guard lock(g_desktopConnectionsMutex);
+    g_desktopConnectionsStopped = true;
+    g_desktopConnectionsChanged.notify_all();
+}
+
 struct DriverControlLock {
     DriverControlLock() noexcept { AcquireSRWLockExclusive(&g_driverLock); }
     ~DriverControlLock() { ReleaseSRWLockExclusive(&g_driverLock); }
@@ -381,6 +412,11 @@ void ProxyConnectionChanged(
 ProxySessionResult RunProxySession(pmkext::KextClient* driver,
                                    bool& startupSignalled,
                                    DWORD& error) {
+    DesktopConnectionAttempt connecting;
+    if (!connecting) {
+        error = ERROR_OPERATION_ABORTED;
+        return ProxySessionResult::Stopped;
+    }
     const HANDLE proxyReady = OpenEventW(
         SYNCHRONIZE | EVENT_MODIFY_STATE,
         FALSE,
@@ -465,6 +501,7 @@ ProxySessionResult RunProxySession(pmkext::KextClient* driver,
     driver->g_running = true;
     g_driverReady.store(true, std::memory_order_release);
     SignalDriverStart(ERROR_SUCCESS, startupSignalled);
+    connecting.Finish();
 
     HANDLE waits[2] = { g_driverWake, g_proxyWake };
     const DWORD waitStatus = WaitForMultipleObjects(
@@ -534,6 +571,11 @@ void RunDesktopDriver(pmkext::KextClient* driver, bool& startupSignalled) {
         }
     }
 
+    DesktopConnectionAttempt connecting;
+    if (!connecting) {
+        SignalDriverStart(ERROR_OPERATION_ABORTED, startupSignalled);
+        return;
+    }
     if (!driver->open()) {
         SignalDriverStart(driver->lastError(), startupSignalled);
         return;
@@ -565,6 +607,7 @@ void RunDesktopDriver(pmkext::KextClient* driver, bool& startupSignalled) {
     driver->g_running = true;
     g_driverReady.store(true, std::memory_order_release);
     SignalDriverStart(ERROR_SUCCESS, startupSignalled);
+    connecting.Finish();
     RunMaintenanceLoop(driver);
 
     g_driverReady.store(false, std::memory_order_release);
@@ -636,8 +679,11 @@ void ServiceProxyConnectionChanged(
 
     if (event == duplex_pipe::ClientConnectionEvent::Disconnected) {
         AcquireSRWLockExclusive(&proxy->processLock);
+        const bool wasConnected = proxy->clientConnected;
         proxy->clientConnected = false;
-        SwitchServiceToLocalLocked(*proxy, false);
+        // После handoff окно могло сохранить ещё одно правило при дочитывании
+        // запросов. Фактический уход клиента всегда публикует окончательную БД.
+        SwitchServiceToLocalLocked(*proxy, wasConnected);
         ReleaseSRWLockExclusive(&proxy->processLock);
         return;
     }
@@ -648,8 +694,9 @@ void ServiceProxyConnectionChanged(
     Ingest::Instance().SetAppInterfacesActive(false);
     Ingest::Instance().SourceChanged(false);
     proxy->processLocally = false;
-    // Пока все записи получает desktop, локальному matcher-у снимок не нужен.
-    ServiceInfo::SetMonitoring(false);
+    // Уже принятые локальные запросы могут ждать свежий снимок SCM. Они не
+    // пересылаются окну, поэтому монитор работает до их обычного разрешения.
+    // Сама подписка не выполняет периодический опрос.
     // Сигнал выставляется под тем же барьером, что и маршрут. Следующая запись
     // драйвера не начнёт пересылку раньше этой точки.
     if (proxy->proxyReady) SetEvent(proxy->proxyReady);
@@ -914,6 +961,32 @@ void ForgetSniOnConnectionEnd(const End* connection) {
 
 } // namespace
 
+DesktopConnectionAttempt::DesktopConnectionAttempt() {
+    std::unique_lock lock(g_desktopConnectionsMutex);
+    g_desktopConnectionsChanged.wait(lock, [] {
+        return !g_desktopConnectionsPaused || g_desktopConnectionsStopped;
+    });
+    if (!g_desktopConnectionsStopped) {
+        ++g_desktopConnectionAttempts;
+        active_ = true;
+    }
+}
+
+DesktopConnectionAttempt::~DesktopConnectionAttempt() { Finish(); }
+
+void DesktopConnectionAttempt::Finish() {
+    if (!active_) return;
+    std::lock_guard lock(g_desktopConnectionsMutex);
+    active_ = false;
+    if (!--g_desktopConnectionAttempts) g_desktopConnectionsChanged.notify_all();
+}
+
+void portmaster_resume_connections() {
+    std::lock_guard lock(g_desktopConnectionsMutex);
+    g_desktopConnectionsPaused = false;
+    g_desktopConnectionsChanged.notify_all();
+}
+
 #ifdef FIREWALLX_TEST_VERDICTS
 // Регрессионная цель перехватывает ответы и сброс кеша без реального драйвера.
 bool test_process_verdict(DriverVerdictRequest request, pmkext::Verdict verdict);
@@ -1145,6 +1218,25 @@ DWORD portmaster_set_app_sources(const std::wstring& path, const SocksProxy::Add
 }
 
 #ifdef FIREWALLX_TEST_VERDICTS
+void IngestWorkProbe::ResetDesktopConnections() { ::ResetDesktopConnections(); }
+
+void IngestWorkProbe::ServiceProxyHandoff(const std::wstring& path, void (*check)(unsigned)) {
+    pmkext::KextClient driver;
+    ServiceProxyContext proxy;
+    proxy.driver = &driver;
+    proxy.rulesPath = &path;
+    ServiceProxyConnectionChanged(&proxy, duplex_pipe::ClientConnectionEvent::Connected);
+    check(0);
+    SwitchServiceToLocal(proxy, true);
+    check(1);
+    // Тест не открывает устройство: отключение не должно запрашивать IOCTL.
+    driver.setProcessEventsEnabled(true);
+    ServiceProxyConnectionChanged(&proxy, duplex_pipe::ClientConnectionEvent::Disconnected);
+    check(2);
+    ServiceProxyConnectionChanged(&proxy, duplex_pipe::ClientConnectionEvent::Disconnected);
+    check(3);
+}
+
 void IngestWorkProbe::SetRoutePolicyDriver(pmkext::KextClient* driver) {
     const DriverControlLock lock;
     g_driver = driver;
@@ -1180,6 +1272,10 @@ bool portmaster_service_connected() {
 }
 
 bool portmaster_service_process_locally() {
+    // Даже если оба pipe ещё отсутствуют, начатое подключение должно закончиться
+    // до выбора сессий для handoff. После барьера новый маршрут не появится
+    // между дочитыванием запросов и portmaster_stop.
+    PauseDesktopConnections();
     pipe_transport::UniqueHandle disconnected;
     AcquireSRWLockShared(&g_driverLock);
     const uint64_t expected = g_servicePipe ? g_verdictSession.active() : 0;
@@ -1279,11 +1375,12 @@ void portmaster_start(HWND failureWindow, UINT failureMessage,
         NotifyDriverStartFailure(failureWindow, failureMessage, totalsError);
         return;
     }
-    firewallxndisfilter_start();
     AcquireSRWLockShared(&g_driverLock);
     const bool alreadyStarted = g_driver != nullptr;
     ReleaseSRWLockShared(&g_driverLock);
     if (alreadyStarted) return;
+    ResetDesktopConnections();
+    firewallxndisfilter_start();
 
     auto* const driver = new (std::nothrow) pmkext::KextClient(
         &pmkext::ProcessTable::Instance());
@@ -1385,6 +1482,8 @@ void portmaster_start(HWND failureWindow, UINT failureMessage,
 }
 
 void portmaster_stop() {
+    // Будим также попытки, ожидающие отмены handoff: join не должен ждать UI.
+    StopDesktopConnections();
     firewallxndisfilter_stop();
     g_driverStop.store(true, std::memory_order_relaxed);
 

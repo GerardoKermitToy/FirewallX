@@ -131,7 +131,7 @@ bool IsAutomaticIgmp(const AskRequest& request) {
 // создавалось бы из обработчика кнопки предыдущего окна.
 constexpr UINT kMsgPumpAsk           = WM_APP + 1;
 constexpr UINT kMsgTray              = WM_APP + 2;
-constexpr UINT kMsgContinueExit      = WM_APP + 3;
+constexpr UINT kMsgContinueOperation = WM_APP + 3;
 constexpr UINT kMsgServiceInfoChanged = WM_APP + 4;
 constexpr UINT kMsgMonitorReady       = WM_APP + 5;
 constexpr UINT kMsgDriverStartFailed = WM_APP + 6;
@@ -603,7 +603,9 @@ private:
     void ShowAtStartup(int cmdShow, bool startInTray);
     void HideToTray();
     void RestoreFromTray();
-    bool ShowPendingBeforeExit();
+    bool ShowPendingBeforeStop();
+    bool PrepareTransportStop();
+    void ContinuePendingOperation();
     void RequestExit();
     void ShowTrayMenu(POINT pt);
     void UpdateTrayTip();
@@ -753,7 +755,9 @@ private:
     bool         trayDoubleClick_ = false;
     bool         askBusy_    = false;
     bool         exiting_    = false;   // истинный выход, а не сворачивание
-    bool         exitPending_ = false;  // выход продолжится после решений
+    enum class PendingOperation { None, Exit, ServiceStart, ServiceStop, ServiceRemove };
+    PendingOperation pendingOperation_ = PendingOperation::None;
+    bool         preparingTransportStop_ = false;
     FirewallX::ServiceState svc_;
     // Новые группы наследуют общий режим; ручные переключения — исключения из него.
     bool expandedByDefault_ = false;
@@ -1220,12 +1224,12 @@ LRESULT App::WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         PumpAsk();
         return 0;
 
-    case kMsgContinueExit:
-        if (exitPending_) RequestExit();
+    case kMsgContinueOperation:
+        if (!preparingTransportStop_) ContinuePendingOperation();
         return 0;
 
     case kMsgDriverStartFailed:
-        if (!exiting_ && !exitPending_) ShowDriverInstruction();
+        if (!exiting_ && pendingOperation_ == PendingOperation::None) ShowDriverInstruction();
         return 0;
 
     case kMsgServiceInfoChanged:
@@ -1948,11 +1952,11 @@ void App::RestoreFromTray() {
     Tick();
 }
 
-bool App::ShowPendingBeforeExit() {
+bool App::ShowPendingBeforeStop() {
     if (!Ingest::Instance().waiting()) return false;
 
-    // Запросы нельзя оставлять в скрытом окне или на паузе: пользователь
-    // попросил завершить программу, поэтому сначала должен решить каждый из них.
+    // Запросы нельзя оставлять в скрытом окне или на паузе: до выхода либо
+    // управления службой пользователь должен разрешить все обязательства.
     if (!WindowShown()) RestoreFromTray();
     DrainIngest();
     if (queue_.empty() && !ask_.visible() && !askBusy_ && autoRequestIds_.empty()) {
@@ -1971,28 +1975,48 @@ bool App::ShowPendingBeforeExit() {
     return true;
 }
 
+bool App::PrepareTransportStop() {
+    if (preparingTransportStop_) return false;
+    preparingTransportStop_ = true;
+    struct Reset {
+        bool& flag;
+        ~Reset() { flag = false; }
+    } reset{preparingTransportStop_};
+
+    // Барьер обязателен даже без подключённых pipe: фоновая попытка могла ещё
+    // не опубликовать сессию. После handoff дочитываем все прежние записи.
+    if (!portmaster_service_process_locally()) {
+        pendingOperation_ = PendingOperation::None;
+        portmaster_resume_connections();
+        return false;
+    }
+    Tick();
+    if (ShowPendingBeforeStop()) return false;
+    if (!portmaster_service_flush_verdicts()) {
+        pendingOperation_ = PendingOperation::None;
+        portmaster_resume_connections();
+        return false;
+    }
+    return true;
+}
+
+void App::ContinuePendingOperation() {
+    switch (pendingOperation_) {
+    case PendingOperation::Exit: RequestExit(); break;
+    case PendingOperation::ServiceStart: DoServiceRun(true); break;
+    case PendingOperation::ServiceStop: DoServiceRun(false); break;
+    case PendingOperation::ServiceRemove: DoServiceRemove(); break;
+    case PendingOperation::None: break;
+    }
+}
+
 void App::RequestExit() {
     if (!hwnd_) return;
 
-    exitPending_ = true;
-    if (ShowPendingBeforeExit()) return;
+    pendingOperation_ = PendingOperation::Exit;
+    if (!PrepareTransportStop()) return;
 
-    // Служба прекращает пересылку, а reader каждого pipe обрабатывает все
-    // записи, отправленные до переключения, прежде чем проверять pending.
-    if (portmaster_service_connected() || firewallxndisfilter_service_connected()) {
-        if (!portmaster_service_process_locally()) {
-            exitPending_ = false;
-            return;
-        }
-        Tick();
-        if (ShowPendingBeforeExit()) return;
-        if (!portmaster_service_flush_verdicts()) {
-            exitPending_ = false;
-            return;
-        }
-    }
-
-    exitPending_ = false;
+    pendingOperation_ = PendingOperation::None;
     exiting_ = true;
     RefreshServiceState();
     portmaster_prepare_desktop_exit(svc_.installed);
@@ -2079,11 +2103,16 @@ void App::DoServiceInstall() {
 }
 
 void App::DoServiceRemove() {
-    DeferVisibleAsk();
-    const std::wstring q = LoadStringResFmt(IDS_SVC_REMOVE_CONFIRM_FMT,
-                                            AppInfo::kServiceName);
-    if (Ui::ShowMessage(hwnd_, q.c_str(), LoadStringRes(IDS_SERVICE_TITLE).c_str(), MB_ICONWARNING | MB_YESNO) != IDYES)
-        return;
+    if (pendingOperation_ != PendingOperation::ServiceRemove) {
+        DeferVisibleAsk();
+        const std::wstring q = LoadStringResFmt(IDS_SVC_REMOVE_CONFIRM_FMT,
+                                                AppInfo::kServiceName);
+        if (Ui::ShowMessage(hwnd_, q.c_str(), LoadStringRes(IDS_SERVICE_TITLE).c_str(), MB_ICONWARNING | MB_YESNO) != IDYES)
+            return;
+    }
+    pendingOperation_ = PendingOperation::ServiceRemove;
+    if (!PrepareTransportStop()) return;
+    pendingOperation_ = PendingOperation::None;
 
     std::wstring err;
     portmaster_stop();
@@ -2105,7 +2134,10 @@ void App::DoServiceRemove() {
 }
 
 void App::DoServiceRun(bool start) {
-    DeferVisibleAsk();
+    pendingOperation_ = start ? PendingOperation::ServiceStart : PendingOperation::ServiceStop;
+    if (!PrepareTransportStop()) return;
+    pendingOperation_ = PendingOperation::None;
+
     std::wstring err;
     portmaster_stop();
     const bool ok = start ? FirewallX::ServiceStart(err) : FirewallX::ServiceStop(err);
@@ -3070,8 +3102,9 @@ void App::Tick() {
 
     ProcessAutoRules();
     PumpAsk();      // покажет отложенный запрос, когда истечёт пауза
-    if (exitPending_ && !Ingest::Instance().waiting() && hwnd_) [[unlikely]]
-        PostMessageW(hwnd_, kMsgContinueExit, 0, 0);
+    if (pendingOperation_ != PendingOperation::None && !preparingTransportStop_ &&
+        !Ingest::Instance().waiting() && hwnd_) [[unlikely]]
+        PostMessageW(hwnd_, kMsgContinueOperation, 0, 0);
 }
 
 void App::RebuildRows() {

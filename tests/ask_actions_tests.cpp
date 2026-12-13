@@ -52,6 +52,7 @@ uint64_t serviceRefreshCompleted = 0;
 bool deferServiceRefresh = false;
 uint64_t serviceSnapshotVersion = 1;
 bool serviceSnapshotCurrent = true;
+bool serviceMonitoring = true;
 DriverVerdictSession* captureSession = nullptr;
 std::vector<std::pair<uint64_t, pmkext::Verdict>> sentVerdicts;
 size_t driverCacheClears = 0;
@@ -9191,7 +9192,7 @@ bool SameName(const std::wstring& a, const std::wstring& b) { return EqualNoCase
 std::vector<ServiceEntry> All(bool) { return {}; }
 std::wstring DisplayName(const std::wstring& name) { return name; }
 bool Installed(const std::wstring&) { return true; }
-void SetMonitoring(bool) {}
+void SetMonitoring(bool enabled) { serviceMonitoring = enabled; }
 void SetNotification(HWND, UINT) {}
 void SetNotificationEvent(HANDLE) {}
 bool OwnServiceExpected(bool& expected) { expected = false; return true; }
@@ -9303,6 +9304,13 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string(argv[1]) == "--payload-only") {
             TestRuleEditorPayload();
             std::cout << "Rule payload tests passed\n";
+            WSACleanup();
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--service-handoff-only") {
+            TestDesktopConnectionBarrier();
+            TestServiceProxyHandoff();
+            std::cout << "Service handoff tests passed\n";
             WSACleanup();
             return 0;
         }

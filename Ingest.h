@@ -50,6 +50,21 @@ void on_connection_v6(const pmkext::ConnectionFixedV6* event_, const uint8_t* pa
 void portmaster_start(HWND failureWindow = nullptr, UINT failureMessage = 0,
                       pmkext::KextClient::LogLineCallback onLogLine = nullptr);
 void portmaster_stop();
+// Барьер только для начала desktop-маршрута, не для работающих reader-ов.
+// Перед остановкой оба источника завершают начатое подключение; новые ждут
+// отмены операции либо окончательной остановки транспорта.
+class DesktopConnectionAttempt final {
+public:
+    DesktopConnectionAttempt();
+    ~DesktopConnectionAttempt();
+    DesktopConnectionAttempt(const DesktopConnectionAttempt&) = delete;
+    DesktopConnectionAttempt& operator=(const DesktopConnectionAttempt&) = delete;
+    explicit operator bool() const { return active_; }
+    void Finish();
+private:
+    bool active_ = false;
+};
+void portmaster_resume_connections();
 // Перед завершением desktop: при установленной FirewallXSvc сохранить
 // регистрацию драйвера и перевести её в SERVICE_BOOT_START.
 void portmaster_prepare_desktop_exit(bool serviceInstalled);
@@ -61,8 +76,10 @@ DWORD portmaster_abort_udp_flow(const IpAddr& local, uint16_t localPort,
                                 const IpAddr& remote, uint16_t remotePort);
 // Истина только пока оконный процесс имеет активное соединение с pipe службы.
 bool portmaster_service_connected();
-// Попросить службу самостоятельно обрабатывать записи драйвера и дождаться
-// завершения обработки всех ранее полученных оконным процессом записей.
+// Закрыть начало новых desktop-маршрутов, дождаться уже начатых подключений,
+// попросить службу самостоятельно обрабатывать записи драйвера и дождаться
+// обработки всех ранее полученных оконным процессом записей. Новые подключения
+// остаются на паузе до portmaster_stop либо portmaster_resume_connections.
 bool portmaster_service_process_locally();
 // Перед закрытием pipe дождаться, пока служба прочитает отправленные ответы.
 bool portmaster_service_flush_verdicts();

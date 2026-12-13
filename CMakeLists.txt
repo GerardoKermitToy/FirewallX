@@ -455,6 +455,8 @@ if(FIREWALLX_BUILD_TESTS)
     target_compile_definitions(auto_rules_tests PRIVATE FIREWALLX_TEST_VERDICTS)
     add_test(NAME auto_rules COMMAND auto_rules_tests)
     set_tests_properties(auto_rules PROPERTIES TIMEOUT 60 RESOURCE_LOCK firewallx_ui)
+    add_test(NAME service_control_pending COMMAND auto_rules_tests --service-control-only)
+    set_tests_properties(service_control_pending PROPERTIES TIMEOUT 30 LABELS "no-driver" RESOURCE_LOCK firewallx_ui)
 
     add_executable(tray_storage_tests
         tests/tray_storage_tests.cpp tests/debug_window_tests.cpp
@@ -727,6 +729,8 @@ if(FIREWALLX_BUILD_TESTS)
     endif()
     # Медленные проверки окон запускаются отдельно, не конкурируя за фокус.
     add_test(NAME ask_actions COMMAND ask_actions_tests --ctest-main)
+    add_test(NAME service_transport_handoff COMMAND ask_actions_tests --service-handoff-only)
+    set_tests_properties(service_transport_handoff PROPERTIES TIMEOUT 30 LABELS "no-driver")
     add_test(NAME service_snapshot_verdict COMMAND ask_actions_tests --service-snapshot-only)
     set_tests_properties(service_snapshot_verdict PROPERTIES TIMEOUT 30 LABELS "no-driver")
     add_test(NAME ndis_service_policy COMMAND ask_actions_tests --ndis-service-policy-only)

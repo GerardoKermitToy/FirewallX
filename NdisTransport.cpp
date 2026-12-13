@@ -18,6 +18,7 @@
 #include <vector>
 
 #ifdef FIREWALLX_TEST_VERDICTS
+#include "tests/ingest_work_probe.h"
 DriverVerdictRequest test_firewallxndisfilter_register_request(uint64_t id);
 bool test_firewallxndisfilter_process_verdict(DriverVerdictRequest request,
                                      firewallxndisfilter::Client::Verdict verdict);
@@ -79,6 +80,7 @@ struct ServiceRoute {
     duplex_pipe::Server server{ duplex_pipe::Channel::FirewallXNdisFilter };
     SRWLOCK lock = SRWLOCK_INIT;
     bool local = true;
+    bool connected = false;
     HANDLE proxyReady = nullptr;
     std::wstring rulesPath = ModuleDirFile(AppInfo::kRulesDb);
     // Единственный Run-поток повторно использует буфер пересылки.
@@ -95,10 +97,16 @@ void SwitchLocal(ServiceRoute& route, bool reload) {
 void ServiceConnectionChanged(void* context, duplex_pipe::ClientConnectionEvent event) noexcept {
     auto& route = *static_cast<ServiceRoute*>(context);
     if (event == duplex_pipe::ClientConnectionEvent::Disconnected) {
-        SwitchLocal(route, false);
+        AcquireSRWLockExclusive(&route.lock);
+        // Handoff ещё не означает уход окна: оно могло дочитать запросы и
+        // сохранить новые правила. Повторный callback после ошибки не грузит их снова.
+        if (std::exchange(route.connected, false)) Events().ReloadServiceRules(route.rulesPath);
+        route.local = true;
+        ReleaseSRWLockExclusive(&route.lock);
         return;
     }
     AcquireSRWLockExclusive(&route.lock);
+    route.connected = true;
     route.local = false;
     if (route.proxyReady) SetEvent(route.proxyReady);
     ReleaseSRWLockExclusive(&route.lock);
@@ -114,6 +122,7 @@ bool ForwardRecord(ServiceRoute* route) {
         if (!sent) [[unlikely]] {
             // Эта же запись обрабатывается локально уже по свежей политике.
             Events().ReloadServiceRules(route->rulesPath);
+            route->connected = false;
             route->local = true;
         }
     }
@@ -207,6 +216,8 @@ void ProxyConnectionChanged(void* context, duplex_pipe::ClientConnectionEvent ev
 }
 
 DWORD RunProxy(HANDLE serviceChanged) {
+    DesktopConnectionAttempt connecting;
+    if (!connecting) return ERROR_OPERATION_ABORTED;
     Event ready{ OpenEventW(SYNCHRONIZE | EVENT_MODIFY_STATE, FALSE, kProxyReady) };
     if (!ready.IsValid()) return GetLastError();
     ResetEvent(ready.Get());
@@ -229,6 +240,7 @@ DWORD RunProxy(HANDLE serviceChanged) {
         g_ready.store(connected, std::memory_order_release);
         ReleaseSRWLockShared(&g_lock);
         if (connected) {
+            connecting.Finish();
             while (!g_stop.load()) {
                 const DWORD wait = WaitForMultipleObjects(2, waits, FALSE, 1000);
                 if (wait != WAIT_TIMEOUT) {
@@ -390,6 +402,11 @@ void RunDirect(bool service) {
         if (SUCCEEDED(activated)) activated = ndis_binding::EnsureBindings(g_stop, attached, targets, &rebound);
         if (SUCCEEDED(activated) && rebound) activated = CheckAdapterCoverage(client, targets);
     }
+    std::optional<DesktopConnectionAttempt> connecting;
+    if (!service && SUCCEEDED(activated) && !g_stop.load()) {
+        connecting.emplace();
+        if (!*connecting) activated = E_ABORT;
+    }
     if (SUCCEEDED(activated) && !g_stop.load()) {
         std::optional<ServiceRoute> route;
         Event localRequest, localReady, proxyReady, proxyAvailable;
@@ -415,6 +432,7 @@ void RunDirect(bool service) {
                 const HANDLE thread = CreateThread(nullptr, 0, ReadEvents, &reader, 0, nullptr);
                 if (thread) {
                     g_ready.store(true, std::memory_order_release);
+                    if (connecting) connecting->Finish();
                     // Запрос статистики независим от таблиц Windows и основного драйвера.
                     HANDLE waits[]{ g_wake, thread, adapterAdded.Get(), localRequest.Get() };
                     constexpr ULONGLONG kReconcileIntervalMs = 5 * 60 * 1000;
@@ -594,6 +612,21 @@ DWORD firewallxndisfilter_clear_cache() {
     return SendControlCommand(Client::Command::ClearCache);
 #endif
 }
+
+#ifdef FIREWALLX_TEST_VERDICTS
+void IngestWorkProbe::NdisServiceProxyHandoff(const std::wstring& path, void (*check)(unsigned)) {
+    ServiceRoute route;
+    route.rulesPath = path;
+    ServiceConnectionChanged(&route, duplex_pipe::ClientConnectionEvent::Connected);
+    check(0);
+    SwitchLocal(route, true);
+    check(1);
+    ServiceConnectionChanged(&route, duplex_pipe::ClientConnectionEvent::Disconnected);
+    check(2);
+    ServiceConnectionChanged(&route, duplex_pipe::ClientConnectionEvent::Disconnected);
+    check(3);
+}
+#endif
 
 bool firewallxndisfilter_running() { return g_ready.load(std::memory_order_acquire); }
 
