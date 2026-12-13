@@ -559,8 +559,13 @@ void FlowStore::MoveCurrentFlowLocked(const FlowKey& key,
 FlowStore::ConnectionRecord& FlowStore::StartConnectionLocked(
     const FlowKey& key, ConnectionOwnerIndexEntry& owner, DWORD pid,
     ULONGLONG now, bool forceNew) {
-    ConnectionRecord* current = owner.connectionGeneration
-        ? CurrentConnectionLocked(key, owner) : nullptr;
+    return StartConnectionLocked(key, owner, pid, now, forceNew,
+                                 CurrentConnectionLocked(key, owner));
+}
+
+FlowStore::ConnectionRecord& FlowStore::StartConnectionLocked(
+    const FlowKey& key, ConnectionOwnerIndexEntry& owner, DWORD pid,
+    ULONGLONG now, bool forceNew, ConnectionRecord* current) {
     if (forceNew && owner.connectionGeneration) [[unlikely]] {
         if (current) {
             current->retired = true;
@@ -1342,7 +1347,7 @@ void FlowStore::ApplyTcpSnapshotLocked(
         if (!owner.ended || forceNew) {
             connection = &StartConnectionLocked(
                 row.key, owner, owner.ownerAmbiguous ? 0 : targetPid,
-                now, forceNew || systemReopened);
+                now, forceNew || systemReopened, connection);
         }
 
         owner.lastSystemRevision = revision;
@@ -1498,9 +1503,10 @@ void FlowStore::ApplyUdpSnapshotLocked(uint16_t family, uint64_t revision,
             ConnectionOwnerIndexEntry& owner = syntheticOwner->second;
             const DWORD targetPid = socket.second.ownerAmbiguous
                 ? 0 : socket.second.pid;
-            if (owner.pid != targetPid && !owner.ended)
+            if (owner.pid != targetPid && !owner.ended) {
                 MoveCurrentFlowLocked(key, owner, targetPid);
-            synthetic = CurrentConnectionLocked(key, owner);
+                synthetic = CurrentConnectionLocked(key, owner);
+            }
             owner.ownerAmbiguous = socket.second.ownerAmbiguous;
             owner.lastSystemRevision = revision;
             owner.lastAccessAt = now;
@@ -1537,20 +1543,24 @@ void FlowStore::ApplyUdpSnapshotLocked(uint16_t family, uint64_t revision,
             continue;
         }
 
-        ConnectionOwnerIndexEntry& owner = OwnerLocked(key, now);
+        ConnectionOwnerIndexEntry& owner = syntheticOwner == index->end()
+            ? OwnerLocked(key, now) : syntheticOwner->second;
+        owner.lastAccessAt = now;
         const DWORD targetPid = socket.second.ownerAmbiguous
             ? 0 : socket.second.pid;
-        if (owner.pid != targetPid && !owner.ended)
+        ConnectionRecord* connection = synthetic;
+        if (owner.pid != targetPid && !owner.ended) {
             MoveCurrentFlowLocked(key, owner, targetPid);
+            connection = CurrentConnectionLocked(key, owner);
+        }
         owner.ownerAmbiguous = socket.second.ownerAmbiguous;
         owner.lastSystemRevision = revision;
 
-        ConnectionRecord* connection = CurrentConnectionLocked(key, owner);
         const bool systemReopened = connection && connection->removeAfter &&
             !connection->endReceived && !connection->driverBacked;
         if (!owner.ended) {
             connection = &StartConnectionLocked(
-                key, owner, targetPid, now, systemReopened);
+                key, owner, targetPid, now, systemReopened, connection);
         }
         if (connection) {
             if (!owner.ended && !connection->blockedAt &&

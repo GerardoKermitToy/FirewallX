@@ -391,6 +391,180 @@ void TestTwoCurrentSystemTrafficTables() {
           "returning system row reused stale connection state");
 }
 
+FlowStore::SystemSnapshot SnapshotFor(const FlowKey& key, DWORD pid) {
+    FlowStore::SystemSnapshot snapshot;
+    const bool ipv6 = key.local.family == AF_INET6;
+    if (key.proto == Proto::Tcp) {
+        (ipv6 ? snapshot.tcpV6Valid : snapshot.tcpV4Valid) = true;
+        auto& rows = ipv6 ? snapshot.tcpV6 : snapshot.tcpV4;
+        rows.push_back({ key, pid, MIB_TCP_STATE_ESTAB });
+    } else {
+        (ipv6 ? snapshot.udpV6Valid : snapshot.udpV4Valid) = true;
+        auto& rows = ipv6 ? snapshot.udpV6 : snapshot.udpV4;
+        rows.push_back({ key.local, key.lport, pid });
+    }
+    return snapshot;
+}
+
+void TestSystemSnapshotsReuseMovedConnection() {
+    FlowStore& store = FlowStore::Instance();
+    const DWORD confirmedPid = GetCurrentProcessId();
+    for (FlowKey key : { Tcp4(43110), Tcp6(43111), Udp4(53110, 0), Udp6(53111, 0) })
+    for (DWORD initialPid : { DWORD{ 0 }, DWORD{ 4 } }) {
+        store.Reset();
+        if (key.proto == Proto::Udp) {
+            key.remote = IpAddr{};
+            key.remote.family = key.local.family;
+        }
+        OpenDriverFlow(key, initialPid);
+        store.AddBandwidth(key, 17, 9);
+        const auto before = Take();
+        const auto* previous = Connection(Process(before, initialPid), key);
+        Check(previous != nullptr, "snapshot reuse has no initial connection");
+        const uint64_t generation = previous->generation;
+
+        // Два стабильных снимка, перенос PID, конфликт владельцев и подтверждение.
+        for (int phase = 0; phase < 6; ++phase) {
+            const DWORD pid = phase < 2 ? initialPid : confirmedPid;
+            const bool ambiguous = phase == 4;
+            auto snapshot = SnapshotFor(key, pid);
+            if (ambiguous) {
+                if (key.proto == Proto::Tcp) {
+                    auto& rows = snapshot.tcpV4Valid ? snapshot.tcpV4 : snapshot.tcpV6;
+                    auto duplicate = rows.front();
+                    duplicate.pid += 4;
+                    rows.push_back(duplicate);
+                } else {
+                    auto& rows = snapshot.udpV4Valid ? snapshot.udpV4 : snapshot.udpV6;
+                    rows.push_back({ key.local, key.lport, pid + 4 });
+                }
+            }
+            store.ReplaceSystemSnapshot(snapshot);
+            const auto view = Take();
+            const DWORD expectedPid = ambiguous ? 0 : pid;
+            const auto* current = Connection(Process(view, expectedPid), key);
+            Check(current && current->generation == generation && current->pid == expectedPid &&
+                  current->systemBacked && current->driverBacked && !current->retired &&
+                  !current->removeAfter && !current->endReceived &&
+                  current->ownerAmbiguous == ambiguous && current->driver &&
+                  current->driver->sent == 17 && current->driver->recv == 9 &&
+                  current->lastActivity == previous->lastActivity,
+                  "system snapshot lost the moved generation, counters or ownership");
+            size_t count = 0;
+            for (const auto& process : view.processes) count += process.second.connections.size();
+            Check(count == 1, "system snapshot duplicated an existing connection");
+            const auto& owners = key.proto == Proto::Tcp
+                ? (snapshot.tcpV4Valid ? view.ownerIndexes.tcpV4 : view.ownerIndexes.tcpV6)
+                : (snapshot.udpV4Valid ? view.ownerIndexes.udpV4 : view.ownerIndexes.udpV6);
+            const auto& owner = owners.at(key);
+            Check(owner.connectionGeneration == generation && owner.pid == expectedPid &&
+                  owner.ownerAmbiguous == ambiguous && !owner.ended,
+                  "system snapshot left a stale owner index");
+        }
+    }
+}
+
+void TestSystemOnlySnapshotsReopenMissingConnection() {
+    FlowStore& store = FlowStore::Instance();
+    const DWORD pid = GetCurrentProcessId();
+    for (FlowKey key : { Tcp4(43112), Tcp6(43113), Udp4(53112, 0), Udp6(53113, 0) }) {
+        store.Reset();
+        if (key.proto == Proto::Udp) {
+            key.remote = IpAddr{};
+            key.remote.family = key.local.family;
+        }
+        auto snapshot = SnapshotFor(key, pid);
+        if (key.proto == Proto::Tcp) {
+            auto& row = (snapshot.tcpV4Valid ? snapshot.tcpV4 : snapshot.tcpV6).front();
+            row.sent = 100;
+            row.recv = 50;
+            row.countersRead = true;
+        }
+        store.ReplaceSystemSnapshot(snapshot);
+        const auto first = Take();
+        const auto* original = Connection(Process(first, pid), key);
+        Check(original != nullptr, "system-only snapshot did not create a connection");
+        const uint64_t generation = original->generation;
+        store.ReplaceSystemSnapshot(snapshot);
+        const auto repeated = Take();
+        const auto* stable = Connection(Process(repeated, pid), key);
+        Check(stable && stable->generation == generation,
+              "stable system-only snapshot replaced the current generation");
+
+        auto empty = snapshot;
+        empty.tcpV4.clear();
+        empty.tcpV6.clear();
+        empty.udpV4.clear();
+        empty.udpV6.clear();
+        store.ReplaceSystemSnapshot(empty);
+        const auto missing = Take();
+        const auto& closed = Process(missing, pid).connections.at(generation);
+        Check(closed.removeAfter && !closed.retired && !closed.endReceived,
+              "missing system-only row was not marked for removal");
+
+        store.ReplaceSystemSnapshot(snapshot);
+        store.ReplaceSystemSnapshot(snapshot);
+        const auto reopened = Take();
+        const auto& process = Process(reopened, pid);
+        const auto* current = Connection(process, key);
+        const auto& retired = process.connections.at(generation);
+        Check(process.connections.size() == 2 && current && current->generation != generation &&
+              !current->retired && !current->removeAfter && current->systemBacked &&
+              retired.retired && retired.removeAfter == closed.removeAfter,
+              "returning system-only row reused or overwrote the retired generation");
+        if (key.proto == Proto::Tcp)
+            Check(retired.driver && retired.driver->frozenCountersKnown &&
+                  retired.driver->frozenSent == 100 && retired.driver->frozenRecv == 50,
+                  "returning system-only TCP row lost frozen EStats counters");
+    }
+}
+
+void TestTcpSnapshotReopensEndedConnection() {
+    FlowStore& store = FlowStore::Instance();
+    const DWORD pid = GetCurrentProcessId();
+    enum class Reopen { None, Gap, Owner, Listener };
+    for (const FlowKey& key : { Tcp4(43114), Tcp6(43115) })
+    for (Reopen reason : { Reopen::None, Reopen::Gap, Reopen::Owner, Reopen::Listener }) {
+        store.Reset();
+        OpenDriverFlow(key, pid);
+        store.AddBandwidth(key, 10, 4);
+        auto snapshot = SnapshotFor(key, pid);
+        store.ReplaceSystemSnapshot(snapshot);
+        store.CloseFlow(key, pid, Dir::Out);
+        const auto ended = Take();
+        const auto* previous = Connection(Process(ended, pid), key);
+        Check(previous && previous->endReceived, "TCP snapshot has no ended predecessor");
+        const uint64_t generation = previous->generation;
+        if (reason == Reopen::Gap) {
+            auto empty = snapshot;
+            empty.tcpV4.clear();
+            empty.tcpV6.clear();
+            store.ReplaceSystemSnapshot(empty);
+        }
+        auto& row = (snapshot.tcpV4Valid ? snapshot.tcpV4 : snapshot.tcpV6).front();
+        // Смена с ненулевого PID на другой ненулевой PID подтверждает новое поколение.
+        if (reason == Reopen::Owner) row.pid = pid + 4;
+        if (reason == Reopen::Listener) row.state = MIB_TCP_STATE_LISTEN;
+        store.ReplaceSystemSnapshot(snapshot);
+        const auto view = Take();
+        const auto& old = Process(view, pid).connections.at(generation);
+        Check(old.endReceived && old.removeAfter == previous->removeAfter && old.driver &&
+              old.driver->frozenSent == 10 && old.driver->frozenRecv == 4 &&
+              old.retired == (reason != Reopen::None),
+              "TCP snapshot changed ended history or its frozen counters");
+        const auto* current = Connection(Process(view, row.pid), key);
+        Check(current && current->systemBacked && current->state == row.state,
+              "TCP snapshot did not update the selected generation");
+        if (reason == Reopen::None)
+            Check(current->generation == generation && current->endReceived,
+                  "unchanged TCP snapshot reopened an ended generation");
+        else
+            Check(current->generation != generation && !current->endReceived &&
+                  !current->retired && !current->removeAfter && !current->driver,
+                  "TCP snapshot did not create a clean forced generation");
+    }
+}
+
 void TestSystemTrafficPermanentlySupersedesDriverTraffic() {
     FlowStore& store = FlowStore::Instance();
     store.Reset();
@@ -3441,6 +3615,9 @@ int main() {
     TestOwnerTransfersPreserveConnection();
     TestPidFourDoesNotOverwriteOwnerIndex();
     TestTwoCurrentSystemTrafficTables();
+    TestSystemSnapshotsReuseMovedConnection();
+    TestSystemOnlySnapshotsReopenMissingConnection();
+    TestTcpSnapshotReopensEndedConnection();
     TestSystemTrafficPermanentlySupersedesDriverTraffic();
     TestUdpSnapshotHasNoSystemTrafficTable();
     TestSystemRowsDoNotInventActivity();

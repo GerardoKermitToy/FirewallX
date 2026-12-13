@@ -522,6 +522,10 @@ private:
     ConnectionRecord& StartConnectionLocked(
         const FlowKey& key, ConnectionOwnerIndexEntry& owner, DWORD pid,
         ULONGLONG now, bool forceNew);
+    // nullptr здесь означает, что поиск уже выполнен и запись не найдена.
+    ConnectionRecord& StartConnectionLocked(
+        const FlowKey& key, ConnectionOwnerIndexEntry& owner, DWORD pid,
+        ULONGLONG now, bool forceNew, ConnectionRecord* current);
     ConnectionRecord& StartOtherConnectionLocked(
         const FlowKey& key, DWORD pid, ULONGLONG now, bool forceNew);
     ConnectionRecord& StartPidFourConnectionLocked(
