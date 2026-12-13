@@ -5,6 +5,7 @@
 #include "FlowStore.h"
 #include "Ingest.h"
 #include "ServiceControl.h"
+#include "ServiceInfo.h"
 #include "duplex_pipe/duplex_pipe_client.h"
 #include "duplex_pipe/duplex_pipe_server.h"
 #include "duplex_pipe/pipe_transport.h"
@@ -29,6 +30,7 @@ using Client = firewallxndisfilter::Client;
 constexpr wchar_t kLocalRequest[] = L"Global\\FirewallX.FirewallXNdisFilter.LocalRequest";
 constexpr wchar_t kLocalReady[] = L"Global\\FirewallX.FirewallXNdisFilter.LocalReady";
 constexpr wchar_t kProxyReady[] = L"Global\\FirewallX.FirewallXNdisFilter.ProxyReady";
+constexpr wchar_t kProxyAvailable[] = L"Global\\FirewallX.FirewallXNdisFilter.ProxyAvailable";
 
 SRWLOCK g_lock = SRWLOCK_INIT;
 Client* g_client = nullptr;
@@ -43,13 +45,6 @@ using Event = pipe_transport::UniqueHandle;
 
 Ingest& Events() { return Ingest::ForSource(TrafficSource::Ndis); }
 DWORD SendControlCommand(Client::Command commandType);
-
-bool ServiceExpected() {
-    FirewallX::ServiceState state;
-    std::wstring error;
-    return FirewallX::ServiceQuery(state, error) && state.installed &&
-           state.state != 0 && state.state != SERVICE_STOPPED;
-}
 
 uint64_t FailSessionLocked() {
     const uint64_t ended = g_session.End();
@@ -211,29 +206,39 @@ void ProxyConnectionChanged(void* context, duplex_pipe::ClientConnectionEvent ev
     if (!started && g_wake) SetEvent(g_wake);
 }
 
-void RunProxy() {
+DWORD RunProxy(HANDLE serviceChanged) {
     Event ready{ OpenEventW(SYNCHRONIZE | EVENT_MODIFY_STATE, FALSE, kProxyReady) };
-    if (!ready.IsValid()) return;
+    if (!ready.IsValid()) return GetLastError();
     ResetEvent(ready.Get());
     ProxySession proxy;
     proxy.pipe.SetConnectionCallback(ProxyConnectionChanged, &proxy);
     proxy.pipe.SetReceiveCallback(ReceiveRecord, nullptr);
     ResetEvent(g_wake);
-    if (g_stop.load() || proxy.pipe.Start() != ERROR_SUCCESS) return;
+    if (g_stop.load()) return ERROR_OPERATION_ABORTED;
+    const DWORD status = proxy.pipe.Start();
+    if (status != ERROR_SUCCESS) return status;
 
-    HANDLE waits[]{ g_wake, ready.Get() };
-    const DWORD result = WaitForMultipleObjects(2, waits, FALSE, 30000);
-    if (result == WAIT_OBJECT_0 + 1 && !g_stop.load()) {
+    HANDLE waits[]{ g_wake, serviceChanged, ready.Get() };
+    const DWORD result = WaitForMultipleObjects(3, waits, FALSE, 30000);
+    DWORD error = result == WAIT_FAILED ? GetLastError() :
+        result == WAIT_TIMEOUT ? ERROR_TIMEOUT :
+        result == WAIT_OBJECT_0 + 1 ? ERROR_SUCCESS : ERROR_BROKEN_PIPE;
+    if (result == WAIT_OBJECT_0 + 2 && !g_stop.load()) {
         AcquireSRWLockShared(&g_lock);
         const bool connected = g_pipe == &proxy.pipe && g_session.active();
         g_ready.store(connected, std::memory_order_release);
         ReleaseSRWLockShared(&g_lock);
         if (connected) {
             while (!g_stop.load()) {
-                if (WaitForSingleObject(g_wake, 1000) != WAIT_TIMEOUT) break;
+                const DWORD wait = WaitForMultipleObjects(2, waits, FALSE, 1000);
+                if (wait != WAIT_TIMEOUT) {
+                    error = wait == WAIT_OBJECT_0 + 1 ? ERROR_SUCCESS : ERROR_BROKEN_PIPE;
+                    break;
+                }
                 FlowStore::Instance().BeginNdisBandwidthPoll(GetTickCount64());
                 if (SendControlCommand(Client::Command::GetBandwidthStats) != ERROR_SUCCESS) {
                     FlowStore::Instance().CancelNdisBandwidthPoll();
+                    error = ERROR_BROKEN_PIPE;
                     break;
                 }
             }
@@ -247,6 +252,7 @@ void RunProxy() {
     ReleaseSRWLockExclusive(&g_lock);
     if (ended) Events().EndDriverSession(ended);
     proxy.pipe.Stop();
+    return error;
 }
 
 struct ReaderContext {
@@ -259,17 +265,23 @@ DWORD WINAPI ReadEvents(void* context) noexcept {
     return reader.client->Run(reader.callbacks);
 }
 
-bool CreateRouteEvents(Event& request, Event& ready, Event& proxy) {
+Event CreateRouteEvent(const wchar_t* name) {
     PSECURITY_DESCRIPTOR descriptor = nullptr;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
             L"D:P(A;;GA;;;SY)(A;;GA;;;BA)", SDDL_REVISION_1,
-            &descriptor, nullptr)) return false;
+            &descriptor, nullptr)) return {};
     SECURITY_ATTRIBUTES security{ sizeof(security), descriptor, FALSE };
-    request.Reset(CreateEventW(&security, FALSE, FALSE, kLocalRequest));
-    ready.Reset(CreateEventW(&security, FALSE, FALSE, kLocalReady));
-    proxy.Reset(CreateEventW(&security, FALSE, FALSE, kProxyReady));
+    Event event{ CreateEventW(&security, FALSE, FALSE, name) };
     LocalFree(descriptor);
-    return request.IsValid() && ready.IsValid() && proxy.IsValid();
+    return event;
+}
+
+bool CreateRouteEvents(Event& request, Event& ready, Event& proxy, Event& available) {
+    request = CreateRouteEvent(kLocalRequest);
+    ready = CreateRouteEvent(kLocalReady);
+    proxy = CreateRouteEvent(kProxyReady);
+    available = CreateRouteEvent(kProxyAvailable);
+    return request.IsValid() && ready.IsValid() && proxy.IsValid() && available.IsValid();
 }
 
 using AttachedAdapters = std::vector<ndis_binding::detail::AttachedAdapter>;
@@ -380,11 +392,12 @@ void RunDirect(bool service) {
     }
     if (SUCCEEDED(activated) && !g_stop.load()) {
         std::optional<ServiceRoute> route;
-        Event localRequest, localReady, proxyReady;
-        if (!service || CreateRouteEvents(localRequest, localReady, proxyReady)) {
+        Event localRequest, localReady, proxyReady, proxyAvailable;
+        if (!service || CreateRouteEvents(localRequest, localReady, proxyReady, proxyAvailable)) {
             if (service) {
                 route.emplace();
                 route->proxyReady = proxyReady.Get();
+                route->server.SetListeningEvent(proxyAvailable.Get());
                 route->server.SetReceiveCallback(ForwardCommand, &client);
                 route->server.SetConnectionCallback(ServiceConnectionChanged, &*route);
                 // Драйвер мог появиться после ухода окна, когда его маршрут
@@ -460,14 +473,52 @@ void RunDirect(bool service) {
 }
 
 DWORD WINAPI Worker(void*) noexcept {
+    const bool service = FirewallX::IsService();
+    Event serviceChanged, proxyAvailable;
+    if (!service) {
+        serviceChanged.Reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+        // Desktop создаёт событие до появления драйвера/pipe, иначе ожидать
+        // создания именованного объекта без периодического опроса невозможно.
+        proxyAvailable = CreateRouteEvent(kProxyAvailable);
+        if (!serviceChanged.IsValid() || !proxyAvailable.IsValid()) return GetLastError();
+        ServiceInfo::SetOwnServiceNotification(serviceChanged.Get());
+    }
     while (!g_stop.load()) {
         ResetEvent(g_wake);
-        if (!FirewallX::IsService() && ServiceExpected()) RunProxy();
-        else RunDirect(FirewallX::IsService());
+        if (!service) ResetEvent(serviceChanged.Get());
         if (g_stop.load()) break;
-        // После обрыва восстанавливаем только собственный маршрут.
-        Sleep(100);
+        if (!service) {
+            bool expected = false;
+            const HANDLE waits[]{ g_wake, serviceChanged.Get(), proxyAvailable.Get() };
+            if (!ServiceInfo::OwnServiceExpected(expected)) {
+                if (WaitForMultipleObjects(2, waits, FALSE, INFINITE) == WAIT_FAILED) break;
+                continue;
+            }
+            if (expected) {
+                // Сначала сброс, затем попытка: появление pipe между попыткой
+                // и ожиданием сохранится в событии, а старый сигнал не зациклит worker.
+                ResetEvent(proxyAvailable.Get());
+                const DWORD error = RunProxy(serviceChanged.Get());
+                if (g_stop.load()) break;
+                if (error == ERROR_SUCCESS) continue;
+                ResetEvent(g_wake);
+                if (g_stop.load()) break;
+                // Нет NDIS у работающей службы — обычное ожидание без таймера.
+                // Тайм-аут нужен только для восстановления после ошибки транспорта.
+                const DWORD retry = error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND
+                    ? INFINITE : 5000;
+                if (WaitForMultipleObjects(3, waits, FALSE, retry) == WAIT_FAILED) break;
+                continue;
+            }
+        }
+        RunDirect(service);
+        if (g_stop.load()) break;
+        // Только восстановление прямого маршрута, с возможностью отмены ожидания.
+        ResetEvent(g_wake);
+        if (g_stop.load()) break;
+        WaitForSingleObject(g_wake, 100);
     }
+    if (!service) ServiceInfo::SetOwnServiceNotification(nullptr);
     return 0;
 }
 

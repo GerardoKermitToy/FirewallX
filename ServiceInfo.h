@@ -76,6 +76,14 @@ void SetNotification(HWND window, UINT message);
 // Дескриптор принадлежит вызывающему и должен жить до завершения Shutdown().
 void SetNotificationEvent(HANDLE event);
 
+// Состояние собственной службы из последнего полного runtime-снимка, без RPC.
+// false означает, что начальный снимок ещё не готов; expected включает pending.
+bool OwnServiceExpected(bool& expected);
+
+// Отдельное уведомление NDIS только о готовности снимка и смене expected.
+// nullptr синхронно снимает уведомление: после возврата событие можно закрыть.
+void SetOwnServiceNotification(HANDLE event);
+
 // Остановить фоновый поток перед завершением процесса. Вызов идемпотентен.
 void Shutdown();
 

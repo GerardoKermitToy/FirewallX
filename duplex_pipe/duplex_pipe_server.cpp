@@ -74,6 +74,14 @@ public:
     {
     }
 
+#ifdef FIREWALLX_PIPE_TESTS
+    explicit Impl(const wchar_t* pipeName) noexcept
+        : pipeName_(pipeName), stopEvent_(CreateEventW(nullptr, TRUE, FALSE, nullptr)),
+          startupEvent_(CreateEventW(nullptr, TRUE, FALSE, nullptr))
+    {
+    }
+#endif
+
     ~Impl() noexcept
     {
         Stop();
@@ -203,6 +211,11 @@ public:
     {
         receiveCallback_ = callback;
         receiveContext_ = context;
+    }
+
+    void SetListeningEvent(const HANDLE event) noexcept
+    {
+        listeningEvent_ = event;
     }
 
     void SetConnectionCallback(
@@ -362,6 +375,7 @@ private:
                 continue;
             }
             firstInstance = false;
+            if (listeningEvent_ != nullptr) SetEvent(listeningEvent_);
             SignalStartup(ERROR_SUCCESS, startupSignalled);
 
             DWORD status = pipe_transport::ConnectNamedPipeCancelable(
@@ -479,6 +493,7 @@ private:
     std::wstring trustedClientPath_;
     ReceiveCallback receiveCallback_ = nullptr;
     void* receiveContext_ = nullptr;
+    HANDLE listeningEvent_ = nullptr;
     ConnectionCallback connectionCallback_ = nullptr;
     void* connectionContext_ = nullptr;
 };
@@ -487,6 +502,13 @@ Server::Server(Channel channel) noexcept
     : impl_(new (std::nothrow) Impl(channel))
 {
 }
+
+#ifdef FIREWALLX_PIPE_TESTS
+Server::Server(const wchar_t* pipeName) noexcept
+    : impl_(new (std::nothrow) Impl(pipeName))
+{
+}
+#endif
 
 Server::~Server() noexcept
 {
@@ -516,6 +538,11 @@ RPC_STATUS Server::SendRaw(
     return impl_ != nullptr
         ? impl_->SendRaw(data, dataSize)
         : static_cast<RPC_STATUS>(ERROR_NOT_ENOUGH_MEMORY);
+}
+
+void Server::SetListeningEvent(const HANDLE event) noexcept
+{
+    if (impl_ != nullptr) impl_->SetListeningEvent(event);
 }
 
 void Server::SetReceiveCallback(

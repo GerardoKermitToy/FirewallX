@@ -1,4 +1,5 @@
 #include "ServiceInfo.h"
+#include "AppInfo.h"
 #include "StringRes.h"
 #include "TableBuffer.h"
 #include "NumericHash.h"
@@ -180,6 +181,7 @@ struct RuntimeSnapshot {
     uint64_t generation = 0;             // уведомления SCM, учтённые перед перечислением
     uint64_t refreshTicket = 0;          // последний подтверждённый запрос опроса
     bool valid = false;
+    bool ownServiceExpected = false;
 };
 
 ServiceInfo::HostedServices EmptyServices() {
@@ -245,11 +247,16 @@ public:
         }
 
         std::unordered_map<DWORD, std::vector<ServiceEntry>> byPid;
+        bool ownServiceExpected = false;
         for (ServiceEntry& entry : active) {
+            // START_PENDING может ещё не иметь PID, но desktop уже ждёт службу.
+            if (ServiceInfo::SameName(entry.name, AppInfo::kServiceName))
+                ownServiceExpected = entry.state != 0 && entry.state != SERVICE_STOPPED;
             if (!entry.pid) continue;
             byPid[entry.pid].push_back(std::move(entry));
         }
         auto next = std::make_shared<RuntimeSnapshot>();
+        next->ownServiceExpected = ownServiceExpected;
         next->byPid.reserve(byPid.size());
         for (auto& pair : byPid) {
             auto& hosted = pair.second;
@@ -273,7 +280,14 @@ public:
 
         // Даже при той же версии публикуем новый снимок: display/state нужны
         // редкому UI-пути создания заготовки, хотя на вердикт они не влияют.
+        const bool ownServiceChanged = !previous->valid ||
+            previous->ownServiceExpected != next->ownServiceExpected;
         snapshot_.store(std::move(next), std::memory_order_release);
+        if (ownServiceChanged) {
+            // Тот же барьер защищает снятие уведомления перед закрытием события.
+            std::lock_guard<std::mutex> lock(stateMtx_);
+            if (ownServiceEvent_) SetEvent(ownServiceEvent_);
+        }
         // Даже прежний состав мог снова стать свежим после уведомления SCM.
         // Ожидающие вердикты должны проснуться и в этом случае.
         NotifyChanged();
@@ -356,6 +370,18 @@ public:
 
     void SetNotificationEvent(HANDLE event) {
         notifyEvent_.store(event, std::memory_order_release);
+    }
+
+    bool OwnServiceExpected(bool& expected) const {
+        const auto snapshot = Snapshot();
+        expected = snapshot->ownServiceExpected;
+        return snapshot->valid;
+    }
+
+    void SetOwnServiceNotification(HANDLE event) {
+        std::lock_guard<std::mutex> lock(stateMtx_);
+        ownServiceEvent_ = event;
+        if (event) SetEvent(event);
     }
 
     void Invalidate() {
@@ -564,6 +590,7 @@ private:
 
     std::mutex stateMtx_;
     HANDLE wakeEvent_ = nullptr;
+    HANDLE ownServiceEvent_ = nullptr;
     std::thread worker_;
     uint64_t requestedRefresh_ = 0;
     uint64_t startedRefresh_ = 0;
@@ -627,6 +654,14 @@ void SetNotification(HWND window, UINT message) {
 
 void SetNotificationEvent(HANDLE event) {
     Runtime().SetNotificationEvent(event);
+}
+
+bool OwnServiceExpected(bool& expected) {
+    return Runtime().OwnServiceExpected(expected);
+}
+
+void SetOwnServiceNotification(HANDLE event) {
+    Runtime().SetOwnServiceNotification(event);
 }
 
 void Shutdown() {

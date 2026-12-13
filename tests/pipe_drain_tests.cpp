@@ -1,4 +1,5 @@
 #include "duplex_pipe/duplex_pipe_client.h"
+#include "duplex_pipe/duplex_pipe_server.h"
 #include "duplex_pipe/pipe_transport.h"
 
 #include <atomic>
@@ -106,6 +107,36 @@ bool WaitDrain(duplex_pipe::DrainWait& drain, duplex_pipe::Client& client) {
     waiter.join();
     Check(finishedInTime, "drain did not complete");
     return result;
+}
+
+void TestListeningNotification() {
+    const std::wstring name = LR"(\\.\pipe\FirewallX.ListeningTest.)" +
+        std::to_wstring(GetCurrentProcessId());
+    Handle available{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
+    Check(available.IsValid(), "cannot create pipe availability event");
+    duplex_pipe::Server server{name.c_str()};
+    server.SetListeningEvent(available.Get());
+    Check(WaitForSingleObject(available.Get(), 0) == WAIT_TIMEOUT,
+        "availability was signalled before pipe creation");
+    Check(server.Start() == ERROR_SUCCESS &&
+        WaitForSingleObject(available.Get(), 5000) == WAIT_OBJECT_0,
+        "initial pipe listener did not signal availability");
+    Check(WaitForSingleObject(available.Get(), 100) == WAIT_TIMEOUT,
+        "idle server periodically signalled availability");
+    for (unsigned i = 0; i < 20; ++i) {
+        duplex_pipe::Client client{name.c_str()};
+        Check(client.Start() == ERROR_SUCCESS, "cannot connect after availability signal");
+        client.Stop();
+        Check(WaitForSingleObject(available.Get(), 5000) == WAIT_OBJECT_0,
+            "new pipe instance after disconnect did not signal availability");
+    }
+    server.Stop();
+    Check(WaitForSingleObject(available.Get(), 0) == WAIT_TIMEOUT,
+        "stopped server signalled a nonexistent listener");
+    Check(server.Start() == ERROR_SUCCESS &&
+        WaitForSingleObject(available.Get(), 5000) == WAIT_OBJECT_0,
+        "restarted pipe server did not signal availability");
+    server.Stop();
 }
 
 void TestDisconnectEventLifetime() {
@@ -301,6 +332,7 @@ void TestDisconnectDuringCallback() {
 
 int main() {
     try {
+        TestListeningNotification();
         TestDisconnectEventLifetime();
         TestHandoffWait(true, false);
         TestHandoffWait(false, false);

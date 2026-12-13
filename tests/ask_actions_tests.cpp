@@ -9194,6 +9194,8 @@ bool Installed(const std::wstring&) { return true; }
 void SetMonitoring(bool) {}
 void SetNotification(HWND, UINT) {}
 void SetNotificationEvent(HANDLE) {}
+bool OwnServiceExpected(bool& expected) { expected = false; return true; }
+void SetOwnServiceNotification(HANDLE) {}
 void Shutdown() {}
 uint64_t Version(bool) { return 1; }
 uint64_t CurrentVersion() { return serviceSnapshotCurrent ? serviceSnapshotVersion : 0; }

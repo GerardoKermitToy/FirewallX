@@ -950,6 +950,7 @@ if(FIREWALLX_BUILD_TESTS)
     add_executable(pipe_drain_tests
         tests/pipe_drain_tests.cpp
         duplex_pipe/duplex_pipe_client.cpp
+        duplex_pipe/duplex_pipe_server.cpp
         duplex_pipe/pipe_transport.cpp
         pipe_support.cpp
     )

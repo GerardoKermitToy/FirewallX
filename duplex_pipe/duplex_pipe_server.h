@@ -10,6 +10,9 @@ class Server final
 {
 public:
     explicit Server(Channel channel = Channel::Portmaster) noexcept;
+#ifdef FIREWALLX_PIPE_TESTS
+    explicit Server(const wchar_t* pipeName) noexcept;
+#endif
     ~Server() noexcept;
 
     Server(const Server&) = delete;
@@ -24,6 +27,10 @@ public:
     RPC_STATUS SendRaw(const byte* data, unsigned long dataSize) noexcept;
     void SetReceiveCallback(ReceiveCallback callback, void* context) noexcept;
     void SetConnectionCallback(ConnectionCallback callback, void* context) noexcept;
+
+    // Сигнал после создания каждого экземпляра pipe, включая переподключение.
+    // Задаётся до Start; событие принадлежит вызывающему и живёт до Stop.
+    void SetListeningEvent(HANDLE event) noexcept;
 
 private:
     class Impl;

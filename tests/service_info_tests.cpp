@@ -1,4 +1,5 @@
 #include "ServiceInfo.h"
+#include "AppInfo.h"
 #include "StringRes.h"
 
 #include <algorithm>
@@ -444,6 +445,84 @@ void TestDatabaseAndLifecycle() {
         "shutdown leaked resources or accepted a refresh request");
 }
 
+void TestOwnServiceRoute() {
+    const wchar_t* own = AppInfo::kServiceName;
+    Reset({ Service(own), Service(L"Unrelated", 90) });
+    RuntimeManager manager;
+    bool expected = true;
+    Check(!manager.OwnServiceExpected(expected) && !expected,
+        "uninitialized own-service snapshot was treated as ready");
+    Event changed;
+    manager.SetOwnServiceNotification(changed.handle);
+    changed.Wait();
+    ResetEvent(changed.handle);
+    manager.SetMonitoring(true);
+    changed.Wait();
+    Ready(manager, 3);
+    Check(manager.OwnServiceExpected(expected) && !expected,
+        "stopped own service selected the proxy route");
+    ResetEvent(changed.handle);
+
+    const unsigned reads = activeEnumerations;
+    for (unsigned i = 0; i < 1000; ++i)
+        Check(manager.OwnServiceExpected(expected) && !expected,
+            "cached own-service state changed");
+    Check(activeEnumerations == reads, "own-service lookup performed RPC");
+
+    State(own, 0, SERVICE_START_PENDING);
+    Emit(SC_EVENT_STATUS_CHANGE, own, SERVICE_NOTIFY_START_PENDING);
+    changed.Wait();
+    Check(manager.OwnServiceExpected(expected) && expected,
+        "START_PENDING without a PID failed to select the proxy route");
+    ResetEvent(changed.handle);
+    State(own, 91, SERVICE_RUNNING);
+    Emit(SC_EVENT_STATUS_CHANGE, own, SERVICE_NOTIFY_RUNNING);
+    WaitUntil([&]() { return !manager.ServicesOfPid(91, false)->empty(); });
+    Check(WaitForSingleObject(changed.handle, 0) == WAIT_TIMEOUT,
+        "pending-to-running woke an unchanged proxy route");
+
+    State(L"Unrelated", 92, SERVICE_RUNNING);
+    Emit(SC_EVENT_STATUS_CHANGE, L"Unrelated", SERVICE_NOTIFY_RUNNING);
+    WaitUntil([&]() { return !manager.ServicesOfPid(92, false)->empty(); });
+    Check(WaitForSingleObject(changed.handle, 0) == WAIT_TIMEOUT,
+        "unrelated service woke the NDIS route");
+
+    State(own, 91, SERVICE_STOP_PENDING);
+    Emit(SC_EVENT_STATUS_CHANGE, own, SERVICE_NOTIFY_STOP_PENDING);
+    const auto ticket = manager.RequestRefresh();
+    WaitUntil([&]() { return manager.RefreshComplete(ticket); });
+    Check(manager.OwnServiceExpected(expected) && expected &&
+        WaitForSingleObject(changed.handle, 0) == WAIT_TIMEOUT,
+        "STOP_PENDING abandoned the service before it released the driver");
+    State(own, 0, SERVICE_STOPPED);
+    Emit(SC_EVENT_STATUS_CHANGE, own, SERVICE_NOTIFY_STOPPED);
+    changed.Wait();
+    Check(manager.OwnServiceExpected(expected) && !expected,
+        "service stop did not wake the direct route");
+
+    manager.SetOwnServiceNotification(nullptr);
+    ResetEvent(changed.handle);
+    State(own, 93, SERVICE_RUNNING);
+    Emit(SC_EVENT_STATUS_CHANGE, own, SERVICE_NOTIFY_RUNNING);
+    WaitUntil([&]() { return !manager.ServicesOfPid(93, false)->empty(); });
+    Check(WaitForSingleObject(changed.handle, 0) == WAIT_TIMEOUT,
+        "detached own-service event was still signalled");
+    manager.SetOwnServiceNotification(changed.handle);
+    changed.Wait();
+    Check(manager.OwnServiceExpected(expected) && expected,
+        "restarted NDIS observer missed an already running service");
+    ResetEvent(changed.handle);
+    {
+        std::lock_guard lock(mutex);
+        std::erase_if(rows, [&](const auto& entry) { return entry.name == own; });
+    }
+    Emit(SC_EVENT_DATABASE_CHANGE, L"", SERVICE_NOTIFY_DELETED);
+    changed.Wait();
+    Check(manager.OwnServiceExpected(expected) && !expected,
+        "deleted own service left the proxy route selected");
+    manager.SetOwnServiceNotification(nullptr);
+}
+
 void TestFailureRecovery() {
     Reset({ Service(L"Recovering", 80), Service(L"Denied", 81) });
     fastRecovery = true;
@@ -489,6 +568,7 @@ int main() {
         TestTicketsAndCoalescing();
         TestSnapshotFreshness();
         TestDatabaseAndLifecycle();
+        TestOwnServiceRoute();
         TestFailureRecovery();
         Check(!SubscriptionCount() && !handles, "final service monitor resource leak");
         std::cout << "Service notification tests passed\n";
