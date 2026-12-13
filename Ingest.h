@@ -216,9 +216,9 @@ public:
     // tuple. По нему удаляются незавершённые состояния SNI этого соединения.
     void ForgetTlsAssembly(const FlowKey& key);
     void ForgetQuicSniState(const FlowKey& key);
-    // Desktop и транспорт службы вызывают раз в секунду: срок сборки соблюдается
-    // даже когда после неполного ClientHello больше нет сетевых callback.
-    void ExpireSniAssemblies();
+    // Desktop вызывает раз в секунду. В службе общий цикл обслуживает оба
+    // источника; true оставляет секундную доочистку только до опустошения кешей.
+    bool ExpireSniAssemblies();
 
     UINT Message() const { return msg_.load(std::memory_order_relaxed); }
     UINT SourceMessage() const { return sourceMsg_.load(std::memory_order_relaxed); }
@@ -572,7 +572,8 @@ private:
     std::atomic<UINT>       sourceMsg_{ 0 };
     std::atomic<IngestMode> mode_{ IngestMode::Desktop };
     std::atomic<FirewallPolicy> policy_{ FirewallPolicy::Learning };
-    bool serviceProxying_ = false; // под mtx_, только для Host в Service
+    // Host меняет под mtx_; NDIS читает без чужого замка для пробуждения общего цикла.
+    std::atomic<bool> serviceProxying_{ false };
 
     PendingMap                                      pending_;
     std::unordered_multimap<uint64_t, uint64_t>     pendingIndex_;

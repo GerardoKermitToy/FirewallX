@@ -1,6 +1,7 @@
 #pragma once
 
 #include "VerdictSession.h"
+#include <windows.h>
 #include <cstddef>
 #include <string>
 
@@ -14,6 +15,9 @@ struct Counts {
     size_t dnsParses = 0;
     size_t processPathReads = 0;
     size_t policyMatches = 0;
+    size_t serviceMaintenancePasses = 0;
+    size_t serviceBandwidthRequests = 0;
+    size_t serviceCleanRequests = 0;
 };
 inline thread_local Counts counts;
 inline thread_local void (*beforePolicyMatch)() = nullptr;
@@ -21,6 +25,10 @@ inline thread_local void (*afterPolicyMatch)() = nullptr;
 inline thread_local void (*afterServicePolicyLoad)() = nullptr;
 inline thread_local bool (*enableRoutePolicies)() = nullptr;
 inline thread_local void (*onConnectionsPaused)() = nullptr;
+inline thread_local ULONGLONG (*serviceLoopClock)() = nullptr;
+inline thread_local DWORD (*serviceLoopWait)(DWORD, const HANDLE*, DWORD, bool&) = nullptr;
+void ServiceMaintenance(bool local);
+DWORD NdisMaintenanceWait(bool poll, bool additionsBlocked, ULONGLONG now, ULONGLONG nextReconcile);
 void ResetDesktopConnections();
 void ServiceProxyHandoff(const std::wstring& path, void (*check)(unsigned));
 void NdisServiceProxyHandoff(const std::wstring& path, void (*check)(unsigned));

@@ -26,6 +26,14 @@ struct StorageTestAccess {
         return RuleStore::MatchRemainingConds(rule, query, hosted);
     }
 
+    static void AgeOwnerIndexes(FlowStore& store) {
+        std::lock_guard<std::mutex> lock(store.mtx_);
+        const ULONGLONG expired = GetTickCount64() - FlowStore::kInactiveMs - 1000;
+        for (auto* index : {&store.ownerIndexes_.tcpV4, &store.ownerIndexes_.tcpV6,
+                            &store.ownerIndexes_.udpV4, &store.ownerIndexes_.udpV6})
+            for (auto& entry : *index) entry.second.lastAccessAt = expired;
+    }
+
     static size_t MarkEndedConnectionsDue(FlowStore& store) {
         const ULONGLONG now = GetTickCount64();
         if (!now) return 0;
@@ -7952,6 +7960,28 @@ struct IngestTestAccess {
                ingest.verdicts_.size() == values && ingest.tlsAssemblies_.size() == values;
     }
 
+    static void AgeSniAssemblies(Ingest& ingest) {
+        std::lock_guard<std::mutex> lock(ingest.mtx_);
+        const ULONGLONG expired = GetTickCount64() - Ingest::kTlsAssemblyTtlMs - 1000;
+        ingest.tlsAssemblyExpiry_.clear();
+        for (auto& entry : ingest.tlsAssemblies_) {
+            entry.second.tick = expired;
+            ingest.tlsAssemblyExpiry_.push_back({entry.first, expired});
+        }
+        for (auto& entry : ingest.quicSniStates_) entry.second.tick = expired;
+        ingest.quicSniSweptAt_ = 0;
+    }
+
+    static pmkext::Verdict PrepareServiceTls(Ingest& ingest, const FlowKey& key) {
+        const uint8_t payload[] = {0x16, 0x03, 0x03, 0x00, 0x20, 0x01};
+        return ingest.PrepareAllowedTls(ingest.driverSession_, key, 1, payload, sizeof(payload)).verdict;
+    }
+
+    static pmkext::Verdict PrepareServiceQuic(Ingest& ingest, const FlowKey& key,
+                                               const std::vector<uint8_t>& payload) {
+        return ingest.PrepareAllowedQuic(ingest.driverSession_, key, payload.data(), payload.size()).verdict;
+    }
+
     static void AddQuicState(Ingest& ingest, const FlowKey& key, ULONGLONG tick) {
         std::lock_guard<std::mutex> lock(ingest.mtx_);
         ingest.quicSniStates_[key].tick = tick;
@@ -9313,6 +9343,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (argc == 2 && std::string(argv[1]) == "--service-handoff-only") {
+            TestServiceMaintenance();
             TestDesktopConnectionBarrier();
             TestServiceProxyMonitoring();
             TestServiceProxyHandoff();

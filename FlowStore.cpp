@@ -1899,11 +1899,13 @@ void FlowStore::ExpireOwnerIndexesLocked(ULONGLONG now, ULONGLONG inactiveMs) {
     expire(ownerIndexes_.udpV6);
 }
 
-void FlowStore::Maintain() {
-    if (enabled_.load(std::memory_order_relaxed)) return;
+bool FlowStore::Maintain() {
+    if (enabled_.load(std::memory_order_relaxed)) return false;
     const ULONGLONG now = GetTickCount64();
     std::lock_guard<std::mutex> lock(mtx_);
     ExpireOwnerIndexesLocked(now, kInactiveMs);
+    return !ownerIndexes_.tcpV4.empty() || !ownerIndexes_.tcpV6.empty() ||
+           !ownerIndexes_.udpV4.empty() || !ownerIndexes_.udpV6.empty();
 }
 
 void FlowStore::ProbeDeadProcesses(

@@ -101,6 +101,7 @@ HANDLE g_proxyWake = nullptr;
 HANDLE g_driverStarted = nullptr;
 
 constexpr DWORD kStatsIntervalMs = 1000;
+constexpr DWORD kCleanIntervalMs = 60 * kStatsIntervalMs;
 constexpr DWORD kStopSliceMs = 100;
 constexpr DWORD kProxyStartTimeoutMs = 30000;
 
@@ -745,29 +746,75 @@ bool ForwardDriverRecord(
     return forwarded || bandwidth;
 }
 
+ULONGLONG ServiceLoopClock() {
+#ifdef FIREWALLX_TEST_VERDICTS
+    if (IngestWorkProbe::serviceLoopClock) return IngestWorkProbe::serviceLoopClock();
+#endif
+    return GetTickCount64();
+}
+
 void RunServiceLoop(pmkext::KextClient* driver, ServiceProxyContext& proxy) {
-    unsigned ticks = 0;
-    HANDLE waits[2] = { g_driverWake, proxy.localRequest };
+    ULONGLONG nextTick = ServiceLoopClock() + kStatsIntervalMs;
+    ULONGLONG nextClean = ServiceLoopClock() + kCleanIntervalMs;
+    bool maintenancePending = true;
+    HANDLE waits[3] = { g_driverWake, proxy.localRequest, g_proxyWake };
     while (!g_driverStop.load(std::memory_order_relaxed)) {
-        const DWORD waitStatus = WaitForMultipleObjects(
-            2, waits, FALSE, kStatsIntervalMs);
+        // В proxy секундный такт нужен только старым кешам; смена маршрута
+        // и появление новой незавершённой сборки будят цикл отдельным событием.
+        AcquireSRWLockShared(&proxy.processLock);
+        const bool local = proxy.processLocally;
+        ReleaseSRWLockShared(&proxy.processLock);
+        const ULONGLONG now = ServiceLoopClock();
+        const ULONGLONG deadline = local || maintenancePending
+            ? (std::min)(nextTick, nextClean) : nextClean;
+        const DWORD timeout = now >= deadline ? 0 : static_cast<DWORD>(deadline - now);
+#ifdef FIREWALLX_TEST_VERDICTS
+        const DWORD waitStatus = IngestWorkProbe::serviceLoopWait
+            ? IngestWorkProbe::serviceLoopWait(3, waits, timeout, proxy.processLocally)
+            : WaitForMultipleObjects(3, waits, FALSE, timeout);
+#else
+        const DWORD waitStatus = WaitForMultipleObjects(3, waits, FALSE, timeout);
+#endif
         if (waitStatus == WAIT_OBJECT_0) [[unlikely]] break;
         if (waitStatus == WAIT_OBJECT_0 + 1) [[unlikely]] {
             SwitchServiceToLocal(proxy, true);
             SetEvent(proxy.localReady);
             continue;
         }
-        if (waitStatus != WAIT_TIMEOUT) [[unlikely]] break;
+        if (waitStatus != WAIT_TIMEOUT && waitStatus != WAIT_OBJECT_0 + 2) [[unlikely]] break;
+        // Сначала сбрасываем сигнал, затем читаем кеши: позднее добавление либо
+        // попадёт в этот проход, либо сохранит пробуждение для следующего.
+        if (waitStatus == WAIT_OBJECT_0 + 2) ResetEvent(g_proxyWake);
 
-        Ingest::Instance().ExpireSniAssemblies();
-        FlowStore::Instance().Maintain();
-        pmkext::ProcessTable::Instance().maintain();
-        // Без desktop нет Monitor, но накопительные байты должны обновляться.
-        AcquireSRWLockShared(&proxy.processLock);
-        const bool local = proxy.processLocally;
-        ReleaseSRWLockShared(&proxy.processLock);
-        if (local) driver->sendGetBandwidthStats();
-        if ((++ticks % 60) == 0) [[unlikely]] driver->sendCleanEndedConnections();
+#ifdef FIREWALLX_TEST_VERDICTS
+        ++IngestWorkProbe::counts.serviceMaintenancePasses;
+#endif
+        const bool sniPending = Ingest::Instance().ExpireSniAssemblies();
+        const bool ownersPending = FlowStore::Instance().Maintain();
+        maintenancePending = sniPending || ownersPending;
+        const ULONGLONG tick = ServiceLoopClock();
+        if (tick >= nextTick) {
+            nextTick = tick + kStatsIntervalMs;
+            AcquireSRWLockShared(&proxy.processLock);
+            const bool poll = proxy.processLocally;
+            ReleaseSRWLockShared(&proxy.processLock);
+            // Таблица процессов в proxy отключена и пуста. Статистику запрашивает окно.
+            if (poll) {
+                pmkext::ProcessTable::Instance().maintain();
+#ifdef FIREWALLX_TEST_VERDICTS
+                ++IngestWorkProbe::counts.serviceBandwidthRequests;
+#endif
+                driver->sendGetBandwidthStats();
+            }
+        }
+        // Смена маршрута и промежуточные пробуждения не сдвигают минутную уборку.
+        if (tick >= nextClean) {
+            nextClean = tick + kCleanIntervalMs;
+#ifdef FIREWALLX_TEST_VERDICTS
+            ++IngestWorkProbe::counts.serviceCleanRequests;
+#endif
+            driver->sendCleanEndedConnections();
+        }
     }
 }
 
@@ -1220,6 +1267,25 @@ DWORD portmaster_set_app_sources(const std::wstring& path, const SocksProxy::Add
 }
 
 #ifdef FIREWALLX_TEST_VERDICTS
+void IngestWorkProbe::ServiceMaintenance(bool local) {
+    pipe_transport::UniqueHandle stop{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    pipe_transport::UniqueHandle wake{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    ServiceProxyContext proxy;
+    proxy.processLocally = local;
+    struct Restore {
+        HANDLE stop = g_driverWake;
+        HANDLE wake = g_proxyWake;
+        bool stopped = g_driverStop.load();
+        ~Restore() { g_driverWake = stop; g_proxyWake = wake; g_driverStop.store(stopped); }
+    } restore;
+    g_driverWake = stop.Get();
+    g_proxyWake = wake.Get();
+    g_driverStop.store(false);
+    proxy.localRequest = stop.Get();
+    pmkext::KextClient driver;
+    RunServiceLoop(&driver, proxy);
+}
+
 void IngestWorkProbe::ResetDesktopConnections() { ::ResetDesktopConnections(); }
 
 void IngestWorkProbe::ServiceProxyHandoff(const std::wstring& path, void (*check)(unsigned)) {
@@ -2272,7 +2338,7 @@ void Ingest::Attach(RuleStore* rules, HWND ui, IngestMode mode,
     }
     ui_.store(ui, std::memory_order_relaxed);
     mode_.store(mode, std::memory_order_relaxed);
-    serviceProxying_ = false;
+    serviceProxying_.store(false, std::memory_order_relaxed);
     policy_.store(FirewallPolicies::IsValid(policy) ? policy : FirewallPolicy::Learning,
                   std::memory_order_relaxed);
     if (msg) msg_.store(msg, std::memory_order_relaxed);
@@ -2425,12 +2491,14 @@ void Ingest::SetServiceProxying(bool active) {
     if (source_ != TrafficSource::Host) return;
     std::lock_guard lock(mtx_);
     if (mode() != IngestMode::Service) return;
-    serviceProxying_ = active;
+    serviceProxying_.store(active, std::memory_order_relaxed);
     UpdateServiceMonitoringLocked();
+    if (g_proxyWake) SetEvent(g_proxyWake);
 }
 
 void Ingest::UpdateServiceMonitoringLocked() {
-    if (source_ == TrafficSource::Host && mode() == IngestMode::Service && serviceProxying_) {
+    if (source_ == TrafficSource::Host && mode() == IngestMode::Service &&
+        serviceProxying_.load(std::memory_order_relaxed)) {
         // В Service только устаревший SCM-снимок оставляет запрос без решения.
         // Проверка под тем же замком, что и pending, не теряет позднюю парковку.
         ServiceInfo::SetMonitoring(!pending_.empty());
@@ -2512,14 +2580,17 @@ bool Ingest::InspectDomains() const {
     return mode() == IngestMode::Desktop || DomainBlacklist::Enabled();
 }
 
-void Ingest::ExpireSniAssemblies() {
-    if (source_ == TrafficSource::Host) ForSource(TrafficSource::Ndis).ExpireSniAssemblies();
+bool Ingest::ExpireSniAssemblies() {
+    const bool ndisPending = source_ == TrafficSource::Host &&
+        ForSource(TrafficSource::Ndis).ExpireSniAssemblies();
     std::lock_guard<std::mutex> lock(mtx_);
     const ULONGLONG now = GetTickCount64();
     ExpireTlsAssembliesLocked(now);
     ExpireQuicSniStatesLocked(now);
     TrimHashTable(tlsAssemblies_);
     TrimHashTable(quicSniStates_);
+    return ndisPending || !tlsAssemblyExpiry_.empty() ||
+           !tlsAssemblies_.empty() || !quicSniStates_.empty();
 }
 
 Ingest::TlsVerdictPlan Ingest::PrepareAllowedTls(
@@ -2576,6 +2647,11 @@ Ingest::TlsVerdictPlan Ingest::PrepareAllowedTls(
             key, tcpSequence, tcpPayload, tcpPayloadLen,
             std::move(inspector), now);
         tlsAssemblyExpiry_.push_back(TlsAssemblyExpiry{ key, now });
+        // В службе оба источника убирает общий цикл. Поздний локальный callback
+        // или решение pending должны разбудить его даже после перехода в proxy.
+        if (mode() == IngestMode::Service &&
+            Instance().serviceProxying_.load(std::memory_order_relaxed) && g_proxyWake)
+            SetEvent(g_proxyWake);
         plan.verdict = pmkext::Verdict::Accept;
     } else if (progress == TlsClientHelloProgress::Complete) {
         plan.parseCurrentPayload = true;
@@ -2608,6 +2684,9 @@ Ingest::QuicVerdictPlan Ingest::PrepareAllowedQuic(
 
     if (result.status == quic_sni::QuicSniStatus::NeedMorePackets) {
         state->second.tick = now;
+        if (inserted && mode() == IngestMode::Service &&
+            Instance().serviceProxying_.load(std::memory_order_relaxed) && g_proxyWake)
+            SetEvent(g_proxyWake);
         plan.verdict = pmkext::Verdict::Accept;
         return plan;
     }

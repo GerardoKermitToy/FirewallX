@@ -103,6 +103,7 @@ void ServiceConnectionChanged(void* context, duplex_pipe::ClientConnectionEvent 
         if (std::exchange(route.connected, false)) Events().ReloadServiceRules(route.rulesPath);
         route.local = true;
         ReleaseSRWLockExclusive(&route.lock);
+        if (g_wake) SetEvent(g_wake);
         return;
     }
     AcquireSRWLockExclusive(&route.lock);
@@ -110,6 +111,7 @@ void ServiceConnectionChanged(void* context, duplex_pipe::ClientConnectionEvent 
     route.local = false;
     if (route.proxyReady) SetEvent(route.proxyReady);
     ReleaseSRWLockExclusive(&route.lock);
+    if (g_wake) SetEvent(g_wake);
 }
 
 bool ForwardRecord(ServiceRoute* route) {
@@ -124,6 +126,7 @@ bool ForwardRecord(ServiceRoute* route) {
             Events().ReloadServiceRules(route->rulesPath);
             route->connected = false;
             route->local = true;
+            if (g_wake) SetEvent(g_wake);
         }
     }
     ReleaseSRWLockExclusive(&route->lock);
@@ -369,6 +372,12 @@ struct WatcherSubscription {
     ~WatcherSubscription() { Reset(); }
 };
 
+DWORD DirectWaitTimeout(bool poll, bool additionsBlocked, ULONGLONG now, ULONGLONG nextReconcile) {
+    const DWORD reconcileWait = additionsBlocked ? INFINITE : now >= nextReconcile
+        ? 0 : static_cast<DWORD>(nextReconcile - now);
+    return poll ? (std::min)(DWORD{1000}, reconcileWait) : reconcileWait;
+}
+
 void RunDirect(bool service) {
     Client client;
     auto& interfaces = net::SharedNetworkInterfaces();
@@ -438,8 +447,23 @@ void RunDirect(bool service) {
                     constexpr ULONGLONG kReconcileIntervalMs = 5 * 60 * 1000;
                     auto nextReconcile = GetTickCount64() + kReconcileIntervalMs;
                     while (!g_stop.load()) {
-                        const DWORD result = WaitForMultipleObjects(service ? 4 : 3, waits, FALSE, 1000);
-                        if (result == WAIT_OBJECT_0 + 2) {
+                        // g_wake сообщает также смену маршрута. Сброс до чтения
+                        // route не теряет её; после сброса повторно проверяем stop.
+                        ResetEvent(g_wake);
+                        if (g_stop.load() || !g_ready.load(std::memory_order_acquire)) break;
+                        bool poll = !service;
+                        if (service) {
+                            AcquireSRWLockShared(&route->lock);
+                            poll = route->local;
+                            ReleaseSRWLockShared(&route->lock);
+                        }
+                        const DWORD timeout = DirectWaitTimeout(
+                            poll, additionsBlocked, GetTickCount64(), nextReconcile);
+                        const DWORD result = WaitForMultipleObjects(service ? 4 : 3, waits, FALSE, timeout);
+                        if (result == WAIT_OBJECT_0 && service) {
+                            // Смена маршрута продолжает сессию, ошибка или stop — нет.
+                            if (g_stop.load() || !g_ready.load(std::memory_order_acquire)) break;
+                        } else if (result == WAIT_OBJECT_0 + 2) {
                             // Только MibAddInstance. Сессия, reader и прежние привязки остаются активными.
                             const auto pending = interfaces.TakeAdded(subscription.id);
                             if (!additionsBlocked) additionsBlocked = ProcessArrivals(client, pending) ==
@@ -448,13 +472,7 @@ void RunDirect(bool service) {
                             SwitchLocal(*route, true);
                             SetEvent(localReady.Get());
                         } else if (result == WAIT_TIMEOUT) {
-                            if (service) Events().ExpireSniAssemblies();
-                            bool poll = !service;
-                            if (service) {
-                                AcquireSRWLockShared(&route->lock);
-                                poll = route->local;
-                                ReleaseSRWLockShared(&route->lock);
-                            }
+                            // SNI обоих источников убирает только общий цикл службы.
                             if (poll) {
                                 if (!service)
                                     FlowStore::Instance().BeginNdisBandwidthPoll(GetTickCount64());
@@ -614,6 +632,11 @@ DWORD firewallxndisfilter_clear_cache() {
 }
 
 #ifdef FIREWALLX_TEST_VERDICTS
+DWORD IngestWorkProbe::NdisMaintenanceWait(
+    bool poll, bool additionsBlocked, ULONGLONG now, ULONGLONG nextReconcile) {
+    return DirectWaitTimeout(poll, additionsBlocked, now, nextReconcile);
+}
+
 void IngestWorkProbe::NdisServiceProxyHandoff(const std::wstring& path, void (*check)(unsigned)) {
     ServiceRoute route;
     route.rulesPath = path;

@@ -327,6 +327,157 @@ void TestServiceProxyMonitoring() {
     }
 }
 
+struct ServiceMaintenanceProbe {
+    static inline ULONGLONG now = 0;
+    static inline unsigned scenario = 0, step = 0;
+    static inline FlowKey key;
+    static ULONGLONG Clock() { return now; }
+    static void AgeSni() {
+        IngestTestAccess::AgeSniAssemblies(Ingest::Instance());
+        IngestTestAccess::AgeSniAssemblies(Ingest::ForSource(TrafficSource::Ndis));
+    }
+    static DWORD Wait(DWORD count, const HANDLE* events, DWORD timeout, bool& local) {
+        Check(count == 3 && events[0] && events[2], "service maintenance lost its wake events");
+        const unsigned stage = step++;
+        const auto elapsed = [&] { now += timeout; return DWORD{WAIT_TIMEOUT}; };
+        if (stage == 0) {
+            Check(timeout == 1000, "initial service maintenance missed its first tick");
+            return elapsed();
+        }
+        if (scenario == 0) {
+            Check(timeout == (stage == 1 ? 59000u : 60000u),
+                  "idle proxy retained the one-second maintenance timer");
+            if (stage == 1) return elapsed();
+            Check(IngestWorkProbe::counts.serviceCleanRequests == 1 &&
+                      IngestWorkProbe::counts.serviceBandwidthRequests == 0 &&
+                      IngestWorkProbe::counts.serviceMaintenancePasses == 2,
+                  "idle proxy polled bandwidth or lost minute-based driver cleanup");
+        } else if (scenario == 1) {
+            Check(timeout == 1000, "local service route stopped requesting bandwidth every second");
+            if (stage == 1) {
+                Check(IngestTestAccess::PrepareServiceTls(
+                          Ingest::ForSource(TrafficSource::Ndis), key) == pmkext::Verdict::Accept &&
+                          WaitForSingleObject(events[2], 0) == WAIT_TIMEOUT,
+                      "local service TLS assembly caused an unnecessary maintenance wake");
+                return elapsed();
+            }
+            Check(IngestWorkProbe::counts.serviceBandwidthRequests == 2,
+                  "local service route skipped bandwidth maintenance");
+        } else if (scenario == 2) {
+            if (stage == 1 || stage == 3) {
+                Check(timeout == (stage == 1 ? 59000u : 1000u),
+                      "service route change did not select the expected wait");
+                now += stage == 1 ? 500 : 250;
+                local = stage == 1;
+                Ingest::Instance().SetServiceProxying(!local);
+                return WaitForMultipleObjects(count, events, FALSE, 0);
+            }
+            Check(timeout == (stage == 2 ? 500u : stage == 4 ? 57750u : 60000u),
+                  "route wake shifted the statistics or driver-cleanup deadline");
+            if (stage == 2 || stage == 4) return elapsed();
+            Check(IngestWorkProbe::counts.serviceBandwidthRequests == 1 &&
+                      IngestWorkProbe::counts.serviceCleanRequests == 1,
+                  "route changes duplicated bandwidth requests or postponed driver cleanup");
+        } else if (scenario == 3 || scenario == 4) {
+            Check(timeout == (stage == 1 ? 1000u : 58000u),
+                  "proxy did not stop its timer after residual cache cleanup");
+            if (stage == 1) {
+                if (scenario == 3) AgeSni();
+                else StorageTestAccess::AgeOwnerIndexes(FlowStore::Instance());
+                return elapsed();
+            }
+            Check(!Ingest::Instance().ExpireSniAssemblies() && !FlowStore::Instance().Maintain(),
+                  "residual service cache did not expire");
+        } else {
+            if (stage == 1) {
+                Check(timeout == 59000, "empty proxy did not sleep until driver cleanup");
+                now += 2000;
+                Ingest& ndis = Ingest::ForSource(TrafficSource::Ndis);
+                if (scenario == 5) {
+                    Check(IngestTestAccess::PrepareServiceTls(ndis, key) == pmkext::Verdict::Accept,
+                          "late service TLS fragment did not retain its assembly");
+                } else {
+                    const std::string_view hex = BlacklistFixtures::kQuicFirst;
+                    std::vector<uint8_t> payload;
+                    const auto digit = [](char c) { return c <= '9' ? c - '0' : c - 'a' + 10; };
+                    for (size_t i = 0; i < hex.size(); i += 2)
+                        payload.push_back(static_cast<uint8_t>((digit(hex[i]) << 4) | digit(hex[i + 1])));
+                    const auto event = IngestOptimization::Event<pmkext::ConnectionFixedV4>(443, 17);
+                    const auto packet = IngestOptimization::Packet(event, 0, payload);
+                    Check(IngestTestAccess::PrepareServiceQuic(ndis, key, packet) == pmkext::Verdict::Accept,
+                          "late service QUIC fragment did not retain its assembly");
+                }
+                Check(WaitForSingleObject(events[2], 0) == WAIT_OBJECT_0,
+                      "late NDIS assembly did not wake common service maintenance");
+                return WAIT_OBJECT_0 + 2;
+            }
+            Check(timeout == (stage == 2 ? 1000u : 56000u),
+                  "late service assembly did not start and stop temporary cleanup");
+            if (stage == 2) { AgeSni(); return elapsed(); }
+            Check(!Ingest::Instance().ExpireSniAssemblies(), "late service assembly remained after expiry");
+        }
+        return WAIT_OBJECT_0;
+    }
+};
+
+void TestServiceMaintenance() {
+    const bool blacklistEnabled = DomainBlacklist::Enabled();
+    struct Restore {
+        bool blacklistEnabled;
+        ~Restore() {
+            IngestWorkProbe::serviceLoopClock = nullptr;
+            IngestWorkProbe::serviceLoopWait = nullptr;
+            IngestTestAccess::ResetSessionState(Ingest::Instance());
+            IngestTestAccess::ResetSessionState(Ingest::ForSource(TrafficSource::Ndis));
+            Ingest::Instance().Detach();
+            DomainBlacklist::SetEnabled(blacklistEnabled);
+        }
+    } restore{blacklistEnabled};
+    Check(DomainBlacklist::SetEnabled(true), "cannot enable isolated service domain inspection");
+    for (unsigned scenario = 0; scenario < 7; ++scenario) {
+        ServiceSnapshotTestScope fixture;
+        Ingest& host = Ingest::Instance();
+        Ingest& ndis = Ingest::ForSource(TrafficSource::Ndis);
+        IngestTestAccess::ResetSessionState(host);
+        IngestTestAccess::ResetSessionState(ndis);
+        host.Attach(nullptr, nullptr, IngestMode::Service);
+        const uint64_t session = fixture.session.Begin();
+        host.BeginDriverSession(session);
+        ndis.BeginDriverSession(session);
+        host.SetServiceProxying(scenario != 1);
+        auto key = Request(L"C:\\Apps\\service-maintenance.exe").key;
+        if (scenario == 3) {
+            for (auto* ingest : {&host, &ndis}) {
+                IngestTestAccess::TouchExpiryQueues(*ingest, 1, key, GetTickCount64());
+                IngestTestAccess::AddQuicState(*ingest, key, GetTickCount64());
+            }
+        } else if (scenario == 4) {
+            FlowStore::Instance().AssignReportedOwner(key, GetCurrentProcessId());
+        }
+        if (scenario >= 5) {
+            key.source = TrafficSource::Ndis;
+            key.proto = scenario == 5 ? Proto::Tcp : Proto::Udp;
+        }
+        ServiceMaintenanceProbe::key = key;
+        ServiceMaintenanceProbe::scenario = scenario;
+        ServiceMaintenanceProbe::step = 0;
+        ServiceMaintenanceProbe::now = 100000;
+        IngestWorkProbe::counts = {};
+        IngestWorkProbe::serviceLoopClock = ServiceMaintenanceProbe::Clock;
+        IngestWorkProbe::serviceLoopWait = ServiceMaintenanceProbe::Wait;
+        IngestWorkProbe::ServiceMaintenance(scenario == 1);
+        host.EndDriverSession(session);
+        ndis.EndDriverSession(session);
+    }
+    Check(IngestWorkProbe::NdisMaintenanceWait(false, false, 1000, 301000) == 300000 &&
+              IngestWorkProbe::NdisMaintenanceWait(false, false, 300500, 301000) == 500 &&
+              IngestWorkProbe::NdisMaintenanceWait(false, false, 301000, 301000) == 0 &&
+              IngestWorkProbe::NdisMaintenanceWait(false, true, 1000, 301000) == INFINITE &&
+              IngestWorkProbe::NdisMaintenanceWait(true, false, 1000, 301000) == 1000 &&
+              IngestWorkProbe::NdisMaintenanceWait(true, true, 1000, 301000) == 1000,
+          "NDIS proxy retained a polling timer or local route lost its bandwidth interval");
+}
+
 struct DesktopConnectionBarrierProbe {
     static inline HANDLE paused = nullptr;
     static void Paused() { SetEvent(paused); }
