@@ -459,11 +459,14 @@ public:
                       RuleNameRef* matchedRuleName = nullptr) const;
     // Версия считывается под тем же мьютексом, что и индекс правил: вызывающий
     // может проверить, не изменился ли набор до применения результата.
+    // serviceVersion включает проверку свежести служб: nullopt — зависимости
+    // нет; 0 — нужно ждать SCM; иначе поколение перепроверяется перед вердиктом.
     bool MatchVerdict(const MatchQuery& q, RuleAction& action,
                       uint64_t& matchedVersion,
                       RuleNameRef* matchedRuleName = nullptr,
                       std::shared_ptr<const std::wstring>* unmatchedInterfaceName = nullptr,
-                      bool* preferredInterfaceBlocked = nullptr) const;
+                      bool* preferredInterfaceBlocked = nullptr,
+                      std::optional<uint64_t>* serviceVersion = nullptr) const;
 
     // Среди включённых правил есть макроадреса либо сервисные условия.
     // RuleStore::version учитывает также родство и значения макроадресов.

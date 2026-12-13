@@ -1231,6 +1231,7 @@ LRESULT App::WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case kMsgServiceInfoChanged:
         // Worker уже опубликовал полный снимок. Даже при прежнем наборе служб
         // опрос мог подтвердить, что скрытый pending действительно требует Ask.
+        Ingest::Instance().FlushVerdicts();
         Tick();
         DrainIngest();
         return 0;

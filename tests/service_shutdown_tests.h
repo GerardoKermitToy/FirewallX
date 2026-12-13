@@ -13,7 +13,10 @@ struct Probe {
     SocksProxyTests::ShutdownFixture fixture;
     DWORD protectionError = ERROR_SUCCESS, expectedError = ERROR_SUCCESS;
     DWORD control = SERVICE_CONTROL_STOP;
-    bool eventFailure = false, driverFailure = false, preserve = false;
+    bool eventFailure = false, serviceEventFailure = false, driverFailure = false, preserve = false;
+    bool notifyServices = false;
+    unsigned eventCalls = 0, serviceFlushes = 0;
+    HANDLE serviceEvent = nullptr;
     bool started = false, stopped = false, attached = false, detached = false;
     LPHANDLER_FUNCTION_EX handler = nullptr;
     LPVOID context = nullptr;
@@ -31,8 +34,10 @@ BOOL WINAPI Report(SERVICE_STATUS_HANDLE, LPSERVICE_STATUS status) {
     auto& probe = *Probe::active;
     const DWORD state = status->dwCurrentState;
     probe.states.push_back(state);
-    if (state == SERVICE_RUNNING)
-        probe.handler(probe.control, 0, nullptr, probe.context);
+    if (state == SERVICE_RUNNING) {
+        if (probe.notifyServices) SetEvent(probe.serviceEvent);
+        else probe.handler(probe.control, 0, nullptr, probe.context);
+    }
     if (state == SERVICE_STOPPED) {
         Check(status->dwWin32ExitCode == probe.expectedError, "service shutdown lost its exit code");
         Check(!probe.started || (probe.stopped && probe.detached),
@@ -44,7 +49,9 @@ BOOL WINAPI Report(SERVICE_STATUS_HANDLE, LPSERVICE_STATUS status) {
 }
 
 HANDLE WINAPI CreateStopEvent(LPSECURITY_ATTRIBUTES security, BOOL manual, BOOL initial, LPCWSTR name) {
-    if (Probe::active->eventFailure) {
+    auto& probe = *Probe::active;
+    ++probe.eventCalls;
+    if (probe.eventFailure || (probe.serviceEventFailure && probe.eventCalls == 2)) {
         SetLastError(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
     }
@@ -68,7 +75,8 @@ namespace Services {
 void Invalidate() {}
 uint64_t Version(bool) { return 0; }
 void SetMonitoring(bool) {}
-void Shutdown() {}
+void SetNotificationEvent(HANDLE event) { Probe::active->serviceEvent = event; }
+void Shutdown() { Probe::active->serviceEvent = nullptr; }
 }
 namespace Addresses {
 uint64_t Version(bool) { return 0; }
@@ -78,6 +86,12 @@ struct Ingest {
     static Ingest& Instance() { static Ingest value; return value; }
     void Attach(RuleStore*, void*, IngestMode, FirewallPolicy) { Probe::active->attached = true; }
     void Detach() { Probe::active->detached = true; }
+    size_t FlushVerdicts() {
+        auto& probe = *Probe::active;
+        ++probe.serviceFlushes;
+        probe.handler(probe.control, 0, nullptr, probe.context);
+        return 0;
+    }
 };
 struct FlowStore {
     static FlowStore& Instance() { static FlowStore value; return value; }
@@ -241,16 +255,19 @@ void RunRemoval() {
 void Run() {
     RunRemoval();
     for (DWORD control : {SERVICE_CONTROL_STOP, SERVICE_CONTROL_SHUTDOWN}) {
-        for (bool preserve : {false, true}) {
-            for (unsigned failure = 0; failure != 4; ++failure) {
+        for (bool preserve : {false, true})
+        for (bool notifyServices : {false, true}) {
+            for (unsigned failure = 0; failure != 5; ++failure) {
                 if (control == SERVICE_CONTROL_SHUTDOWN && failure) continue;
                 Probe probe;
                 probe.control = control;
+                probe.notifyServices = notifyServices;
                 probe.preserve = preserve || control == SERVICE_CONTROL_SHUTDOWN;
                 probe.protectionError = failure == 1 ? ERROR_ACCESS_DENIED : ERROR_SUCCESS;
                 probe.eventFailure = failure == 2;
+                probe.serviceEventFailure = failure == 4;
                 probe.driverFailure = failure == 3;
-                probe.expectedError = failure == 2 ? ERROR_NOT_ENOUGH_MEMORY
+                probe.expectedError = (failure == 2 || failure == 4) ? ERROR_NOT_ENOUGH_MEMORY
                     : failure ? ERROR_ACCESS_DENIED : ERROR_SUCCESS;
                 Probe::active = &probe;
                 std::unique_ptr<SocksProxy::ProcessLifetime> desktop;
@@ -261,10 +278,13 @@ void Run() {
                 FirewallX::ServiceMain(0, nullptr);
                 Check(!probe.states.empty() && probe.states.front() == SERVICE_START_PENDING &&
                       probe.states.back() == SERVICE_STOPPED &&
-                      std::count(probe.states.begin(), probe.states.end(), SERVICE_STOPPED) == 1,
+                      std::count(probe.states.begin(), probe.states.end(), DWORD{SERVICE_STOPPED}) == 1,
                       "service reported an invalid shutdown status sequence");
                 Check(probe.started == (failure == 0 || failure == 3) && probe.attached == probe.started,
                       "service started transport after an initialization failure");
+                Check(probe.serviceFlushes == (notifyServices && !failure ? 1u : 0u),
+                      "service did not wake on a ready SCM snapshot before shutdown");
+                Check(!probe.serviceEvent, "service retained the SCM notification event after shutdown");
                 desktop.reset();
                 Probe::active = nullptr;
             }

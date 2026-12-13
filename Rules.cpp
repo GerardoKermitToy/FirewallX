@@ -2697,11 +2697,21 @@ bool RuleStore::MatchVerdict(const MatchQuery& q, RuleAction& action,
                              uint64_t& matchedVersion,
                              RuleNameRef* matchedRuleName,
                              std::shared_ptr<const std::wstring>* unmatchedInterfaceName,
-                             bool* preferredInterfaceBlocked) const {
+                             bool* preferredInterfaceBlocked,
+                             std::optional<uint64_t>* serviceVersion) const {
     std::lock_guard<std::mutex> lk(mtx_);
     SyncInterfacesLocked();
     if (inheritanceUsed_.load(std::memory_order_relaxed)) SyncProcessVersionLocked();
     matchedVersion = version_.load(std::memory_order_relaxed);
+    if (serviceVersion) {
+        serviceVersion->reset();
+        if (q.source == TrafficSource::Host && servicesUsed_.load(std::memory_order_relaxed)) {
+            // Зависимость определяется вместе с индексом правил. Иначе CondService
+            // мог бы появиться между внешней проверкой флага и самим сопоставлением.
+            *serviceVersion = ServiceInfo::CurrentVersion();
+            if (!**serviceVersion) return false;
+        }
+    }
     Hosted hosted;
     hosted.pid = q.pid;
     hosted.process = q.process;

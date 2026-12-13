@@ -50,6 +50,8 @@ size_t serviceReads = 0;
 uint64_t serviceRefreshRequested = 0;
 uint64_t serviceRefreshCompleted = 0;
 bool deferServiceRefresh = false;
+uint64_t serviceSnapshotVersion = 1;
+bool serviceSnapshotCurrent = true;
 DriverVerdictSession* captureSession = nullptr;
 std::vector<std::pair<uint64_t, pmkext::Verdict>> sentVerdicts;
 size_t driverCacheClears = 0;
@@ -100,6 +102,7 @@ void SetServices(DWORD pid, std::initializer_list<const wchar_t*> names) {
         services.push_back(std::move(entry));
     }
     hostedByPid[pid] = std::make_shared<const std::vector<ServiceEntry>>(std::move(services));
+    ++serviceSnapshotVersion;
 }
 
 void TestRoutePolicyRetry() {
@@ -7844,6 +7847,7 @@ struct IngestTestAccess {
         incoming.flow.interfaceName = request.interfaceName;
         incoming.flow.pid = request.pid;
         incoming.flow.driverPid = request.pid;
+        incoming.flow.ownerAmbiguous = request.ownerAmbiguous;
         incoming.flow.dir = request.dir;
         incoming.flow.icmpType = icmpType;
         incoming.flow.icmpCode = icmpCode;
@@ -9189,14 +9193,19 @@ std::wstring DisplayName(const std::wstring& name) { return name; }
 bool Installed(const std::wstring&) { return true; }
 void SetMonitoring(bool) {}
 void SetNotification(HWND, UINT) {}
+void SetNotificationEvent(HANDLE) {}
 void Shutdown() {}
 uint64_t Version(bool) { return 1; }
+uint64_t CurrentVersion() { return serviceSnapshotCurrent ? serviceSnapshotVersion : 0; }
+bool IsCurrent(uint64_t version) { return version && CurrentVersion() == version; }
 uint64_t RequestRefresh() {
     const uint64_t ticket = ++serviceRefreshRequested;
     if (!deferServiceRefresh) serviceRefreshCompleted = ticket;
     return ticket;
 }
-bool RefreshComplete(uint64_t ticket) { return serviceRefreshCompleted >= ticket; }
+bool RefreshComplete(uint64_t ticket) {
+    return serviceSnapshotCurrent && serviceRefreshCompleted >= ticket;
+}
 void Invalidate() {}
 } // namespace ServiceInfo
 
@@ -9210,6 +9219,7 @@ void Invalidate() {}
 #include "tls_8443_replay_tests.h"
 #include "wfp_flags_ingest_tests.h"
 #include "domain_blacklist_tests.h"
+#include "service_snapshot_ingest_tests.h"
 
 int main(int argc, char** argv) {
     WSADATA winsock{};
@@ -9291,6 +9301,18 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string(argv[1]) == "--payload-only") {
             TestRuleEditorPayload();
             std::cout << "Rule payload tests passed\n";
+            WSACleanup();
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--service-snapshot-only") {
+            TestServiceSnapshotVerdicts();
+            TestServiceSnapshotVerdictRace();
+            TestServiceSnapshotPendingRace();
+            TestServiceSnapshotDefaults();
+            TestServiceSnapshotUnknownOwner();
+            TestServiceSnapshotInterfaceIdentity();
+            TestServiceRefreshBeforeAsk();
+            std::cout << "Service snapshot verdict tests passed\n";
             WSACleanup();
             return 0;
         }

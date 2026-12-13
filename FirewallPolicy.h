@@ -25,12 +25,15 @@ std::wstring Name(FirewallPolicy policy);
 std::wstring Description(FirewallPolicy policy);
 
 struct Decision {
-    bool decided = false;             // false — нужен интерактивный запрос
+    bool decided = false;             // false — Ask либо ожидание свежего SCM-снимка
     RuleAction action = RuleAction::Allow;
     bool matchedRule = false;         // только такие решения попадают в кеш правил
     bool preferredInterfaceBlocked = false; // блокировка из-за ограничения интерфейса приложения
     bool autoAllowedIcmp = false;     // техническое исключение без совпавшего правила
     uint64_t rulesVersion = 0;
+    // nullopt — состав служб не участвовал; 0 — ждём полного свежего снимка.
+    // Ненулевое поколение проверяется повторно до применения результата.
+    std::optional<uint64_t> serviceVersion;
 };
 
 // Одна логика для новых событий и уже припаркованных обязательств. Крайние

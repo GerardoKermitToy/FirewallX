@@ -176,6 +176,8 @@ CatalogManager& Catalog() {
 struct RuntimeSnapshot {
     std::unordered_map<DWORD, ServiceInfo::HostedServices, NumericIdHash> byPid;
     uint64_t version = 0;
+    uint64_t revision = 0;               // конкретная публикация, даже без смены состава
+    uint64_t generation = 0;             // уведомления SCM, учтённые перед перечислением
     uint64_t refreshTicket = 0;          // последний подтверждённый запрос опроса
     bool valid = false;
 };
@@ -233,10 +235,12 @@ public:
             refreshTicket = requestedRefresh_;
             startedRefresh_ = refreshTicket;
         }
+        const uint64_t generation = generation_.load(std::memory_order_acquire);
         std::vector<ServiceEntry> active;
         if (!enumerator_.Run(SERVICE_ACTIVE, active)) [[unlikely]] {
             // Частичный снимок опаснее прежнего полного: если потерять одного
             // соседа по svchost, ограниченное правило ошибочно подойдёт.
+            generation_.fetch_add(1, std::memory_order_acq_rel);
             return false;
         }
 
@@ -263,19 +267,22 @@ public:
         const bool mappingChanged = !previous->valid ||
                                     !SameRuntimeMapping(*previous, *next);
         next->version = mappingChanged ? ++versionSeq_ : previous->version;
+        next->revision = ++revisionSeq_;
+        next->generation = generation;
         next->refreshTicket = refreshTicket;
-        const bool refreshCompleted = refreshTicket > previous->refreshTicket;
 
         // Даже при той же версии публикуем новый снимок: display/state нужны
         // редкому UI-пути создания заготовки, хотя на вердикт они не влияют.
         snapshot_.store(std::move(next), std::memory_order_release);
-        if (mappingChanged || refreshCompleted) [[unlikely]] NotifyChanged();
+        // Даже прежний состав мог снова стать свежим после уведомления SCM.
+        // Ожидающие вердикты должны проснуться и в этом случае.
+        NotifyChanged();
         return true;
     }
 
     ServiceInfo::HostedServices ServicesOfPid(DWORD pid, bool refresh) {
         if (!pid) return EmptyServices();
-        if (refresh) Refresh();
+        if (refresh && !Refresh()) RequestRefresh();
 
         const std::shared_ptr<const RuntimeSnapshot> snap = Snapshot();
         if (!snap->valid) [[unlikely]] {
@@ -292,8 +299,14 @@ public:
     }
 
     uint64_t Version(bool refresh) {
-        if (refresh) Refresh();
+        if (refresh && !Refresh()) RequestRefresh();
         return Snapshot()->version;
+    }
+
+    uint64_t CurrentVersion() const {
+        const auto snap = Snapshot();
+        return snap->valid && snap->generation == generation_.load(std::memory_order_acquire)
+            ? snap->revision : 0;
     }
 
     uint64_t RequestRefresh() {
@@ -306,12 +319,16 @@ public:
     }
 
     bool RefreshComplete(uint64_t ticket) const {
-        return Snapshot()->refreshTicket >= ticket;
+        if (!ticket) return true;
+        const auto snap = Snapshot();
+        return snap->valid && snap->refreshTicket >= ticket &&
+               snap->generation == generation_.load(std::memory_order_acquire);
     }
 
     void SetMonitoring(bool enabled) {
         std::lock_guard<std::mutex> lock(stateMtx_);
         if (stopping_ || enabled_ == enabled) return;
+        generation_.fetch_add(1, std::memory_order_acq_rel);
         if (enabled) {
             if (!wakeEvent_)
                 wakeEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -337,7 +354,12 @@ public:
         notifyWindow_.store(window, std::memory_order_release);
     }
 
+    void SetNotificationEvent(HANDLE event) {
+        notifyEvent_.store(event, std::memory_order_release);
+    }
+
     void Invalidate() {
+        generation_.fetch_add(1, std::memory_order_acq_rel);
         std::lock_guard<std::mutex> lock(stateMtx_);
         if (enabled_ && !stopping_) {
             refreshRequested_ = true;
@@ -347,6 +369,7 @@ public:
 
     void Shutdown() {
         SetNotification(nullptr, 0);
+        SetNotificationEvent(nullptr);
         {
             std::lock_guard<std::mutex> lock(stateMtx_);
             if (stopping_) return;
@@ -389,6 +412,9 @@ private:
         const bool deleting = (notify & SERVICE_NOTIFY_DELETE_PENDING) != 0;
         if (deleting) subscription->deleting.store(true, std::memory_order_release);
         auto* owner = subscription->owner;
+        // Сначала запрещаем вердикты по прежнему составу. Worker ещё может
+        // ждать либо публиковать снимок, начатый до этого уведомления.
+        owner->generation_.fetch_add(1, std::memory_order_acq_rel);
         // Callback не берёт блокировки и не вызывает SCM/RPC. Auto-reset event
         // сохраняет сигнал даже между проверкой флагов и началом ожидания.
         owner->changes_.fetch_or(subscription->database || deleting || !notify
@@ -475,6 +501,7 @@ private:
     }
 
     void NotifyChanged() const {
+        if (const HANDLE event = notifyEvent_.load(std::memory_order_acquire)) SetEvent(event);
         const HWND window = notifyWindow_.load(std::memory_order_acquire);
         if (!window) return;
         const UINT message = notifyMessage_.load(std::memory_order_relaxed);
@@ -522,12 +549,15 @@ private:
 
     mutable std::atomic<std::shared_ptr<const RuntimeSnapshot>> snapshot_;
     std::atomic<unsigned> changes_{ 0 };
+    std::atomic<uint64_t> generation_{ 1 };
+    std::atomic<HANDLE> notifyEvent_{ nullptr };
     std::atomic<HWND> notifyWindow_{ nullptr };
     std::atomic<UINT> notifyMessage_{ 0 };
 
     std::mutex refreshMtx_;
     Enumerator enumerator_;
     uint64_t versionSeq_ = 0;
+    uint64_t revisionSeq_ = 0;
 
     std::unique_ptr<Subscription> databaseSubscription_;
     std::unordered_map<std::wstring, std::unique_ptr<Subscription>> serviceSubscriptions_;
@@ -595,12 +625,24 @@ void SetNotification(HWND window, UINT message) {
     Runtime().SetNotification(window, message);
 }
 
+void SetNotificationEvent(HANDLE event) {
+    Runtime().SetNotificationEvent(event);
+}
+
 void Shutdown() {
     Runtime().Shutdown();
 }
 
 uint64_t Version(bool refresh) {
     return Runtime().Version(refresh);
+}
+
+uint64_t CurrentVersion() {
+    return Runtime().CurrentVersion();
+}
+
+bool IsCurrent(uint64_t version) {
+    return version && CurrentVersion() == version;
 }
 
 uint64_t RequestRefresh() {

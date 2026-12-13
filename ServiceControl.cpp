@@ -9,6 +9,7 @@
 #include "ProcessProtectionOptions.h"
 #include <shellapi.h>
 #include "PortmasterKextClient.hpp"
+#include <memory>
 
 namespace FirewallX {
 
@@ -99,6 +100,16 @@ DWORD RunService() {
         return error;
     }
 
+    // Тот же поток службы ждёт готовые снимки SCM, без таймера и нового worker.
+    std::unique_ptr<void, decltype(&CloseHandle)> serviceChanged(
+        CreateEventW(nullptr, FALSE, FALSE, nullptr), &CloseHandle);
+    if (!serviceChanged) {
+        const DWORD error = GetLastError();
+        ReportStatus(SERVICE_STOP_PENDING, NO_ERROR, 3000);
+        return error;
+    }
+    ServiceInfo::SetNotificationEvent(serviceChanged.get());
+
     // При старте и после каждого отключения desktop-клиента правила читаются
     // целиком. LoadOnce закрывает файл базы сразу после загрузки: дальше работаем
     // с копией в памяти, файл не удерживается и не блокирует оконную копию
@@ -152,9 +163,11 @@ DWORD RunService() {
     }
     ReportStatus(SERVICE_RUNNING, NO_ERROR, 0);
 
-    // Полезной работы нет. Ожидание на событии, а не Sleep в цикле:
-    // процессор не расходуется, а команда остановки обрабатывается мгновенно.
-    WaitForSingleObject(g_stopEvent, INFINITE);
+    // Пока SCM-снимок устарел, обязательства остаются pending и в службе.
+    // Новый полный снимок будит этот поток для повторного сопоставления.
+    const HANDLE events[] = { g_stopEvent, serviceChanged.get() };
+    while (WaitForMultipleObjects(2, events, FALSE, INFINITE) == WAIT_OBJECT_0 + 1)
+        Ingest::Instance().FlushVerdicts();
 
     ReportStatus(SERVICE_STOP_PENDING, NO_ERROR, 3000);
 

@@ -16,6 +16,7 @@ struct Counts {
 };
 inline thread_local Counts counts;
 inline thread_local void (*beforePolicyMatch)() = nullptr;
+inline thread_local void (*afterPolicyMatch)() = nullptr;
 inline thread_local void (*afterServicePolicyLoad)() = nullptr;
 inline thread_local bool (*enableRoutePolicies)() = nullptr;
 void SetRoutePolicyDriver(pmkext::KextClient* driver);

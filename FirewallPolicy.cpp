@@ -123,7 +123,10 @@ Decision Evaluate(FirewallPolicy policy, const RuleStore* rules,
         result.matchedRule = rules->MatchVerdict(
             query, result.action, result.rulesVersion, matchedRuleName,
             policy == FirewallPolicy::Learning ? unmatchedInterfaceName : nullptr,
-            &result.preferredInterfaceBlocked);
+            &result.preferredInterfaceBlocked, &result.serviceVersion);
+        // Устаревшие службы — не промах правила: нельзя переходить к следующему
+        // правилу, default политики или техническому ICMP-разрешению.
+        if (result.serviceVersion && !*result.serviceVersion) return result;
         if (result.matchedRule) {
             result.decided = true;
             return result;

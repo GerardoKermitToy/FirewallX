@@ -243,7 +243,7 @@ std::wstring LoadStringRes(UINT) { return {}; }
 namespace {
 using namespace fixture;
 void Ready(RuntimeManager& manager, size_t subscriptions) {
-    WaitUntil([&]() { return manager.Snapshot()->valid &&
+    WaitUntil([&]() { return manager.CurrentVersion() &&
         SubscriptionCount() == subscriptions && idleWaits.load() >= 2; });
 }
 void TestIdleAndStatus() {
@@ -322,12 +322,83 @@ void TestTicketsAndCoalescing() {
     }
     release.Signal();
     secondEntered.Wait();
-    Check(manager.RefreshComplete(first) && !manager.RefreshComplete(second),
-        "enumeration started before request completed its ticket");
+    Check(manager.Snapshot()->refreshTicket == first && !manager.RefreshComplete(first) &&
+          !manager.RefreshComplete(second) && !manager.CurrentVersion(),
+        "notifications during enumeration left a stale snapshot usable for verdicts");
     secondRelease.Signal();
     WaitUntil([&]() { return manager.RefreshComplete(second); });
     Check(manager.ServicesOfPid(61, false)->size() == 1 && activeEnumerations == before + 2,
         "notifications during enumeration were lost or not coalesced");
+}
+
+void TestSnapshotFreshness() {
+    Reset({ Service(L"ServiceA", 100), Service(L"ServiceB") });
+    Event entered, release, secondEntered, secondRelease, changed;
+    RuntimeManager manager;
+    manager.SetNotificationEvent(changed.handle);
+    manager.SetMonitoring(true);
+    Ready(manager, 3);
+    const auto completedTicket = manager.RequestRefresh();
+    WaitUntil([&]() { return manager.RefreshComplete(completedTicket); });
+    const auto originalRevision = manager.CurrentVersion();
+    Check(originalRevision != 0, "initial snapshot is not usable for verdicts");
+    {
+        std::lock_guard lock(mutex);
+        enumerationHook = [&]() { entered.Signal(); release.Wait(); };
+    }
+    const auto ticket = manager.RequestRefresh();
+    entered.Wait();
+    // Перечисление уже скопировало старый состав A. Callback обязан сразу
+    // запретить его использование, не дожидаясь освобождения worker.
+    State(L"ServiceB", 100, SERVICE_RUNNING);
+    Emit(SC_EVENT_STATUS_CHANGE, L"ServiceB", SERVICE_NOTIFY_RUNNING);
+    Check(!manager.CurrentVersion() && !manager.RefreshComplete(completedTicket) &&
+              manager.ServicesOfPid(100, false)->size() == 1,
+          "SCM callback did not immediately invalidate the old shared-process snapshot");
+    {
+        std::lock_guard lock(mutex);
+        enumerationHook = [&]() { secondEntered.Signal(); secondRelease.Wait(); };
+    }
+    release.Signal();
+    secondEntered.Wait();
+    Check(!manager.CurrentVersion() && !manager.RefreshComplete(ticket) &&
+              manager.ServicesOfPid(100, false)->size() == 1,
+          "publication of an enumeration started before notification cleared the dirty state");
+    ResetEvent(changed.handle);
+    secondRelease.Signal();
+    changed.Wait();
+    WaitUntil([&]() { return manager.CurrentVersion() && manager.RefreshComplete(ticket); });
+    Check(manager.ServicesOfPid(100, false)->size() == 2 &&
+              manager.CurrentVersion() != originalRevision,
+          "fresh snapshot did not include both services of the shared process");
+
+    const auto semanticVersion = manager.Version(false);
+    const auto revision = manager.CurrentVersion();
+    ResetEvent(changed.handle);
+    State(L"ServiceA", 100, SERVICE_PAUSED);
+    Emit(SC_EVENT_STATUS_CHANGE, L"ServiceA", SERVICE_NOTIFY_PAUSED);
+    changed.Wait();
+    WaitUntil([&]() { return manager.CurrentVersion() && manager.CurrentVersion() != revision; });
+    Check(manager.Version(false) == semanticVersion,
+          "freshness recovery unnecessarily changed the semantic service mapping version");
+
+    fastRecovery = true;
+    const auto previous = manager.Snapshot();
+    {
+        std::lock_guard lock(mutex);
+        enumerationError = RPC_S_SERVER_UNAVAILABLE;
+    }
+    Emit(SC_EVENT_STATUS_CHANGE, L"ServiceA", SERVICE_NOTIFY_RUNNING);
+    WaitUntil([]() { return recoveryWaits.load() != 0; });
+    Check(!manager.CurrentVersion() && manager.Snapshot() == previous,
+          "failed refresh made a stale snapshot usable for verdicts");
+    {
+        std::lock_guard lock(mutex);
+        enumerationError = ERROR_SUCCESS;
+    }
+    WaitUntil([&]() { return manager.CurrentVersion() != 0; });
+    manager.SetMonitoring(false);
+    Check(!manager.CurrentVersion(), "disabled subscriptions left an old snapshot trusted");
 }
 
 void TestDatabaseAndLifecycle() {
@@ -416,6 +487,7 @@ int main() {
         TestIdleAndStatus();
         TestSubscriptionRace();
         TestTicketsAndCoalescing();
+        TestSnapshotFreshness();
         TestDatabaseAndLifecycle();
         TestFailureRecovery();
         Check(!SubscriptionCount() && !handles, "final service monitor resource leak");

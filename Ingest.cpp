@@ -2947,11 +2947,17 @@ void Ingest::Ingress(Incoming in, uint64_t packetBytes) {
     // Вызывается только под mtx_ и только после известного промаха matcher-а.
     // Поэтому дорогой хэш всех полей pending не строится для разрешённых либо
     // заблокированных правилом соединений.
-    const auto parkLocked = [&]() {
+    const auto parkLocked = [&](bool servicePending = false) {
         // Только промах matcher-а удерживает родство. Разные экземпляры одного
         // PID не объединяются в pending даже при одинаковом EXE и соединении.
         if (source_ == TrafficSource::Host && rules_)
             in.flow.lineage = rules_->RetainProcess(in.flow.pid);
+        if (servicePending && !in.flow.interfaceName) {
+            // Dirty-снимок прервал matcher раньше обычного промаха. Имя всё
+            // равно фиксируется при парковке: IfIndex может сменить владельца.
+            const auto name = net::SharedNetworkInterfaces().GetInterfaceName(in.flow.interfaceIndex);
+            in.flow.interfaceName = std::make_shared<const std::wstring>(name.value_or(std::wstring()));
+        }
         const Flow& f = in.flow;
         const uint64_t askKey = AskHashPrepared(
             f.appPathHash(), f.pid, f.key, f.dir, f.icmpType, f.icmpCode,
@@ -2962,6 +2968,12 @@ void Ingest::Ingress(Incoming in, uint64_t packetBytes) {
         if (it == pending_.end()) {
             it = AddPendingLocked(in, askKey);
             needNotify = true;
+        }
+        if (servicePending && (!it->second.serviceRefresh ||
+            ServiceInfo::RefreshComplete(it->second.serviceRefresh))) {
+            // Запрос ставится после парковки под mtx_: публикация, опередившая
+            // регистрацию группы, не оставит её без следующего пробуждения.
+            it->second.serviceRefresh = ServiceInfo::RequestRefresh();
         }
         if constexpr (kShowPayloadInRuleEditor) {
             if (mode_.load(std::memory_order_relaxed) == IngestMode::Desktop &&
@@ -3135,6 +3147,9 @@ void Ingest::Ingress(Incoming in, uint64_t packetBytes) {
                 mode() == IngestMode::Service && learning
                     ? FirewallPolicy::Block : matchPolicy,
                 matchRules, matchQuery, matchedRuleName, learning, &in.flow.interfaceName);
+#ifdef FIREWALLX_TEST_VERDICTS
+            if (IngestWorkProbe::afterPolicyMatch) IngestWorkProbe::afterPolicyMatch();
+#endif
             if (loadPolicyPath()) continue;
 
             bool retry = false;
@@ -3155,6 +3170,12 @@ void Ingest::Ingress(Incoming in, uint64_t packetBytes) {
                     // Индекс уже относится к другой версии; старое действие
                     // нельзя ни применить, ни записать в кеш новой версии.
                     retry = true;
+                } else if (decision.serviceVersion &&
+                           !ServiceInfo::IsCurrent(*decision.serviceVersion)) {
+                    // Между matcher и выдачей решения могли измениться службы
+                    // либо прийти SCM-уведомление без нового готового снимка.
+                    if (ServiceInfo::CurrentVersion()) retry = true;
+                    else parkLocked(true);
                 } else {
                     if (decision.decided) {
                         verdict = VerdictOf(
@@ -3407,7 +3428,7 @@ void Ingest::HandleNdis(const firewallxndisfilter::Client::ConnectionV6& e,
 // Завершение процесса не делает запрос недействительным: исходные путь и
 // условия уже принадлежат pending-группе, а вердикт остаётся решением
 // пользователя. Сервисным правилам сначала даём свежий снимок SCM: иначе
-// новый PID на мгновение попадёт в Ask, пока секундный монитор не увидит службу.
+// новый PID на мгновение попадёт в Ask до публикации фонового снимка.
 void Ingest::TakePending(std::vector<AskRequest>& out) {
     TakePendingLocal(out);
     if (source_ == TrafficSource::Host) {
@@ -3449,6 +3470,9 @@ void Ingest::TakePendingLocal(std::vector<AskRequest>& out) {
         const auto it = pending_.find(id.groupId);
         if (it == pending_.end() || it->second.driverSession != id.driverSession ||
             it->second.accepted) continue;
+        if (source_ == TrafficSource::Host && rules_ && rules_->serviceConds() &&
+            it->second.flow.pid && (!it->second.serviceRefresh ||
+            !ServiceInfo::RefreshComplete(it->second.serviceRefresh))) continue;
         it->second.accepted = true;
         out.push_back(RequestOf(it->first, it->second));
     }
@@ -3592,6 +3616,7 @@ size_t Ingest::FlushVerdicts() {
         RuleAction       action = RuleAction::Allow;
         bool             preferredInterfaceBlocked = false;
         uint64_t         rulesVersion = 0;
+        std::optional<uint64_t> serviceVersion;
         RuleNameRef      ruleName;
     };
     bool collectRuleLog = false;
@@ -3616,8 +3641,22 @@ size_t Ingest::FlushVerdicts() {
             decision.action = RuleAction::Block;
             decision.rulesVersion = activeRules ? activeRules->version() : 0;
         } else {
+            const bool learning = activePolicy == FirewallPolicy::Learning;
             decision = FirewallPolicies::Evaluate(
-                activePolicy, activeRules, pair.second.ToQuery(), matchedName);
+                mode() == IngestMode::Service && learning ? FirewallPolicy::Block : activePolicy,
+                activeRules, pair.second.ToQuery(), matchedName, learning);
+        }
+#ifdef FIREWALLX_TEST_VERDICTS
+        if (IngestWorkProbe::afterPolicyMatch) IngestWorkProbe::afterPolicyMatch();
+#endif
+        // Раньше такой Learning-промах завершался Drop ещё в Ingress. После
+        // ожидания SCM сохраняем тот же запрет на потенциально глобальный Ask.
+        if (!decision.decided &&
+            (!decision.serviceVersion || ServiceInfo::IsCurrent(*decision.serviceVersion)) &&
+            (pair.second.ownerAmbiguous || (source_ == TrafficSource::Host &&
+             !IsSystemPid(pair.second.pid) && pair.second.appPath().empty()))) {
+            decision.decided = true;
+            decision.action = RuleAction::Drop;
         }
         if (decision.decided) {
             PendingVerdict result;
@@ -3625,6 +3664,7 @@ size_t Ingest::FlushVerdicts() {
             result.action = decision.action;
             result.preferredInterfaceBlocked = decision.preferredInterfaceBlocked;
             result.rulesVersion = decision.rulesVersion;
+            result.serviceVersion = decision.serviceVersion;
             if constexpr (kLogDesktopRuleVerdicts) {
                 if (logThis) result.ruleName = std::move(matchedRuleName);
             }
@@ -3641,6 +3681,8 @@ size_t Ingest::FlushVerdicts() {
         if (driverSession_ == activeSession && rules_ == activeRules) {
             for (const PendingVerdict& vPair : verdicts) {
                 if (activeRules && activeRules->version() != vPair.rulesVersion)
+                    continue;
+                if (vPair.serviceVersion && !ServiceInfo::IsCurrent(*vPair.serviceVersion))
                     continue;
                 auto it = pending_.find(vPair.id);
                 if (it == pending_.end()) continue;  // группа уже обработана

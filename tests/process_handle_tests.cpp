@@ -281,6 +281,8 @@ void TestHandleLifetime() {
 // Управляемый снимок SCM воспроизводит запоздалые данные независимо от служб ОС.
 namespace ServiceInfo {
 
+uint64_t CurrentVersion() { return 1; }
+
 HostedServices ServicesOfPid(DWORD pid, bool) {
     ++serviceReads;
     const auto it = hostedByPid.find(pid);
