@@ -209,6 +209,9 @@ public:
     void BeginDriverSession(uint64_t session);
     void EndDriverSession(uint64_t session);
     void SetAppInterfacesActive(bool active);
+    // В proxy-режиме SCM нужен только оставшимся локальным pending-запросам.
+    // Возврат к локальной обработке включает монитор через ReloadServiceRules.
+    void SetServiceProxying(bool active);
     // ConnectionEnd не содержит external_connection_id, но содержит устойчивый
     // tuple. По нему удаляются незавершённые состояния SNI этого соединения.
     void ForgetTlsAssembly(const FlowKey& key);
@@ -554,6 +557,7 @@ private:
     PendingMap::iterator AddPendingLocked(PendingGroup group);
     PendingMap::iterator ErasePendingLocked(PendingMap::iterator it);
     void ClearDriverSessionLocked();
+    void UpdateServiceMonitoringLocked();
 
     // Shared-захват держится от разбора события/FlushVerdicts до отправки всех
     // ответов. Exclusive-смена политики ждёт завершения прежних решений,
@@ -568,6 +572,7 @@ private:
     std::atomic<UINT>       sourceMsg_{ 0 };
     std::atomic<IngestMode> mode_{ IngestMode::Desktop };
     std::atomic<FirewallPolicy> policy_{ FirewallPolicy::Learning };
+    bool serviceProxying_ = false; // под mtx_, только для Host в Service
 
     PendingMap                                      pending_;
     std::unordered_multimap<uint64_t, uint64_t>     pendingIndex_;

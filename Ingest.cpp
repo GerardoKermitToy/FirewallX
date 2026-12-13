@@ -637,6 +637,8 @@ void SwitchServiceToLocalLocked(
     ServiceProxyContext& proxy,
     bool reloadIfAlreadyLocal) noexcept {
     const bool changed = !proxy.processLocally || reloadIfAlreadyLocal;
+    // FlushVerdicts больше не должен выключать SCM, пока готовится локальный маршрут.
+    Ingest::Instance().SetServiceProxying(false);
     if (changed && proxy.rulesPath)
         Ingest::Instance().ReloadServiceRules(*proxy.rulesPath);
     if (changed) Ingest::Instance().SetAppInterfacesActive(true);
@@ -694,9 +696,9 @@ void ServiceProxyConnectionChanged(
     Ingest::Instance().SetAppInterfacesActive(false);
     Ingest::Instance().SourceChanged(false);
     proxy->processLocally = false;
-    // Уже принятые локальные запросы могут ждать свежий снимок SCM. Они не
-    // пересылаются окну, поэтому монитор работает до их обычного разрешения.
-    // Сама подписка не выполняет периодический опрос.
+    // Уже принятые локальные запросы не пересылаются окну. Сохраняем SCM лишь
+    // до их разрешения; без таких запросов подписка службы сразу отключается.
+    Ingest::Instance().SetServiceProxying(true);
     // Сигнал выставляется под тем же барьером, что и маршрут. Следующая запись
     // драйвера не начнёт пересылку раньше этой точки.
     if (proxy->proxyReady) SetEvent(proxy->proxyReady);
@@ -2270,6 +2272,7 @@ void Ingest::Attach(RuleStore* rules, HWND ui, IngestMode mode,
     }
     ui_.store(ui, std::memory_order_relaxed);
     mode_.store(mode, std::memory_order_relaxed);
+    serviceProxying_ = false;
     policy_.store(FirewallPolicies::IsValid(policy) ? policy : FirewallPolicy::Learning,
                   std::memory_order_relaxed);
     if (msg) msg_.store(msg, std::memory_order_relaxed);
@@ -2384,6 +2387,7 @@ void Ingest::ClearDriverSessionLocked() {
     answered_ = 0;
     waiting_ = 0;
     sweep_ = 0;
+    UpdateServiceMonitoringLocked();
 }
 
 void Ingest::BeginDriverSession(uint64_t session) {
@@ -2415,6 +2419,22 @@ void Ingest::BeginDriverSession(uint64_t session) {
         FlowStore::Instance().CancelNdisBandwidthPoll();
     }
     Notify();
+}
+
+void Ingest::SetServiceProxying(bool active) {
+    if (source_ != TrafficSource::Host) return;
+    std::lock_guard lock(mtx_);
+    if (mode() != IngestMode::Service) return;
+    serviceProxying_ = active;
+    UpdateServiceMonitoringLocked();
+}
+
+void Ingest::UpdateServiceMonitoringLocked() {
+    if (source_ == TrafficSource::Host && mode() == IngestMode::Service && serviceProxying_) {
+        // В Service только устаревший SCM-снимок оставляет запрос без решения.
+        // Проверка под тем же замком, что и pending, не теряет позднюю парковку.
+        ServiceInfo::SetMonitoring(!pending_.empty());
+    }
 }
 
 void Ingest::SetAppInterfacesActive(bool active) {
@@ -3068,6 +3088,7 @@ void Ingest::Ingress(Incoming in, uint64_t packetBytes) {
             it = AddPendingLocked(in, askKey);
             needNotify = true;
         }
+        if (servicePending) UpdateServiceMonitoringLocked();
         if (servicePending && (!it->second.serviceRefresh ||
             ServiceInfo::RefreshComplete(it->second.serviceRefresh))) {
             // Запрос ставится после парковки под mtx_: публикация, опередившая
@@ -3671,6 +3692,7 @@ bool Ingest::AnswerOnce(AskRequestId id, RuleAction action) {
         }
         TrimHashTable(pending_);
         TrimHashTable(pendingIndex_);
+        UpdateServiceMonitoringLocked();
     }
     Fire(fire);
     if (more) Notify();
@@ -3796,6 +3818,7 @@ size_t Ingest::FlushVerdicts() {
         }
         TrimHashTable(pending_);
         TrimHashTable(pendingIndex_);
+        UpdateServiceMonitoringLocked();
     }
 
     return ndisSent + Fire(fire);

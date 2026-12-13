@@ -8389,6 +8389,9 @@ void TestServicePolicyReload() {
 }
 
 void TestServiceRefreshBeforeAsk() {
+    // Как и App::Init, desktop-тест сам включает SCM, независимо от предыдущих тестов.
+    const bool wasMonitoring = serviceMonitoring;
+    serviceMonitoring = true;
     DriverVerdictSession session;
     captureSession = &session;
     FlowStore& flows = FlowStore::Instance();
@@ -8504,6 +8507,7 @@ void TestServiceRefreshBeforeAsk() {
     ingest->EndDriverSession(session.End());
 
     deferServiceRefresh = false;
+    serviceMonitoring = wasMonitoring;
     captureSession = nullptr;
     hostedByPid.clear();
     flows.Reset();
@@ -9202,6 +9206,7 @@ uint64_t Version(bool) { return 1; }
 uint64_t CurrentVersion() { return serviceSnapshotCurrent ? serviceSnapshotVersion : 0; }
 bool IsCurrent(uint64_t version) { return version && CurrentVersion() == version; }
 uint64_t RequestRefresh() {
+    if (!serviceMonitoring) return 0;
     const uint64_t ticket = ++serviceRefreshRequested;
     if (!deferServiceRefresh) serviceRefreshCompleted = ticket;
     return ticket;
@@ -9309,6 +9314,7 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string(argv[1]) == "--service-handoff-only") {
             TestDesktopConnectionBarrier();
+            TestServiceProxyMonitoring();
             TestServiceProxyHandoff();
             std::cout << "Service handoff tests passed\n";
             WSACleanup();

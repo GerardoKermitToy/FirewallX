@@ -7,8 +7,10 @@ namespace {
 struct ServiceSnapshotTestScope {
     DriverVerdictSession session;
     bool displayEnabled = FlowStore::Instance().enabled();
+    bool monitoringEnabled = serviceMonitoring;
     ServiceSnapshotTestScope() {
         captureSession = &session;
+        serviceMonitoring = true;
         FlowStore::Instance().Enable(false);
         deferServiceRefresh = true;
         serviceSnapshotCurrent = true;
@@ -19,6 +21,7 @@ struct ServiceSnapshotTestScope {
         IngestWorkProbe::afterPolicyMatch = nullptr;
         serviceSnapshotCurrent = true;
         deferServiceRefresh = false;
+        serviceMonitoring = monitoringEnabled;
         captureSession = nullptr;
         hostedByPid.clear();
         FlowStore::Instance().Reset();
@@ -252,6 +255,78 @@ void TestServiceSnapshotInterfaceIdentity() {
     ingest->EndDriverSession(fixture.session.End());
 }
 
+struct ServiceProxyMonitoringRaceProbe {
+    static inline Ingest* ingest = nullptr;
+    static void Connect() {
+        IngestWorkProbe::afterPolicyMatch = nullptr;
+        ingest->SetServiceProxying(true);
+        Check(!serviceMonitoring, "idle proxy kept service monitoring enabled");
+        // Настоящий SetMonitoring меняет generation и делает снимок устаревшим.
+        serviceSnapshotCurrent = false;
+    }
+    static void ResumeLocal() {
+        IngestWorkProbe::afterPolicyMatch = nullptr;
+        ingest->SetServiceProxying(false);
+    }
+};
+
+void TestServiceProxyMonitoring() {
+    for (bool connectDuringMatch : {false, true})
+    for (bool resumeLocal : {false, true}) {
+        ServiceSnapshotTestScope fixture;
+        const AskRequest request = Request(L"C:\\Apps\\late-local-service.exe", Proto::Udp, 50001);
+        fixture.Publish(request.pid, {L"ServiceA"});
+        RuleStore rules;
+        AddSharedServiceRules(rules, request, RuleScope::Global, RuleAction::Allow);
+        auto ingest = IngestTestAccess::Create();
+        ingest->Attach(&rules, nullptr, IngestMode::Service);
+        ingest->BeginDriverSession(fixture.session.Begin());
+        ServiceProxyMonitoringRaceProbe::ingest = ingest.get();
+        if (connectDuringMatch) {
+            // Подключение опережает парковку уже начатого локального обработчика.
+            IngestWorkProbe::afterPolicyMatch = ServiceProxyMonitoringRaceProbe::Connect;
+        } else {
+            ingest->SetServiceProxying(true);
+            Check(!serviceMonitoring && !ingest->waiting() && !serviceRefreshRequested,
+                  "idle proxy started unnecessary service monitoring or refresh");
+            serviceSnapshotCurrent = false;
+        }
+        IngestTestAccess::ReceivePacket(*ingest, fixture.session, request, 21, {});
+        Check(serviceMonitoring && ingest->waiting() == 1 && sentVerdicts.empty() &&
+                  serviceRefreshRequested == 1,
+              "late local request did not restart SCM before requesting a fresh snapshot");
+        ingest->FlushVerdicts();
+        Check(serviceMonitoring && ingest->waiting() == 1 && sentVerdicts.empty(),
+              "proxy stopped SCM while a local request still needed a fresh snapshot");
+
+        fixture.Publish(request.pid, {L"ServiceA"});
+        ServiceSnapshotRaceProbe::pid = request.pid;
+        ServiceSnapshotRaceProbe::publish = true;
+        IngestWorkProbe::afterPolicyMatch = ServiceSnapshotRaceProbe::Change;
+        ingest->FlushVerdicts();
+        Check(serviceMonitoring && ingest->waiting() == 1 && sentVerdicts.empty(),
+              "SCM race stopped monitoring before the pending verdict could be committed");
+        if (resumeLocal)
+            IngestWorkProbe::afterPolicyMatch = ServiceProxyMonitoringRaceProbe::ResumeLocal;
+        ingest->FlushVerdicts();
+        Check(!ingest->waiting() && serviceMonitoring == resumeLocal && sentVerdicts.size() == 1 &&
+                  sentVerdicts.front() == std::pair{uint64_t{21}, pmkext::Verdict::Block},
+              "last local verdict kept proxy monitoring active or stopped the restored local route");
+
+        ingest->SetServiceProxying(true);
+        Check(!serviceMonitoring, "idle proxy restart retained service monitoring");
+        serviceSnapshotCurrent = false;
+        IngestTestAccess::ReceivePacket(*ingest, fixture.session, request, 22, {});
+        Check(serviceMonitoring && ingest->waiting() == 1,
+              "second late request did not retain its temporary SCM monitor");
+        ingest->EndDriverSession(fixture.session.End());
+        Check(!serviceMonitoring && !ingest->waiting() && sentVerdicts.size() == 1,
+              "ending the driver session retained a proxy monitor or answered an obsolete request");
+        ServiceProxyMonitoringRaceProbe::ingest = nullptr;
+        ingest->Detach();
+    }
+}
+
 struct DesktopConnectionBarrierProbe {
     static inline HANDLE paused = nullptr;
     static void Paused() { SetEvent(paused); }
@@ -311,21 +386,29 @@ struct ServiceProxyHandoffProbe {
     ServiceSnapshotTestScope& fixture;
     const AskRequest& request;
     bool host;
+    bool pending;
     uint64_t finalVersion = 0;
     static inline ServiceProxyHandoffProbe* active = nullptr;
 
     static void Stage(unsigned phase) {
         auto& probe = *active;
         if (phase == 0 && probe.host) {
-            Check(serviceMonitoring && Ingest::Instance().waiting() == 1,
-                  "desktop connection stopped SCM while a local verdict was pending");
-            probe.fixture.Publish(probe.request.pid, {L"ServiceA", L"ServiceB"});
-            Ingest::Instance().FlushVerdicts();
-            Check(!Ingest::Instance().waiting() && sentVerdicts.size() == 1 &&
-                      sentVerdicts.front().second == pmkext::Verdict::Block,
-                  "local SCM request was lost or never settled after desktop connected");
+            if (probe.pending) {
+                Check(serviceMonitoring && Ingest::Instance().waiting() == 1,
+                      "desktop connection stopped SCM while a local verdict was pending");
+                probe.fixture.Publish(probe.request.pid, {L"ServiceA", L"ServiceB"});
+                Ingest::Instance().FlushVerdicts();
+                Check(!Ingest::Instance().waiting() && sentVerdicts.size() == 1 &&
+                          sentVerdicts.front().second == pmkext::Verdict::Block,
+                      "local SCM request was lost or never settled after desktop connected");
+            }
+            Check(!serviceMonitoring, "desktop connection retained SCM without local pending requests");
         }
         if (phase == 1) {
+            if (probe.host) {
+                Ingest::Instance().FlushVerdicts();
+                Check(serviceMonitoring, "handoff did not retain SCM for the restored local route");
+            }
             Check(probe.service.Count() == 2, "handoff did not load the initial rules");
             Check(RulePresets::ApplyGenerated(probe.writer, RulePresets::GenerateIgmp()) == 2,
                   "cannot save the late IGMP rules after handoff");
@@ -343,7 +426,7 @@ struct ServiceProxyHandoffProbe {
 };
 
 void TestServiceProxyHandoff() {
-    for (bool host : {true, false}) {
+    for (auto [host, pending] : {std::pair{true, true}, std::pair{true, false}, std::pair{false, false}}) {
         ServiceSnapshotTestScope fixture;
         wchar_t directory[MAX_PATH]{}, path[MAX_PATH]{};
         Check(GetTempPathW(MAX_PATH, directory) && GetTempFileNameW(directory, L"fxh", 0, path),
@@ -364,14 +447,14 @@ void TestServiceProxyHandoff() {
         Ingest::Instance().Attach(&service, nullptr, IngestMode::Service);
         Ingest::Instance().BeginDriverSession(fixture.session.Begin());
         serviceMonitoring = true;
-        if (host) {
+        if (pending) {
             fixture.Publish(request.pid, {L"ServiceA"});
             serviceSnapshotCurrent = false;
             IngestTestAccess::ReceivePacket(Ingest::Instance(), fixture.session, request, 88, {});
             Check(Ingest::Instance().waiting() == 1 && sentVerdicts.empty(),
                   "handoff test did not park a local SCM request");
         }
-        ServiceProxyHandoffProbe probe{writer, service, fixture, request, host};
+        ServiceProxyHandoffProbe probe{writer, service, fixture, request, host, pending};
         ServiceProxyHandoffProbe::active = &probe;
         if (host) IngestWorkProbe::ServiceProxyHandoff(path, ServiceProxyHandoffProbe::Stage);
         else IngestWorkProbe::NdisServiceProxyHandoff(path, ServiceProxyHandoffProbe::Stage);
