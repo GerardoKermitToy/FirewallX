@@ -553,7 +553,8 @@ private:
                                 ULONGLONG now);
     void FinishSystemSnapshotsLocked(uint8_t validCategories,
                                      ULONGLONG now);
-    void RefreshListenerFlagsLocked(Proto proto, uint16_t family);
+    void RefreshSocketOwnersLocked(Proto proto, uint16_t family,
+                                   uint8_t validCategories);
     struct DeadProcessProbe {
         DWORD pid = 0;
         ULONGLONG deadFor = 0;

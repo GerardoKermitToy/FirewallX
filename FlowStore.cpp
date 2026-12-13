@@ -1409,45 +1409,6 @@ void FlowStore::ApplyUdpSnapshotLocked(uint16_t family, uint64_t revision,
     selector.local.family = family;
     ConnectionOwnerIndex* index = OwnerIndexFor(ownerIndexes_, selector);
 
-    const auto bindExact = [&](ConnectionOwnerIndex& exactIndex,
-                               bool sameFamily) {
-        for (auto& item : exactIndex) {
-            // Пустая удалённая сторона — синтетическая строка самого UDP-сокета.
-            // Она обрабатывается после exact tuple и не должна считать сама себя
-            // подтверждением наличия конкретного обмена.
-            if (!item.first.rport && item.first.remote.isAny()) continue;
-            ConnectionOwnerIndexEntry& owner = item.second;
-            DWORD socketPid = 0;
-            bool socketAmbiguous = false;
-            if (!ResolveSocketLocked(Proto::Udp, item.first.local,
-                                     item.first.lport, socketPid,
-                                     socketAmbiguous))
-                continue;
-
-            // Точный PID on_connection_* сильнее UDP-таблицы, в которой удалённой
-            // стороны нет. Однозначный снимок подтверждает только неизвестного
-            // либо неоднозначного владельца, не заменяя уже известный PID.
-            if ((!owner.pid || owner.ownerAmbiguous) && !owner.ended &&
-                !socketAmbiguous && socketPid) {
-                owner.ownerAmbiguous = false;
-                MoveCurrentFlowLocked(item.first, owner, socketPid);
-            }
-            if (!owner.pid && socketAmbiguous) owner.ownerAmbiguous = true;
-            if (sameFamily) owner.lastSystemRevision = revision;
-
-            if (ConnectionRecord* connection = CurrentConnectionLocked(
-                    item.first, owner)) {
-                connection->systemBacked = true;
-                if (sameFamily) connection->systemRevision = revision;
-                connection->ownerAmbiguous = owner.ownerAmbiguous;
-            }
-        }
-    };
-    bindExact(*index, true);
-    // IPv6 wildcard может быть единственным сокетом для IPv4 datagram. После
-    // чтения UDP/IPv6 сразу связываем с ним и IPv4 exact tuple этого же такта.
-    if (family == AF_INET6) bindExact(ownerIndexes_.udpV4, false);
-
     // Для каждого актуального конкретного tuple отмечаем максимум два сокета:
     // точную привязку и wildcard того же порта. Прежний код для КАЖДОГО UDP
     // endpoint заново обходил все процессы и все соединения — O(S * C).
@@ -1508,6 +1469,7 @@ void FlowStore::ApplyUdpSnapshotLocked(uint16_t family, uint64_t revision,
                 synthetic = CurrentConnectionLocked(key, owner);
             }
             owner.ownerAmbiguous = socket.second.ownerAmbiguous;
+            if (!owner.ended) owner.localListener = true;
             owner.lastSystemRevision = revision;
             owner.lastAccessAt = now;
             if (synthetic) {
@@ -1554,6 +1516,9 @@ void FlowStore::ApplyUdpSnapshotLocked(uint16_t family, uint64_t revision,
             connection = CurrentConnectionLocked(key, owner);
         }
         owner.ownerAmbiguous = socket.second.ownerAmbiguous;
+        // Живой endpoint уже получил PID этой строки сокета. У закрытого PID
+        // не меняется, поэтому сохраняем результат общего разрешения выше.
+        if (!owner.ended) owner.localListener = true;
         owner.lastSystemRevision = revision;
 
         const bool systemReopened = connection && connection->removeAfter &&
@@ -1578,21 +1543,52 @@ void FlowStore::ApplyUdpSnapshotLocked(uint16_t family, uint64_t revision,
     }
 }
 
-void FlowStore::RefreshListenerFlagsLocked(Proto proto, uint16_t family) {
+void FlowStore::RefreshSocketOwnersLocked(Proto proto, uint16_t family,
+                                          uint8_t validCategories) {
     FlowKey selector;
     selector.proto = proto;
     selector.local.family = family;
     ConnectionOwnerIndex* index = OwnerIndexFor(ownerIndexes_, selector);
     if (!index) return;
 
+    const size_t category = CategoryIndex(proto, family);
+    const bool observed = (validCategories & (uint8_t{ 1 } << category)) != 0;
+    // Обе UDP-таблицы уже подготовлены. Даже при ошибке чтения IPv4 новый
+    // IPv6 wildcard может подтвердить IPv4 tuple, не меняя его ревизию.
+    const bool bindUdp = proto == Proto::Udp && (observed ||
+        (family == AF_INET && (validCategories &
+            (uint8_t{ 1 } << CategoryIndex(Proto::Udp, AF_INET6)))));
+    const uint64_t revision = systemRevision_[category];
     for (auto& item : *index) {
+        ConnectionOwnerIndexEntry& owner = item.second;
         DWORD socketPid = 0;
         bool ambiguous = false;
         const bool found = ResolveSocketLocked(
             proto, item.first.local, item.first.lport, socketPid, ambiguous);
-        item.second.localListener = found &&
-            (item.second.pid == 0 || socketPid == 0 || ambiguous ||
-             socketPid == item.second.pid);
+        // Синтетическая строка сокета обновляется отдельно и не подтверждает
+        // наличие конкретного обмена. Для exact tuple один поиск даёт и PID,
+        // и признак listener вместо повторных проходов по тем же таблицам.
+        if (found && bindUdp &&
+            (item.first.rport || !item.first.remote.isAny())) {
+            // Точный PID on_connection_* сильнее UDP-таблицы без удалённой
+            // стороны. Снимок уточняет только неизвестного либо спорного владельца.
+            if ((!owner.pid || owner.ownerAmbiguous) && !owner.ended &&
+                !ambiguous && socketPid) {
+                owner.ownerAmbiguous = false;
+                MoveCurrentFlowLocked(item.first, owner, socketPid);
+            }
+            if (!owner.pid && ambiguous) owner.ownerAmbiguous = true;
+            if (observed) owner.lastSystemRevision = revision;
+            if (ConnectionRecord* connection = CurrentConnectionLocked(
+                    item.first, owner)) {
+                connection->systemBacked = true;
+                if (observed) connection->systemRevision = revision;
+                connection->ownerAmbiguous = owner.ownerAmbiguous;
+            }
+        }
+        owner.localListener = found &&
+            (owner.pid == 0 || socketPid == 0 || ambiguous ||
+             socketPid == owner.pid);
     }
 }
 
@@ -1669,14 +1665,13 @@ void FlowStore::ReplaceSystemSnapshot(const SystemSnapshot& snapshot) {
             AddSocketOwner(*sockets, row.local, row.port, row.pid);
         TrimHashTable(*sockets);
     };
-    const auto replaceUdp = [&](uint16_t family, bool valid) {
+    const auto beginUdp = [&](uint16_t family, bool valid) {
         if (!valid) [[unlikely]] return;
         const size_t category = CategoryIndex(Proto::Udp, family);
         validCategories |= uint8_t{ 1 } << category;
         uint64_t& revision = systemRevision_[category];
         ++revision;
         if (!revision) [[unlikely]] ++revision;
-        ApplyUdpSnapshotLocked(family, revision, now);
     };
 
     replaceTcp(snapshot.tcpV4, AF_INET, snapshot.tcpV4Valid);
@@ -1685,21 +1680,26 @@ void FlowStore::ReplaceSystemSnapshot(const SystemSnapshot& snapshot) {
     // успешно прочитанные таблицы сокетов и лишь затем связываем exact tuple.
     prepareUdpSockets(snapshot.udpV4, AF_INET, snapshot.udpV4Valid);
     prepareUdpSockets(snapshot.udpV6, AF_INET6, snapshot.udpV6Valid);
-    replaceUdp(AF_INET, snapshot.udpV4Valid);
-    replaceUdp(AF_INET6, snapshot.udpV6Valid);
+    beginUdp(AF_INET, snapshot.udpV4Valid);
+    beginUdp(AF_INET6, snapshot.udpV6Valid);
+    if (snapshot.udpV4Valid || snapshot.udpV6Valid) {
+        RefreshSocketOwnersLocked(Proto::Udp, AF_INET, validCategories);
+        RefreshSocketOwnersLocked(Proto::Udp, AF_INET6, validCategories);
+        if (snapshot.udpV4Valid)
+            ApplyUdpSnapshotLocked(AF_INET,
+                systemRevision_[CategoryIndex(Proto::Udp, AF_INET)], now);
+        if (snapshot.udpV6Valid)
+            ApplyUdpSnapshotLocked(AF_INET6,
+                systemRevision_[CategoryIndex(Proto::Udp, AF_INET6)], now);
+    }
     if (validCategories)
         FinishSystemSnapshotsLocked(validCategories, now);
 
-    // IPv6 wildcard может обслуживать IPv4. После замены обоих семейств
-    // пересчитываем флаги ещё раз, чтобы IPv4 не жил один такт по прежнему
-    // IPv6-снимку.
+    // IPv6 wildcard может обслуживать IPv4. Флаги TCP также вычисляются после
+    // замены обоих семейств; UDP уже обновил владельцев и флаги одним проходом.
     if (snapshot.tcpV4Valid || snapshot.tcpV6Valid) {
-        RefreshListenerFlagsLocked(Proto::Tcp, AF_INET);
-        RefreshListenerFlagsLocked(Proto::Tcp, AF_INET6);
-    }
-    if (snapshot.udpV4Valid || snapshot.udpV6Valid) {
-        RefreshListenerFlagsLocked(Proto::Udp, AF_INET);
-        RefreshListenerFlagsLocked(Proto::Udp, AF_INET6);
+        RefreshSocketOwnersLocked(Proto::Tcp, AF_INET, validCategories);
+        RefreshSocketOwnersLocked(Proto::Tcp, AF_INET6, validCategories);
     }
 }
 

@@ -661,6 +661,167 @@ void TestSystemRowsDoNotInventActivity() {
           "system UDP endpoint invented network activity");
 }
 
+void TestUdpSnapshotSharesOwnerAndListenerResolution() {
+    FlowStore& store = FlowStore::Instance();
+    const DWORD pid = GetCurrentProcessId();
+    enum class Owner { Unknown, Known, Ambiguous, EndedUnknown, EndedKnown };
+    for (const FlowKey& key : { Udp4(48110), Udp6(48111) })
+    for (int binding = 0; binding < (key.local.family == AF_INET ? 3 : 2); ++binding)
+    for (bool conflict : { false, true })
+    for (Owner state : { Owner::Unknown, Owner::Known, Owner::Ambiguous,
+                         Owner::EndedUnknown, Owner::EndedKnown }) {
+        store.Reset();
+        const DWORD originalPid = state == Owner::Known || state == Owner::EndedKnown
+            ? pid : 0;
+        const bool ended = state == Owner::EndedUnknown || state == Owner::EndedKnown;
+        auto event = Event(originalPid);
+        event.ownerAmbiguous = state == Owner::Ambiguous;
+        store.NoteConnection(key, event);
+        store.NoteAllowed(key, event);
+        store.AddBandwidth(key, 13, 7);
+        if (ended) store.CloseFlow(key, originalPid, Dir::Out);
+        const auto before = Take();
+        const auto* previous = Connection(Process(before, originalPid), key);
+        Check(previous != nullptr, "UDP owner test has no original connection");
+
+        FlowStore::SystemSnapshot snapshot;
+        snapshot.udpV4Valid = snapshot.udpV6Valid = true;
+        IpAddr local = key.local;
+        if (binding) {
+            local = IpAddr{};
+            local.family = binding == 2 ? AF_INET6 : key.local.family;
+        }
+        auto& rows = local.family == AF_INET ? snapshot.udpV4 : snapshot.udpV6;
+        rows.push_back({ local, key.lport, 4 });
+        if (conflict) {
+            IpAddr other = key.local;
+            if (!binding) {
+                other = IpAddr{};
+                other.family = key.local.family;
+            }
+            auto& otherRows = other.family == AF_INET ? snapshot.udpV4 : snapshot.udpV6;
+            otherRows.push_back({ other, key.lport, pid });
+        }
+        const DWORD expectedPid = !originalPid && !ended && !conflict ? 4 : originalPid;
+        const bool expectedAmbiguous = !expectedPid && conflict;
+        for (int repeat = 0; repeat < 2; ++repeat) {
+            store.ReplaceSystemSnapshot(snapshot);
+            bool ambiguous = !conflict;
+            Check(store.ResolveLocalEndpoint(Proto::Udp, key.local, key.lport,
+                                             &ambiguous) == (conflict ? DWORD{ 0 } : DWORD{ 4 }) &&
+                  ambiguous == conflict, "UDP socket candidates were resolved incorrectly");
+            const auto view = Take();
+            const auto& index = key.local.family == AF_INET
+                ? view.ownerIndexes.udpV4 : view.ownerIndexes.udpV6;
+            const auto& owner = index.at(key);
+            const auto* current = Connection(Process(view, expectedPid), key);
+            Check(owner.pid == expectedPid && owner.ownerAmbiguous == expectedAmbiguous &&
+                  owner.localListener == (!expectedPid || conflict || expectedPid == 4) &&
+                  owner.ended == ended && owner.endReceived == ended &&
+                  owner.lastSystemRevision != 0,
+                  "UDP owner and listener disagreed after resolving the same socket");
+            Check(current && current->generation == previous->generation &&
+                  current->systemBacked && current->ownerAmbiguous == expectedAmbiguous &&
+                  current->lastActivity == previous->lastActivity &&
+                  current->removeAfter == previous->removeAfter &&
+                  current->endReceived == ended && current->driver &&
+                  current->driver->sent == 13 && current->driver->recv == 7,
+                  "UDP socket binding changed connection lifecycle or counters");
+        }
+    }
+}
+
+void TestUdpPartialSnapshotsKeepListenerAndRevision() {
+    FlowStore& store = FlowStore::Instance();
+    const DWORD pid = GetCurrentProcessId();
+    const FlowKey keys[] = { Udp4(48112), Udp6(48112) };
+    for (unsigned valid = 0; valid < 4; ++valid) {
+        store.Reset();
+        FlowStore::SystemSnapshot snapshot;
+        snapshot.udpV4Valid = snapshot.udpV6Valid = true;
+        snapshot.udpV6.push_back({ V6(0), keys[0].lport, 4 });
+        store.ReplaceSystemSnapshot(snapshot);
+        for (const auto& key : keys)
+            OpenDriverFlow(key, 0);
+
+        snapshot.udpV4Valid = (valid & 1) != 0;
+        snapshot.udpV6Valid = (valid & 2) != 0;
+        snapshot.udpV6[0].pid = pid;
+        store.ReplaceSystemSnapshot(snapshot);
+        const auto view = Take();
+        for (const auto& key : keys) {
+            const bool ipv4 = key.local.family == AF_INET;
+            const bool observed = ipv4 ? snapshot.udpV4Valid : snapshot.udpV6Valid;
+            const bool bound = ipv4 ? valid != 0 : snapshot.udpV6Valid;
+            const DWORD expectedPid = !bound ? 0 : snapshot.udpV6Valid ? pid : 4;
+            const auto& index = ipv4 ? view.ownerIndexes.udpV4 : view.ownerIndexes.udpV6;
+            const auto& owner = index.at(key);
+            const auto* connection = Connection(Process(view, expectedPid), key);
+            Check(owner.pid == expectedPid && !owner.ownerAmbiguous &&
+                  owner.localListener == (valid != 0) &&
+                  (owner.lastSystemRevision != 0) == observed,
+                  "partial UDP snapshot changed the wrong family owner or revision");
+            Check(connection && connection->systemBacked == bound &&
+                  connection->driver && connection->driver->sent == 0 &&
+                  connection->driver->recv == 0,
+                  "partial UDP snapshot lost concrete flow accounting");
+        }
+
+        snapshot.udpV6.clear();
+        store.ReplaceSystemSnapshot(snapshot);
+        const auto removed = Take();
+        for (const auto& key : keys) {
+            const auto& index = key.local.family == AF_INET
+                ? removed.ownerIndexes.udpV4 : removed.ownerIndexes.udpV6;
+            const auto& previousIndex = key.local.family == AF_INET
+                ? view.ownerIndexes.udpV4 : view.ownerIndexes.udpV6;
+            const uint64_t previousRevision = previousIndex.at(key).lastSystemRevision;
+            // При ошибке чтения IPv6 прежний wildcard остаётся и снова
+            // подтверждает успешно прочитанную IPv4-категорию.
+            const uint64_t expectedRevision = previousRevision +
+                (valid == 1 && key.local.family == AF_INET ? 1 : 0);
+            Check(index.at(key).localListener == (valid == 1) &&
+                  index.at(key).lastSystemRevision == expectedRevision,
+                  "UDP socket removal or failed table read left incorrect listener flags");
+        }
+    }
+}
+
+void TestUdpSyntheticListenerAfterOwnerChange() {
+    FlowStore& store = FlowStore::Instance();
+    const DWORD pid = GetCurrentProcessId();
+    for (FlowKey key : { Udp4(48113, 0), Udp6(48114, 0) })
+    for (bool driverBacked : { false, true })
+    for (bool ended : { false, true })
+    for (bool conflict : { false, true }) {
+        store.Reset();
+        key.remote = IpAddr{};
+        key.remote.family = key.local.family;
+        if (driverBacked) OpenDriverFlow(key, pid);
+        auto snapshot = SnapshotFor(key, pid);
+        store.ReplaceSystemSnapshot(snapshot);
+        if (ended) store.CloseFlow(key, pid, Dir::Out);
+        const auto before = Take();
+        const auto* previous = Connection(Process(before, pid), key);
+        Check(previous != nullptr, "UDP synthetic test has no original endpoint");
+        auto& rows = key.local.family == AF_INET ? snapshot.udpV4 : snapshot.udpV6;
+        rows[0].pid = 4;
+        if (conflict) rows.push_back({ key.local, key.lport, pid });
+        store.ReplaceSystemSnapshot(snapshot);
+        const auto view = Take();
+        const auto& index = key.local.family == AF_INET
+            ? view.ownerIndexes.udpV4 : view.ownerIndexes.udpV6;
+        const DWORD expectedPid = ended ? pid : conflict ? 0 : 4;
+        const auto& owner = index.at(key);
+        const auto* current = Connection(Process(view, expectedPid), key);
+        Check(owner.pid == expectedPid && owner.localListener == (!ended || conflict) &&
+              owner.ended == ended && current && current->systemBacked &&
+              current->generation == previous->generation &&
+              current->removeAfter == previous->removeAfter,
+              "UDP endpoint owner change left a stale listener flag or changed generation");
+    }
+}
+
 void TestUdpEndpointDoesNotDuplicateConcreteFlow() {
     FlowStore& store = FlowStore::Instance();
     store.Reset();
@@ -3599,6 +3760,9 @@ void TestInitialZeroEstatsSampleStartsRateBaseline() {
 } // namespace
 
 int main() {
+    TestUdpSnapshotSharesOwnerAndListenerResolution();
+    TestUdpPartialSnapshotsKeepListenerAndRevision();
+    TestUdpSyntheticListenerAfterOwnerChange();
     TestUdpSnapshotPublishesSocketFamiliesBeforeBinding();
     TestPidFourReuseUpdatesIndexedGeneration();
     TestUnknownEventsReusePidFourGeneration();
