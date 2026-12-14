@@ -239,7 +239,8 @@ private:
     int  HitRowForTip(POINT client, int& subItem) const;
 
     // ---- метрики строки ----
-    int  TreeIndent(const Row& row) const { return row.depth * GlyphCell(); }
+    int  TreeIndent(const Row& row, int columnWidth) const;
+    bool HitExpander(int rowIndex, POINT point) const;
     int  ContentLeft() const;
     int  TextLeft(bool group) const;
     int  GuideX() const;
@@ -307,6 +308,7 @@ private:
     bool       styled_  = false;       // ApplyStyle уже выполнялся
 
     std::vector<Row> rows_;
+    bool expanderClicked_ = false; // NM_CLICK уже переключил узел перед NM_DBLCLK.
     std::unordered_map<uint16_t, ProcessIconRef> countryFlags_;
     int countryFlagSize_ = 0;
     std::wstring     empty_;

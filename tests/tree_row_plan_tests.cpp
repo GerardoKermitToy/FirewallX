@@ -246,6 +246,78 @@ void TestProcessHierarchy() {
               "cyclic or missing parent was not made safe");
 }
 
+void TestFilteredTreeOrder() {
+    const size_t none = TreeRowPlan::kNoParent;
+    // Совпавшие потомки перечислены раньше корней и в обратном порядке веток.
+    const std::vector<size_t> parents{5, 4, 5, 4, none, none};
+    const auto makePlan = [&](bool filtering) {
+        TreeRowPlan plan(filtering);
+        for (size_t i = 0; i < parents.size(); ++i)
+            plan.AddGroup({i, 0, true, i < 4}, [](size_t) { return false; });
+        plan.ArrangeTree(parents);
+        return plan;
+    };
+    const auto full = makePlan(false);
+    const auto filtered = makePlan(true);
+    Check(full.groups().size() == filtered.groups().size(), "filtered tree lost matching branches");
+    for (size_t i = 0; i < full.groups().size(); ++i)
+        Check(full.groups()[i].source == filtered.groups()[i].source,
+              "filter reordered root branches or their siblings");
+    Check(filtered.groups()[0].source == 4 && filtered.groups()[1].source == 1 &&
+          filtered.groups()[2].source == 3 && filtered.groups()[3].source == 5,
+          "filtered ancestry does not preserve the source sibling order");
+}
+
+void TestFilteredTreeCollapse() {
+    const std::vector<size_t> parents{TreeRowPlan::kNoParent, 0, 1};
+    for (size_t collapsed : {size_t{0}, size_t{1}, size_t{2}, TreeRowPlan::kNoParent}) {
+        TreeRowPlan plan(true);
+        // Только лист совпадает сам; предки добавляются при построении дерева.
+        plan.AddGroup({2, 1, false, false, true, collapsed == 2}, [](size_t) { return false; });
+        plan.ArrangeTree(parents, [&](size_t source) { return source == collapsed; });
+        const size_t expected = collapsed < parents.size() ? collapsed + 1 : parents.size();
+        Check(plan.groups().size() == expected &&
+              plan.rowCount() == expected + (collapsed == TreeRowPlan::kNoParent ? 1 : 0),
+              "filter ignored an explicitly collapsed branch");
+        if (collapsed < parents.size())
+            Check(!plan.groups().back().expanded && plan.groups().back().childCount == 0,
+                  "collapsed filter branch retained connections or its expanded glyph");
+    }
+    TreeRowPlan flat(true);
+    flat.AddGroup({0, 2, true, false, true, true}, [](size_t) { return false; });
+    Check(flat.groups().size() == 1 && !flat.groups()[0].expanded && flat.rowCount() == 1,
+          "flat filtered list ignored explicit group collapse");
+
+    TreeRowPlan matched(true);
+    matched.AddGroup({0, 2, true, true, true, true}, [](size_t) { return false; });
+    matched.AddGroup({1, 1, true, true, true}, [](size_t) { return false; });
+    matched.ArrangeTree(parents);
+    Check(matched.groups().size() == 1 && matched.rowCount() == 1 &&
+          matched.groups()[0].hasProcessChildren && !matched.groups()[0].expanded,
+          "matching ancestor overrode explicit filter collapse");
+}
+
+void TestCycleBreakKeepsOtherEdges() {
+    const size_t none = TreeRowPlan::kNoParent;
+    for (const std::vector<size_t>& parents : {
+            std::vector<size_t>{1, 0}, {1, 2, 1, 2}, {1, 2, 0, 4, 3, none}, {0}}) {
+        TreeRowPlan plan(false);
+        for (size_t i = 0; i < parents.size(); ++i)
+            plan.AddGroup({i, 0, true}, [](size_t) { return false; });
+        plan.ArrangeTree(parents);
+        size_t roots = 0;
+        for (size_t i = 0; i < plan.groups().size(); ++i) {
+            const auto& group = plan.groups()[i];
+            if (group.parent == none) ++roots;
+            else Check(group.parent < i &&
+                       plan.groups()[group.parent].source == parents[group.source],
+                       "cycle repair changed a surviving parent edge");
+        }
+        Check(plan.groups().size() == parents.size() && roots == (parents.size() == 6 ? 3 : 1),
+              "cycle repair removed more than one edge per cycle");
+    }
+}
+
 void TestDeepProcessHierarchy() {
     constexpr size_t count = 100000;
     std::vector<size_t> parents(count);
@@ -295,6 +367,9 @@ int main() {
         TestNumberFormatting();
         TestSharedMatchAndEarlyExit();
         TestProcessHierarchy();
+        TestFilteredTreeOrder();
+        TestFilteredTreeCollapse();
+        TestCycleBreakKeepsOtherEdges();
         TestDeepProcessHierarchy();
         std::cout << "tree row plan tests passed\n";
         return 0;

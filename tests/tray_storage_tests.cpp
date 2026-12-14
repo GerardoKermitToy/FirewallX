@@ -178,7 +178,8 @@ struct StorageTestAccess {
         RECT cell{};
         CheckTray(ListView_GetSubItemRect(tree.hwnd_, index, 0, LVIR_BOUNDS, &cell),
                   "nested process has no first-column rectangle");
-        return {cell.left + tree.TreeIndent(tree.rows_[static_cast<size_t>(index)]) +
+        return {cell.left + tree.TreeIndent(tree.rows_[static_cast<size_t>(index)],
+                    ListView_GetColumnWidth(tree.hwnd_, ColProcess)) +
                     tree.Scaled(2) + tree.GlyphCell() / 2,
                 (cell.top + cell.bottom) / 2};
     }
@@ -188,8 +189,9 @@ struct StorageTestAccess {
         tree.ApplyStyle();
         tree.RecomputeFirstColumnIdeal();
         const auto& row = tree.rows_[static_cast<size_t>(index)];
-        CheckTray(row.depth == 2 && tree.TreeIndent(row) == 2 * tree.GlyphCell() &&
-                  tree.col0Ideal_ >= tree.TreeIndent(row) + tree.TextLeft(true) +
+        const int width = ListView_GetColumnWidth(tree.hwnd_, ColProcess);
+        CheckTray(row.depth == 2 && tree.TreeIndent(row, width) <= 2 * tree.GlyphCell() &&
+                  tree.col0Ideal_ >= row.depth * tree.GlyphCell() + tree.TextLeft(true) +
                       tree.MeasureText(row.col[ColProcess], true),
                   "tree indentation or first-column autosizing ignored DPI and depth");
         RECT client{}, cell{};
@@ -210,7 +212,7 @@ struct StorageTestAccess {
         draw.nmcd.dwItemSpec = static_cast<DWORD_PTR>(index);
         tree.PaintFirstColumn(&draw);
         const auto& parent = tree.rows_[static_cast<size_t>(row.parentRow)];
-        const int x = cell.left + tree.TreeIndent(parent) + tree.Scaled(2) + tree.GlyphCell() / 2;
+        const int x = cell.left + tree.TreeIndent(parent, width) + tree.Scaled(2) + tree.GlyphCell() / 2;
         const COLORREF guide = GetPixel(dc, x, cell.top + 1);
         LOGBRUSH brush{};
         GetObjectW(tree.brGuide_, sizeof(brush), &brush);
@@ -218,6 +220,146 @@ struct StorageTestAccess {
         DeleteObject(bitmap);
         DeleteDC(dc);
         CheckTray(guide == brush.lbColor, "nested process guide was not painted in the existing palette");
+    }
+
+    static void TestDeepProcessInteraction(TreeList& tree) {
+        const auto savedRows = tree.rows();
+        const auto savedToggle = tree.onToggle;
+        const ListSkin savedSkin = tree.skin();
+        const UiLang savedLanguage = CurrentUiLang();
+        const UINT savedDpi = tree.dpi_;
+        for (UiLang language : {UiLang::English, UiLang::Arabic}) {
+            SetUiLang(language);
+            tree.ApplyColumns();
+            for (ListSkin skin : {ListSkin::Classic, ListSkin::Modern}) {
+                tree.SetSkin(skin);
+                for (UINT dpi : {96u, 144u, 192u}) {
+                    tree.dpi_ = dpi;
+                    tree.ApplyStyle();
+                    std::vector<TreeList::Row> rows(1);
+                    rows[0].isGroup = true;
+                    rows[0].key.group = 62000;
+                    rows[0].depth = 100000;
+                    rows[0].col[ColProcess] = L"deep-process.exe";
+                    rows[0].icon = savedRows.front().icon;
+                    tree.SetRows(std::move(rows));
+                    const int width = ListView_GetColumnWidth(tree.hwnd_, ColProcess);
+                    const int indent = tree.TreeIndent(tree.rows_[0], width);
+                    CheckTray(indent + std::max(tree.TextLeft(true), tree.TextLeft(false)) +
+                                  tree.Scaled(64) <= width,
+                              "deep process has no space for its expander, icon and name");
+                    const POINT point = ProcessExpanderPoint(tree, 0);
+                    CheckTray(tree.HitExpander(0, point), "visible deep expander cannot be clicked");
+                    int toggles = 0;
+                    tree.onToggle = [&](int) { ++toggles; };
+                    NMITEMACTIVATE click{};
+                    click.hdr = {tree.hwnd_, kListId, NM_CLICK};
+                    click.iItem = 0;
+                    click.iSubItem = ColProcess;
+                    click.ptAction = point;
+                    LRESULT result = 0;
+                    tree.OnNotify(&click.hdr, result);
+                    CheckTray(toggles == 1, "deep process did not toggle at its drawn expander");
+                    // Отступ без ограничения попадал бы в соседнюю колонку PID.
+                    tree.rows_[0].depth = width / tree.GlyphCell() + 1;
+                    RECT cell{};
+                    CheckTray(ListView_GetSubItemRect(tree.hwnd_, 0, ColProcess, LVIR_BOUNDS, &cell),
+                              "deep process has no row rectangle");
+                    click.iSubItem = ColPid;
+                    click.ptAction.x = cell.left + tree.rows_[0].depth * tree.GlyphCell() +
+                        tree.Scaled(2) + tree.GlyphCell() / 2;
+                    tree.OnNotify(&click.hdr, result);
+                    CheckTray(toggles == 1, "PID click toggled an invisible deep expander");
+                    tree.rows_[0].depth = 100000;
+                    RECT client{};
+                    GetClientRect(tree.hwnd_, &client);
+                    HDC screen = GetDC(tree.hwnd_);
+                    HDC dc = CreateCompatibleDC(screen);
+                    HBITMAP bitmap = CreateCompatibleBitmap(screen, client.right, client.bottom);
+                    ReleaseDC(tree.hwnd_, screen);
+                    CheckTray(dc && bitmap, "cannot create deep process drawing surface");
+                    const HGDIOBJ old = SelectObject(dc, bitmap);
+                    const COLORREF background = GetSysColor(COLOR_WINDOW);
+                    FillRect(dc, &client, GetSysColorBrush(COLOR_WINDOW));
+                    tree.paintCol0W_ = width;
+                    NMLVCUSTOMDRAW draw{};
+                    draw.nmcd.hdc = dc;
+                    tree.PaintFirstColumn(&draw);
+                    const int boxLeft = cell.left + indent + tree.Scaled(2) +
+                        (tree.GlyphCell() - tree.BoxSize()) / 2;
+                    const COLORREF boxPixel = GetPixel(dc, boxLeft, point.y);
+                    bool textPainted = false;
+                    for (int y = cell.top; y < cell.bottom && !textPainted; ++y)
+                        for (int x = cell.left + indent + tree.TextLeft(true); x < cell.left + width; ++x) {
+                            const COLORREF pixel = GetPixel(dc, x, y);
+                            if (pixel != background && pixel != CLR_INVALID) { textPainted = true; break; }
+                        }
+                    SelectObject(dc, old);
+                    DeleteObject(bitmap);
+                    DeleteDC(dc);
+                    CheckTray(boxPixel != background && boxPixel != CLR_INVALID && textPainted,
+                              "deep process expander or name was clipped out of the process column");
+                }
+            }
+        }
+        std::vector<TreeList::Row> navigation(80);
+        for (size_t i = 0; i < navigation.size(); ++i) {
+            auto& row = navigation[i];
+            row.isGroup = true;
+            row.expanded = i + 1 < navigation.size();
+            row.parentRow = static_cast<int>(i) - 1;
+            row.depth = static_cast<int>(i);
+            row.key.group = TrafficGroupKey::Host(static_cast<DWORD>(63000 + i));
+            row.col[ColProcess] = L"navigation.exe";
+        }
+        tree.onToggle = [](int) {};
+        tree.SetRows(std::move(navigation));
+        tree.Select(0);
+        ListView_EnsureVisible(tree.hwnd_, 0, FALSE);
+        NMLVKEYDOWN key{};
+        key.hdr = {tree.hwnd_, kListId, LVN_KEYDOWN};
+        key.wVKey = VK_ADD;
+        LRESULT result = 0;
+        const auto checkVisible = [&](int expected) {
+            const int top = ListView_GetTopIndex(tree.hwnd_);
+            const int page = ListView_GetCountPerPage(tree.hwnd_);
+            CheckTray(tree.Selected() == expected && expected >= top && expected < top + page,
+                      "keyboard tree navigation left the selection outside the visible page");
+        };
+        for (int i = 1; i < 80; ++i) {
+            tree.OnNotify(&key.hdr, result);
+            checkVisible(i);
+        }
+        auto collapsed = tree.rows();
+        for (auto& row : collapsed) row.expanded = false;
+        tree.SetRows(std::move(collapsed));
+        key.wVKey = VK_SUBTRACT;
+        for (int i = 78; i >= 0; --i) {
+            tree.OnNotify(&key.hdr, result);
+            checkVisible(i);
+        }
+        auto connections = tree.rows();
+        for (size_t i = 1; i < connections.size(); ++i) {
+            connections[i].isGroup = false;
+            connections[i].key.group = connections[0].key.group;
+            connections[i].key.proto = 0;
+            connections[i].key.generation = i;
+            connections[i].parentRow = -1;
+            connections[i].groupRow = 0;
+        }
+        tree.SetRows(std::move(connections));
+        tree.Select(79);
+        ListView_EnsureVisible(tree.hwnd_, 79, FALSE);
+        tree.OnNotify(&key.hdr, result);
+        checkVisible(0);
+
+        SetUiLang(savedLanguage);
+        tree.ApplyColumns();
+        tree.SetSkin(savedSkin);
+        tree.dpi_ = savedDpi;
+        tree.ApplyStyle();
+        tree.onToggle = savedToggle;
+        tree.SetRows(std::vector<TreeList::Row>(savedRows));
     }
 
     static void TestReasonTip(TreeList& tree, int index) {
@@ -255,8 +397,31 @@ struct StorageTestAccess {
         const auto longSize = tipSize(reason);
         CheckTray(HIWORD(shortSize) > 0 && HIWORD(longSize) > HIWORD(shortSize),
                   "long reason tooltip did not wrap onto multiple lines");
+        tree.tipRow_ = index;
+        tree.tipSubItem_ = ColReason;
+        tree.tipVisible_ = true;
+        tree.SetTipText(reason);
+        auto tool = tree.TipInfo();
+        SendMessageW(tree.tip_, TTM_TRACKACTIVATE, TRUE, reinterpret_cast<LPARAM>(&tool));
+        auto incoming = tree.rows();
+        incoming[static_cast<size_t>(index)].col[ColReason] = L"Updated connection status";
+        tree.SetRows(std::move(incoming));
+        wchar_t actual[256]{};
+        tool.lpszText = actual;
+        SendMessageW(tree.tip_, TTM_GETTEXTW, std::size(actual), reinterpret_cast<LPARAM>(&tool));
+        CheckTray(tree.tipVisible_ && tree.tipText_ == L"Updated connection status" &&
+                  std::wstring(actual) == tree.tipText_,
+                  "open reason tooltip retained the previous connection status");
+        incoming = tree.rows();
+        tree.SetRows(std::move(incoming));
+        CheckTray(tree.tipVisible_ && tree.tipText_ == L"Updated connection status",
+                  "unchanged reason update hid the tooltip");
+        incoming = tree.rows();
+        incoming[static_cast<size_t>(index)].col[ColReason].clear();
+        tree.SetRows(std::move(incoming));
+        CheckTray(!tree.tipVisible_, "empty reason retained an open tooltip");
         tree.SetTipText(L"");
-        reason = saved;
+        tree.rows_[static_cast<size_t>(index)].col[ColReason] = saved;
     }
 
     static void SetFlagTestDpi(TreeList& tree, UINT dpi) {
@@ -1259,6 +1424,9 @@ struct AppStorageTestAccess {
     }
 
     static void TestProcessTree(App& app) {
+        app.edFilter_ = CreateWindowExW(0, L"EDIT", L"", WS_CHILD,
+            0, 0, 100, 24, app.hwnd_, nullptr, app.inst_, nullptr);
+        CheckTray(app.edFilter_ != nullptr, "could not create process filter control");
         auto& table = pmkext::ProcessTable::Instance();
         table.clear();
         const pmkext::ProcessCreated events[] = {
@@ -1291,12 +1459,7 @@ struct AppStorageTestAccess {
         Settings::SetBool(Settings::Key::kListProcessTreeExpanded, true);
         app.BuildMenu();
         app.list_.onColumnClick = [&](int col) { app.SortColumn(col); };
-        app.list_.onToggle = [&](int row) {
-            const auto& key = app.list_.rows()[static_cast<size_t>(row)].key;
-            const uint64_t identity = ProcIdentity(key.group, key.ownerAmbiguous);
-            if (!app.expansionOverrides_.erase(identity)) app.expansionOverrides_.insert(identity);
-            app.RebuildRows();
-        };
+        app.list_.onToggle = [&](int row) { app.ToggleProcess(row); };
         const auto clickHeader = [&](int column) {
             NMLISTVIEW event{};
             event.hdr = {app.list_.hwnd(), kListId, LVN_COLUMNCLICK};
@@ -1333,6 +1496,7 @@ struct AppStorageTestAccess {
                 StorageTestAccess::TestProcessTreeMetrics(app.list_, grandchild, dpi);
         }
         app.list_.OnDpiChanged();
+        StorageTestAccess::TestDeepProcessInteraction(app.list_);
 
         NMITEMACTIVATE toggle{};
         toggle.hdr = {app.list_.hwnd(), kListId, NM_CLICK};
@@ -1340,9 +1504,19 @@ struct AppStorageTestAccess {
         toggle.ptAction = StorageTestAccess::ProcessExpanderPoint(app.list_, child);
         LRESULT result = 0;
         app.list_.OnNotify(&toggle.hdr, result);
+        toggle.hdr.code = NM_DBLCLK;
+        app.list_.OnNotify(&toggle.hdr, result);
         CheckTray(indexOf(61008) == -1 && app.list_.rows().size() == 11 &&
                   app.connectionText_.size() == 5,
-                  "nested collapse retained descendants, their connections or their text cache");
+                  "double-clicking an expander reopened the collapsed subtree");
+        // Двойное нажатие вне раскрыватора по-прежнему переключает группу.
+        toggle.hdr.code = NM_CLICK;
+        toggle.ptAction.x += 100;
+        app.list_.OnNotify(&toggle.hdr, result);
+        toggle.hdr.code = NM_DBLCLK;
+        app.list_.OnNotify(&toggle.hdr, result);
+        CheckTray(indexOf(61008) >= 0, "double-clicking process text did not expand its group");
+        app.ToggleProcess(child);
         app.list_.Select(child);
         NMLVKEYDOWN key{};
         key.hdr = {app.list_.hwnd(), kListId, LVN_KEYDOWN};
@@ -1356,6 +1530,26 @@ struct AppStorageTestAccess {
                   app.list_.rows()[0].expanded && app.list_.rows()[1].expanded &&
                   app.list_.rows()[2].isGroup && app.list_.rows()[3].groupRow == 2,
                   "filter did not expose a matching process with its collapsed ancestors");
+        const auto savedExpansion = app.expansionOverrides_;
+        app.ToggleProcess(0);
+        CheckTray(app.list_.rows().size() == 1 && !app.list_.rows()[0].expanded &&
+                  app.expansionOverrides_ == savedExpansion,
+                  "filter collapse was ignored or changed saved expansion");
+        app.RebuildRows();
+        CheckTray(app.list_.rows().size() == 1 && !app.list_.rows()[0].expanded,
+                  "periodic rebuild reopened an explicitly collapsed filter branch");
+        app.ToggleProcess(0);
+        CheckTray(app.list_.rows().size() == 4 && app.list_.rows()[0].expanded,
+                  "filter branch could not be reopened");
+        app.ToggleProcess(1);
+        CheckTray(app.list_.rows().size() == 2 && !app.list_.rows()[1].expanded,
+                  "filter did not collapse an inserted ancestor");
+        CheckTray(app.edFilter_ != nullptr && SetWindowTextW(app.edFilter_, L""),
+                  "could not clear the process filter");
+        app.OnFilterChanged();
+        CheckTray(app.filterExpansion_.empty() && app.expansionOverrides_ == savedExpansion &&
+                  indexOf(61008) == -1 && !app.list_.rows()[static_cast<size_t>(child)].expanded,
+                  "clearing filter applied temporary clicks to the unfiltered tree");
         app.filterText_ = L"no-such-process-tree-row";
         app.RebuildRows();
         CheckTray(app.list_.rows().empty(), "empty tree filter retained process rows");
@@ -1405,6 +1599,8 @@ struct AppStorageTestAccess {
         DestroyMenu(app.menu_);
         app.menu_ = app.policyMenu_ = nullptr;
         app.menuSigValid_ = false;
+        DestroyWindow(app.edFilter_);
+        app.edFilter_ = nullptr;
         table.clear();
         std::cout << "process tree: header cycle, View menu, nesting, filter, selection, branches, DPI, skins and translations passed\n";
     }

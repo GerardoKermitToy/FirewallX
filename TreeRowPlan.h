@@ -13,6 +13,7 @@ public:
         bool expanded = false;
         bool matches = false;
         bool sharedChildMatch = false;
+        bool filterCollapsed = false; // Явное сворачивание только на время фильтра.
     };
 
     static constexpr size_t kNoParent = static_cast<size_t>(-1);
@@ -27,6 +28,7 @@ public:
         size_t depth = 0;
         bool lastChild = false;
         bool hasProcessChildren = false;
+        bool filterCollapsed = false;
     };
 
     explicit TreeRowPlan(bool filtering) : filtering_(filtering) {}
@@ -63,6 +65,11 @@ public:
     // предков совпавшей группы, но не добавляет их неподходящие соединения.
     // И построение дерева, и обход итеративны: глубина не расходует стек.
     void ArrangeTree(const std::vector<size_t>& parents) {
+        ArrangeTree(parents, [](size_t) { return false; });
+    }
+
+    template <class IsCollapsed>
+    void ArrangeTree(const std::vector<size_t>& parents, IsCollapsed&& isCollapsed) {
         std::vector<size_t> bySource(parents.size(), kNoParent);
         for (size_t i = 0; i < groups_.size(); ++i)
             bySource[groups_[i].source] = i;
@@ -71,6 +78,7 @@ public:
             while (parent < parents.size() && bySource[parent] == kNoParent) {
                 bySource[parent] = groups_.size();
                 groups_.push_back({parent, 0, 0, true, true});
+                groups_.back().filterCollapsed = isCollapsed(parent);
                 parent = parents[parent];
             }
         }
@@ -90,7 +98,16 @@ public:
                 state[node] = 1;
                 node = parentGroup[node];
             }
-            if (node != kNoParent && state[node] == 1) parentGroup[node] = kNoParent;
+            if (node != kNoParent && state[node] == 1) {
+                const size_t root = node;
+                // Сначала завершаем весь цикл: после разрыва обратная цепочка
+                // от i уже не достигнет всех его участников.
+                do {
+                    state[node] = 2;
+                    node = parentGroup[node];
+                } while (node != root);
+                parentGroup[root] = kNoParent;
+            }
             node = i;
             while (node != kNoParent && state[node] == 1) {
                 state[node] = 2;
@@ -102,7 +119,9 @@ public:
         // отдельного vector и выделения памяти для каждого процесса.
         std::vector<size_t> firstChild(count, kNoParent), nextSibling(count, kNoParent);
         size_t firstRoot = kNoParent;
-        for (size_t i = count; i-- > 0;) {
+        for (size_t source = bySource.size(); source-- > 0;) {
+            const size_t i = bySource[source];
+            if (i == kNoParent) continue;
             const size_t parent = parentGroup[i];
             size_t& first = parent == kNoParent ? firstRoot : firstChild[parent];
             nextSibling[i] = first;
@@ -124,6 +143,10 @@ public:
             group.lastChild = nextSibling[current.index] == kNoParent;
             group.hasProcessChildren = firstChild[current.index] != kNoParent;
             if (filtering_ && group.hasProcessChildren) group.expanded = true;
+            if (filtering_ && group.filterCollapsed) {
+                group.expanded = false;
+                group.childCount = 0;
+            }
             const size_t index = ordered.size();
             ordered.push_back(group);
             rowCount_ += 1 + group.childCount;
@@ -144,7 +167,13 @@ public:
 private:
     void AddVisible(const Source& source, size_t childCount, bool expanded,
                     bool allChildren, size_t childBegin = 0) {
+        const bool collapsed = filtering_ && source.filterCollapsed;
+        if (collapsed) {
+            childCount = 0;
+            expanded = false;
+        }
         groups_.push_back({source.index, childBegin, childCount, expanded, allChildren});
+        groups_.back().filterCollapsed = collapsed;
         rowCount_ += 1 + childCount;
     }
 

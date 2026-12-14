@@ -433,6 +433,27 @@ int TreeList::TextLeft(bool group) const {
            ((!group && s.childIndentPx) ? Scaled(s.childIndentPx) : 0);
 }
 
+int TreeList::TreeIndent(const Row& row, int columnWidth) const {
+    // Даже при большой глубине оставляем место раскрыватору, значку и имени.
+    // Один отступ используется при рисовании, для направляющих и для щелчка.
+    const int available = std::max(0, columnWidth -
+        std::max(TextLeft(true), TextLeft(false)) - Scaled(64));
+    const int cell = GlyphCell();
+    return std::clamp(row.depth, 0, available / cell) * cell;
+}
+
+bool TreeList::HitExpander(int rowIndex, POINT point) const {
+    RECT rc{};
+    if (!ListView_GetSubItemRect(hwnd_, rowIndex, ColProcess, LVIR_BOUNDS, &rc)) return false;
+    const int width = ListView_GetColumnWidth(hwnd_, ColProcess);
+    rc.right = rc.left + width;
+    if (!PtInRect(&rc, point)) return false;
+    rc.left += TreeIndent(rows_[static_cast<size_t>(rowIndex)], width);
+    rc.right = std::min<LONG>(rc.right,
+        rc.left + Scaled(2) + GlyphCell() + Scaled(St(skin_).preIconPx));
+    return PtInRect(&rc, point) != FALSE;
+}
+
 int TreeList::GuideX() const {
     return Scaled(2) + GlyphCell() + Scaled(St(skin_).preIconPx) + IconSize() / 2;
 }
@@ -968,8 +989,8 @@ void TreeList::OnMouseMove(POINT client) {
     const int row = HitRowForTip(client, sub);
     if (row < 0) { HideTip(); return; }
 
-    // Тот же элемент: ничего не делаем. Текст сознательно не обновляем —
-    // иначе счётчики, меняющиеся каждую секунду, дёргали бы подсказку.
+    // Тот же элемент: причина обновляется в SetRows, обычное движение мыши
+    // не требует повторного построения текста подсказки.
     if (tipVisible_ && row == tipRow_ && sub == tipSubItem_) return;
 
     if (tipVisible_) {
@@ -1160,7 +1181,7 @@ void TreeList::RecomputeFirstColumnIdeal() {
         int textWidth = MeasureText(r.processName(process), true);
         if (!r.isGroup && r.tlsDomainLabel && !r.tlsDomainLabel->empty())
             textWidth += Scaled(5) + MeasureText(*r.tlsDomainLabel, false);
-        const int w = TreeIndent(r) + left + textWidth + Scaled(9);
+        const int w = r.depth * GlyphCell() + left + textWidth + Scaled(9);
         if (w > ideal) ideal = w;
     }
     if (ideal != col0Ideal_) {
@@ -1625,9 +1646,12 @@ void TreeList::SetRows(std::vector<Row>&& rows) {
                                     rows_[static_cast<size_t>(tipRow_)].geoIp))) HideTip();
     rows_ = std::move(rows);
     paintRow_ = -1;                     // кэш состояния строк устарел
-    // Подсказку не гасим: она наша, обновление списка её не касается.
-    // Убираем, если сохранённый индекс подсказки вышел за границы нового списка.
-    if (tipVisible_ && tipRow_ >= static_cast<int>(rows_.size())) HideTip();
+    // Неизменные подсказки не мигают, но причину обновляем вместе с ячейкой.
+    if (tipVisible_ && tipSubItem_ == ColReason) {
+        const std::wstring text = BuildTip(tipRow_, tipSubItem_);
+        if (text.empty()) HideTip();
+        else if (text != tipText_) SetTipText(text);
+    }
 
     // Контрол сохраняет числовой индекс выделения при смене данных. Здесь
     // запоминаем его для проверки границ; восстановление строки по устойчивому
@@ -1957,8 +1981,11 @@ void TreeList::PaintProcessGuides(HDC hdc, const RECT& rc, const Row& row) {
     if (!brushesValid_) return;
     const int mid = rc.top + (rc.bottom - rc.top) / 2;
     const int th = std::max(1, Scaled(1));
+    const int step = GlyphCell();
+    const int maxDepth = TreeIndent(process, static_cast<int>(rc.right - rc.left)) / step;
+    const int base = rc.left + Scaled(2) + step / 2;
     const auto axis = [&](const Row& r) {
-        return rc.left + TreeIndent(r) + Scaled(2) + GlyphCell() / 2;
+        return base + std::clamp(r.depth, 0, maxDepth) * step;
     };
     const auto vertical = [&](int x, int top, int bottom) {
         RECT line{ x, top, x + th, bottom };
@@ -2135,7 +2162,7 @@ void TreeList::PaintFirstColumn(LPNMLVCUSTOMDRAW cd) {
     const bool selected = RowSelected(idx);
 
     PaintProcessGuides(hdc, rc, row);
-    rc.left += TreeIndent(row);
+    rc.left += TreeIndent(row, paintCol0W_);
     if (row.isGroup) {
         RECT cell{ rc.left + Scaled(2), rc.top,
                    rc.left + Scaled(2) + GlyphCell(), rc.bottom };
@@ -2525,18 +2552,19 @@ bool TreeList::OnNotify(LPNMHDR hdr, LRESULT& result) {
     case NM_CLICK: {
         auto* ia = reinterpret_cast<LPNMITEMACTIVATE>(hdr);
         const int i = ia->iItem;
-        if (i >= 0 && i < static_cast<int>(rows_.size()) &&
-            rows_[static_cast<size_t>(i)].isGroup) {
-            RECT rc{};
-            ListView_GetSubItemRect(hwnd_, i, 0, LVIR_BOUNDS, &rc);
-            rc.left += TreeIndent(rows_[static_cast<size_t>(i)]);
-            rc.right = rc.left + Scaled(2) + GlyphCell() + Scaled(St(skin_).preIconPx);
-            if (PtInRect(&rc, ia->ptAction) && onToggle) onToggle(i);
-        }
+        expanderClicked_ = i >= 0 && i < static_cast<int>(rows_.size()) &&
+            rows_[static_cast<size_t>(i)].isGroup && HitExpander(i, ia->ptAction);
+        if (expanderClicked_ && onToggle) onToggle(i);
         result = 0;
         return true;
     }
     case NM_DBLCLK: {
+        // Первый NM_CLICK уже переключил раскрыватор. Запоминаем сам жест,
+        // а не повторяем hit-test: перестройка могла сдвинуть строки и колонки.
+        if (std::exchange(expanderClicked_, false)) {
+            result = 0;
+            return true;
+        }
         auto* ia = reinterpret_cast<LPNMITEMACTIVATE>(hdr);
         const int i = ia->iItem;
         if (i >= 0 && i < static_cast<int>(rows_.size())) {
@@ -2556,6 +2584,10 @@ bool TreeList::OnNotify(LPNMHDR hdr, LRESULT& result) {
         const int i = Selected();
         if (i < 0 || i >= static_cast<int>(rows_.size())) return true;
         const Row& r = rows_[static_cast<size_t>(i)];
+        const auto selectVisible = [&](int index) {
+            Select(index);
+            ListView_EnsureVisible(hwnd_, index, FALSE);
+        };
 
         const bool rtl = (GetWindowLongPtrW(hwnd_, GWL_EXSTYLE) & WS_EX_LAYOUTRTL) != 0;
         const bool collapse = kd->wVKey == (rtl ? VK_RIGHT : VK_LEFT) ||
@@ -2568,10 +2600,10 @@ bool TreeList::OnNotify(LPNMHDR hdr, LRESULT& result) {
             if (expand && !r.expanded)        onToggle(i);
             else if (collapse && r.expanded)  onToggle(i);
             else if (kd->wVKey == VK_SPACE)   onToggle(i);
-            else if (collapse && r.parentRow >= 0) Select(r.parentRow);
+            else if (collapse && r.parentRow >= 0) selectVisible(r.parentRow);
             else if (expand && r.expanded && i + 1 < static_cast<int>(rows_.size())) {
                 const Row& next = rows_[static_cast<size_t>(i + 1)];
-                if (next.groupRow == i || next.parentRow == i) Select(i + 1);
+                if (next.groupRow == i || next.parentRow == i) selectVisible(i + 1);
             }
             return true;
         }
@@ -2584,7 +2616,7 @@ bool TreeList::OnNotify(LPNMHDR hdr, LRESULT& result) {
         if (collapse) {
             const int parent = GroupRowOf(i);
             if (parent >= 0) {
-                Select(parent);
+                selectVisible(parent);
                 if (onToggle) onToggle(parent);
             }
         }

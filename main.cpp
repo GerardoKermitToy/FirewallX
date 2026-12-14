@@ -551,6 +551,7 @@ private:
     void Tick();
     bool ApplyMonitorSnapshot();
     void RebuildRows();
+    void ToggleProcess(int row);
     bool IsProcessExpanded(uint64_t proc) const {
         return expandedByDefault_ != (expansionOverrides_.count(proc) != 0);
     }
@@ -766,6 +767,8 @@ private:
     // Новые группы наследуют общий режим; ручные переключения — исключения из него.
     bool expandedByDefault_ = false;
     std::unordered_set<uint64_t> expansionOverrides_;
+    // Раскрытие при поиске не меняет состояние нефильтрованного списка.
+    std::unordered_map<uint64_t, bool, NumericIdHash> filterExpansion_;
 
     int   sortCol_ = kSortNatural;
     bool  sortAsc_ = true;
@@ -1311,14 +1314,7 @@ LRESULT App::WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             ? Settings::Key::kListProcessTreeExpanded : Settings::Key::kListExpanded, processTree);
         list_.Create(h, inst_, kListId);
         list_.SetIconSize(Sc(16));
-        list_.onToggle = [this](int row) {
-            const auto& rows = list_.rows();
-            if (row < 0 || row >= static_cast<int>(rows.size())) return;
-            const TreeList::Row& item = rows[static_cast<size_t>(row)];
-            const uint64_t proc = ProcIdentity(item.key.group, item.key.ownerAmbiguous);
-            if (!expansionOverrides_.erase(proc)) expansionOverrides_.insert(proc);
-            RebuildRows();
-        };
+        list_.onToggle = [this](int row) { ToggleProcess(row); };
         list_.onColumnClick = [this](int col) { SortColumn(col); };
         list_.onSelectionChanged = [this](int row) {
             const auto& rows = list_.rows();
@@ -1639,6 +1635,8 @@ LRESULT App::WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case IDM_COLLAPSE_ALL:
             expandedByDefault_ = id == IDM_EXPAND_ALL;
             expansionOverrides_.clear();
+            filterExpansion_.clear();
+            TrimHashTable(filterExpansion_);
             TrimHashTable(expansionOverrides_);
             Settings::SetBool(sortCol_ == kSortProcessTree
                 ? Settings::Key::kListProcessTreeExpanded : Settings::Key::kListExpanded,
@@ -2672,12 +2670,29 @@ void App::FocusFilter() {
     SendMessageW(edFilter_, EM_SETSEL, 0, -1);
 }
 
+void App::ToggleProcess(int row) {
+    const auto& rows = list_.rows();
+    if (row < 0 || row >= static_cast<int>(rows.size())) return;
+    const TreeList::Row& item = rows[static_cast<size_t>(row)];
+    const uint64_t proc = ProcIdentity(item.key.group, item.key.ownerAmbiguous);
+    if (!filterText_.empty()) {
+        filterExpansion_[proc] = !item.expanded;
+    } else if (!expansionOverrides_.erase(proc)) {
+        expansionOverrides_.insert(proc);
+    }
+    RebuildRows();
+}
+
 void App::OnFilterChanged() {
     if (!edFilter_) return;
     const int n = GetWindowTextLengthW(edFilter_);
     std::wstring s(static_cast<size_t>(n) + 1, L'\0');
     GetWindowTextW(edFilter_, s.data(), n + 1);
     s.resize(static_cast<size_t>(n));
+    if (s != filterText_) {
+        filterExpansion_.clear();
+        TrimHashTable(filterExpansion_);
+    }
     filterText_ = s;
     EnableWindow(btReset_, !filterText_.empty());
     RebuildRows();
@@ -2926,6 +2941,8 @@ void App::SetProcessTree(bool enabled) {
     sortAsc_ = true;
     clicks_ = 0;
     expansionOverrides_.clear();
+    filterExpansion_.clear();
+    TrimHashTable(filterExpansion_);
     TrimHashTable(expansionOverrides_);
     expandedByDefault_ = Settings::GetBool(enabled
         ? Settings::Key::kListProcessTreeExpanded : Settings::Key::kListExpanded, enabled);
@@ -3006,15 +3023,18 @@ bool App::ApplyMonitorSnapshot() {
 
     // Ручное раскрытие исчезнувших групп убираем и в трее: при повторном
     // использовании PID новый процесс не должен наследовать старое исключение.
-    if (!expansionOverrides_.empty()) {
+    if (!expansionOverrides_.empty() || !filterExpansion_.empty()) {
         std::unordered_set<uint64_t> alive;
         alive.reserve(snap_.procs.size() * 2 + 8);
         for (const ProcItem& process : snap_.procs)
             alive.insert(ProcIdentity(process.group, process.ownerAmbiguous));
         for (auto it = expansionOverrides_.begin(); it != expansionOverrides_.end();)
             it = alive.count(*it) ? std::next(it) : expansionOverrides_.erase(it);
+        for (auto it = filterExpansion_.begin(); it != filterExpansion_.end();)
+            it = alive.count(it->first) ? std::next(it) : filterExpansion_.erase(it);
     }
     TrimHashTable(expansionOverrides_);
+    TrimHashTable(filterExpansion_);
 
     const bool displayApplied = snap_.displayReady;
     if (displayApplied) {
@@ -3411,7 +3431,13 @@ void App::RebuildRows() {
             TreeRowPlan::Source source;
             source.index = oi;
             source.childCount = p.conns.size();
-            source.expanded = IsProcessExpanded(ProcIdentity(p.group, p.ownerAmbiguous));
+            const uint64_t identity = ProcIdentity(p.group, p.ownerAmbiguous);
+            source.expanded = IsProcessExpanded(identity);
+            const auto expansion = filterExpansion_.find(identity);
+            if (expansion != filterExpansion_.end()) {
+                source.expanded = expansion->second;
+                source.filterCollapsed = !expansion->second;
+            }
             if (filtering) {
                 const std::wstring pidText = p.group.pid() ? std::to_wstring(p.group.pid()) : zeroSpeed;
                 const bool childSharedHit = hit(p.name) || hit(pidText);
@@ -3437,7 +3463,11 @@ void App::RebuildRows() {
         }
     }
 
-    if (processTree && filtering) plan.ArrangeTree(parents);
+    if (processTree && filtering) plan.ArrangeTree(parents, [&](size_t source) {
+        const ProcItem& process = snap_.procs[source];
+        const auto expansion = filterExpansion_.find(ProcIdentity(process.group, process.ownerAmbiguous));
+        return expansion != filterExpansion_.end() && !expansion->second;
+    });
 
     // Резервируем только известный результат, а не все исходные соединения.
     // Создание и заполнение каждой строки идут подряд, без переноса и уплотнения.
