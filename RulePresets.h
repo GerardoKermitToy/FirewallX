@@ -4,10 +4,19 @@
 namespace RulePresets {
 
 struct Choice {
-    UINT titleId = 0;
+    std::wstring id;
+    bool autoWithoutSignature = false;
     std::wstring title;
     std::vector<Rule> rules;
 };
+
+// Полная загрузка INI до запуска транспорта и при смене языка интерфейса.
+// Сохраняются только нужные строки выбранного языка; ошибка не меняет каталог.
+// Пустой путь означает templates рядом с EXE; отсутствующая папка даёт пустой каталог.
+DWORD Load(const std::wstring& directory = {}, std::wstring* errorFile = nullptr);
+std::wstring LocalizedText(std::wstring_view key);
+std::wstring LocalizedFormat(std::wstring_view key, std::initializer_list<std::wstring_view> arguments);
+bool CanAutoWithoutSignature(const AskRequest& request);
 
 // Только предустановки, подходящие приложению, службе или PID 0 и самому соединению.
 // «Другие...» добавляет окно запроса, а не каталог сетевых правил.
@@ -28,12 +37,19 @@ size_t ApplySelected(RuleStore& store, const AskRequest& request, std::vector<Ru
 
 // Полные шаблоны для обнаруженных файлов и проверенных установленных служб.
 // Условия конкретного соединения и резервное правило для всего svchost не используются.
+enum class SearchRoot { ProgramFiles, LocalAppData, RoamingAppData, ProgramData, Windows };
+struct SearchLocation {
+    SearchRoot root;
+    std::wstring pattern;
+};
+std::vector<SearchLocation> SearchLocations();
 std::vector<std::wstring> Executables();
 bool ExcludedFromGeneration(std::wstring_view path);
 bool MayUseService(std::wstring_view executable, std::wstring_view service);
+bool RequiresServiceDll(std::wstring_view executable, std::wstring_view service);
 std::vector<Rule> Generate(const std::wstring& path, const std::vector<ServiceEntry>& services);
-// Системные правила IGMP для PID 0 не связаны с исполняемым файлом.
-std::vector<Rule> GenerateIgmp();
+// Системные шаблоны без исполняемого файла.
+std::vector<Rule> GenerateSystem();
 
 // Добавляет только отсутствующие правила, не меняя выключенные пользователем.
 size_t ApplyGenerated(RuleStore& store, std::vector<Rule> rules);

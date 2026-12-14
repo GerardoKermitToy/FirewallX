@@ -76,7 +76,7 @@ protected:
         HWND checkbox = Check(LoadStringRes(IDS_RED_AUTONAME), x, y,
                               w, m.checkH(), 103);
         y += m.checkH() + m.gap();
-        HWND name = Edit(LoadStringRes(IDS_PRESET_BROWSER_HTTPS),
+        HWND name = Edit(LoadStringRes(IDS_ACTION_USE_PRESETS),
                          x, y, w, m.editH(), 104);
         OkCancel();
 

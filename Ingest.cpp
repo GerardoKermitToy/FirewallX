@@ -1,5 +1,6 @@
 #include "Ingest.h"
 #include "DomainBlacklist.h"
+#include "RulePresets.h"
 #include "NdisTransport.h"
 #include "FlowStore.h"
 #include "OwnerLookup.h"
@@ -1447,6 +1448,14 @@ void portmaster_start(HWND failureWindow, UINT failureMessage,
     const bool alreadyStarted = g_driver != nullptr;
     ReleaseSRWLockShared(&g_driverLock);
     if (alreadyStarted) return;
+    // Сначала загружаем все внешние шаблоны, затем разрешаем подключение
+    // к службе и запуск обоих драйверных источников.
+    const DWORD templatesError = RulePresets::Load();
+    if (templatesError != ERROR_SUCCESS) {
+        g_driverStartError.store(templatesError, std::memory_order_release);
+        NotifyDriverStartFailure(failureWindow, failureMessage, templatesError);
+        return;
+    }
     ResetDesktopConnections();
     firewallxndisfilter_start();
 

@@ -119,15 +119,6 @@ std::wstring DroppedExecutable(HDROP drop) {
     return result;
 }
 
-// У PID 0 нет файла, подпись которого можно проверить. Исключение относится
-// только к входящему и исходящему IGMP с PID 0; диапазон проверяется шаблоном.
-bool IsAutomaticIgmp(const AskRequest& request) {
-    return request.key.source == TrafficSource::Host && request.appPath.empty() &&
-        !request.ownerAmbiguous && request.pid == 0 &&
-        (request.dir == Dir::Out || request.dir == Dir::In) &&
-        request.key.proto == ProtoFromNumber(2);
-}
-
 // Показ следующего запроса откладывается сообщением: иначе новое окно
 // создавалось бы из обработчика кнопки предыдущего окна.
 constexpr UINT kMsgPumpAsk           = WM_APP + 1;
@@ -1823,7 +1814,17 @@ void App::ApplySkin(ListSkin s) {
 // открытые диалоги (редактор правил, запрос решения) останутся на старом
 // языке до следующего открытия — их перерисовывать не нужно.
 void App::ApplyUiLang(UiLang lang) {
+    const UiLang previous = CurrentUiLang();
     if (!SetUiLang(lang)) return;        // тот же язык, менять нечего
+    // Перечитываем именно шаблоны; уже созданные правила не меняются.
+    // При ошибке сохраняем прежний целый каталог и прежний язык интерфейса.
+    const DWORD templatesError = RulePresets::Load();
+    if (templatesError != ERROR_SUCCESS) {
+        SetUiLang(previous);
+        Ui::ShowMessage(hwnd_, FormatWinError(templatesError).c_str(),
+                        LoadStringRes(IDS_ERROR_TITLE).c_str(), MB_ICONERROR | MB_OK);
+        return;
+    }
     UiLangSetting::Save(lang);
     Ui::ApplyLayout(hwnd_);
 
@@ -2193,7 +2194,7 @@ void App::DrainIngest() {
             continue;
         }
         if (autoRules && request.key.source == TrafficSource::Host && !request.ownerAmbiguous &&
-            (!request.appPath.empty() || IsAutomaticIgmp(request))) {
+            (!request.appPath.empty() || RulePresets::CanAutoWithoutSignature(request))) {
             if (queue_.contains(request.id)) queue_.Discard(request.id);
             autoRequestIds_.insert(request.id);
             autoRequests_.push_back({request, GetTickCount64() + kAutoRulesTimeoutMs});
@@ -2333,13 +2334,12 @@ void App::ProcessAutoRules() {
             autoRequests_.pop_front();
             continue;
         }
-        if (IsAutomaticIgmp(current) &&
+        if (current.appPath.empty() &&
             Settings::GetBool(Settings::Key::kAutoCreatePresetRules, false)) {
-            // Явное исключение для события без файла и подписи:
-            // другие безымянные запросы не получают автоматических правил.
+            // Разрешение автосоздания без файла и подписи задаётся шаблоном.
             auto choices = RulePresets::Suggest(current);
             const auto choice = std::find_if(choices.begin(), choices.end(), [](const auto& item) {
-                return item.titleId == IDS_PRESET_IGMP || item.titleId == IDS_PRESET_IGMP_IN;
+                return item.autoWithoutSignature;
             });
             const bool manualMatch = choice != choices.end() &&
                 std::any_of(autoManualRequestIds_.begin(), autoManualRequestIds_.end(),

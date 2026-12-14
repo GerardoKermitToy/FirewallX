@@ -79,6 +79,17 @@ applies a matching preset to a file with a trusted digital signature; otherwise,
 it asks for a decision. This works only in learning mode with the graphical
 interface running. A trusted signature does not guarantee that a program is safe.
 
+### Rule templates
+
+Keep the `templates` folder next to `FirewallX.exe`. All its `.ini` files are loaded
+before connecting to the service or starting the drivers. Each template contains
+its rule conditions, generation settings, and its own translations for every language.
+Add or edit templates without rebuilding the program, then restart the application
+or service. Only the needed strings in the selected language remain in memory.
+Changing the UI language rereads the templates; missing translations use English
+or the first available local translation. Rules already saved are unchanged.
+See the [template format reference](templates/README.md).
+
 ### Address import
 
 In the rule address picker, select IPv4 entry mode and choose **Load from file**.

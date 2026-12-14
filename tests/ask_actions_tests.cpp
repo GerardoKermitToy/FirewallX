@@ -4,7 +4,7 @@
 #include "DomainBlacklist.h"
 #include "RuleEditor.h"
 #include <commctrl.h>
-#include "RulePresetsData.h"
+#include "preset_catalog_fixture.h"
 #include "Settings.h"
 #include "StringRes.h"
 #include "SystemInfo.h"
@@ -70,6 +70,12 @@ DWORD ndisDriverCacheClearStatus = ERROR_SUCCESS;
 
 void Check(bool value, const char* message) {
     if (!value) throw std::runtime_error(message);
+}
+
+// Как в меню приложения: при выборе языка перечитываются именно шаблоны.
+void SelectPresetLanguage(UiLang language) {
+    SetUiLang(language);
+    Check(RulePresets::Load() == ERROR_SUCCESS, "cannot reload templates for selected language");
 }
 
 // Ожидаемый обычный verdict для постоянного правила; одноразовые ответы
@@ -206,9 +212,9 @@ void TestServiceEarlyRejection() {
     SetServices(pid, {});
 }
 
-const RulePresets::Choice& ChoiceOf(const std::vector<RulePresets::Choice>& choices, UINT id) {
+const RulePresets::Choice& ChoiceOf(const std::vector<RulePresets::Choice>& choices, std::wstring_view id) {
     const auto it = std::find_if(choices.begin(), choices.end(),
-        [&](const RulePresets::Choice& choice) { return choice.titleId == id; });
+        [&](const RulePresets::Choice& choice) { return choice.id == id; });
     Check(it != choices.end(), "expected preset was not suggested");
     return *it;
 }
@@ -294,21 +300,7 @@ void TestNewResources() {
                         IDS_SETTINGS_TAB_IP_BLACKLIST, IDS_IP_BLACKLIST_ENABLE,
                         IDS_IP_BLACKLIST_NOTE, IDS_IP_BLACKLIST_READ_ERROR, IDS_IP_BLACKLIST_SAVE_ERROR})
             Check(HasString(id, languages[i].winLangId), "missing action translation");
-        for (UINT id = IDS_PRESET_OTHER; id <= IDS_PRESET_BRAVE_UPDATE; ++id)
-            Check(HasString(id, languages[i].winLangId), "missing preset translation");
-        for (UINT id : {IDS_PRESET_STEAM_ERROR_REPORTER, IDS_PRESET_CHROME_MDNS,
-                        IDS_PRESET_CHROME_PUSH, IDS_PRESET_RULE_GOOGLE_PUSH,
-                        IDS_PRESET_RUNTIME_BROKER, IDS_PRESET_CAPABILITY_ACCESS,
-                        IDS_PRESET_NVIDIA_CONTAINER, IDS_PRESET_NVIDIA_DISPLAY,
-                        IDS_PRESET_NVIDIA_APP, IDS_PRESET_NVIDIA_NGX_UPDATE,
-                        IDS_PRESET_LSASS_HTTP, IDS_PRESET_RULE_LOOPBACK_UDP,
-                        IDS_PRESET_SYSTEM_SMB_LOOPBACK, IDS_PRESET_SYSTEM_UDP_LOOPBACK,
-                        IDS_PRESET_RULE_LOOPBACK_HTTPS_UDP})
-            Check(HasString(id, languages[i].winLangId), "missing additional preset translation");
-        for (UINT id = IDS_PRESET_CLIPCHAMP; id <= IDS_PRESET_DEFENDER_NIS; ++id)
-            Check(HasString(id, languages[i].winLangId), "missing captured-connection preset translation");
-        for (UINT id = IDS_PRESET_RULE_NAME_FMT; id <= IDS_PRESET_RULE_WINRM_LOOPBACK; ++id)
-            Check(HasString(id, languages[i].winLangId), "missing preset rule translation");
+        Check(HasString(IDS_PRESET_OTHER, languages[i].winLangId), "missing Other translation");
     }
 
     // Наличие непустой строки не гарантирует правильную кодировку: проверяем
@@ -575,7 +567,7 @@ void TestNewResources() {
     };
     const UiLang previous = CurrentUiLang();
     for (const Translation& translation : translations) {
-        SetUiLang(translation.language);
+        SelectPresetLanguage(translation.language);
         const std::wstring autoTip = LoadStringRes(IDS_SETTINGS_AUTO_CREATE_RULES_TIP);
         Check(!autoTip.empty() && autoTip.find(L"IGMP") == std::wstring::npos,
               "automatic rule tooltip is empty or mentions IGMP");
@@ -652,7 +644,7 @@ void TestNewResources() {
     };
     Check(std::size(storeServices) == count, "missing Store service translation test");
     for (const auto& translation : storeServices) {
-        SetUiLang(translation.language);
+        SelectPresetLanguage(translation.language);
         Check(LoadStringRes(IDS_PRESET_INSTALL_SERVICE) == translation.install &&
               LoadStringRes(IDS_PRESET_APPX_DEPLOYMENT) == translation.appx,
               "Store service title was decoded with the wrong code page");
@@ -700,7 +692,7 @@ void TestNewResources() {
     };
     Check(std::size(storeApps) == count, "missing Store application translation test");
     for (const auto& translation : storeApps) {
-        SetUiLang(translation.language);
+        SelectPresetLanguage(translation.language);
         Check(LoadStringRes(IDS_PRESET_WINDOWS_PACKAGE_MANAGER) == translation.manager &&
               LoadStringRes(IDS_PRESET_MICROSOFT_STORE) == translation.store,
               "Store application title was decoded with the wrong code page");
@@ -817,7 +809,7 @@ void TestNewResources() {
     };
     Check(std::size(torrents) == count, "missing torrent translation test");
     for (const auto& translation : torrents) {
-        SetUiLang(translation.language);
+        SelectPresetLanguage(translation.language);
         Check(LoadStringRes(IDS_PRESET_TORRENT) == translation.title &&
               LoadStringRes(IDS_PRESET_RULE_TORRENT_TCP) == translation.tcp &&
               LoadStringRes(IDS_PRESET_RULE_TORRENT_UDP) == translation.udp,
@@ -935,7 +927,7 @@ void TestNewResources() {
     };
     Check(std::size(serviceNetworks) == count, "missing discovery/delivery translation test");
     for (const auto& translation : serviceNetworks) {
-        SetUiLang(translation.language);
+        SelectPresetLanguage(translation.language);
         Check(LoadStringRes(IDS_PRESET_FUNCTION_DISCOVERY_HOST) == translation.discovery &&
               LoadStringRes(IDS_PRESET_DELIVERY_FULL) == translation.delivery &&
               LoadStringRes(IDS_PRESET_RULE_WSD_METADATA) == translation.metadata,
@@ -944,119 +936,51 @@ void TestNewResources() {
     struct NetbiosTranslation {
         UiLang language;
         const wchar_t* title;
-        const wchar_t* ns;
-        const wchar_t* dgm;
     };
     const NetbiosTranslation netbios[] = {
-        {UiLang::Russian, L"SYSTEM: блокировать NetBIOS",
-            L"NetBIOS-NS, UDP 137 → 137",
-            L"NetBIOS-DGM, UDP 138 → 138"},
-        {UiLang::English, L"SYSTEM: block NetBIOS",
-            L"NetBIOS-NS, UDP 137 → 137",
-            L"NetBIOS-DGM, UDP 138 → 138"},
-        {UiLang::Korean, L"SYSTEM: NetBIOS 차단",
-            L"NetBIOS-NS, UDP 137 → 137",
-            L"NetBIOS-DGM, UDP 138 → 138"},
-        {UiLang::Chinese, L"SYSTEM：阻止 NetBIOS",
-            L"NetBIOS-NS, UDP 137 → 137",
-            L"NetBIOS-DGM, UDP 138 → 138"},
-        {UiLang::Ukrainian, L"SYSTEM: блокувати NetBIOS",
-            L"NetBIOS-NS, UDP 137 → 137",
-            L"NetBIOS-DGM, UDP 138 → 138"},
-        {UiLang::German, L"SYSTEM: NetBIOS blockieren",
-            L"NetBIOS-NS, UDP 137 → 137",
-            L"NetBIOS-DGM, UDP 138 → 138"},
-        {UiLang::French, L"SYSTEM : bloquer NetBIOS",
-            L"NetBIOS-NS, UDP 137 → 137",
-            L"NetBIOS-DGM, UDP 138 → 138"},
-        {UiLang::Spanish, L"SYSTEM: bloquear NetBIOS",
-            L"NetBIOS-NS, UDP 137 → 137",
-            L"NetBIOS-DGM, UDP 138 → 138"},
-        {UiLang::Arabic, L"SYSTEM: حظر NetBIOS",
-            L"NetBIOS-NS, UDP 137 → 137",
-            L"NetBIOS-DGM, UDP 138 → 138"},
-        {UiLang::Hindi, L"SYSTEM: NetBIOS अवरुद्ध करें",
-            L"NetBIOS-NS, UDP 137 → 137",
-            L"NetBIOS-DGM, UDP 138 → 138"},
-        {UiLang::Latvian, L"SYSTEM: bloķēt NetBIOS",
-            L"NetBIOS-NS, UDP 137 → 137",
-            L"NetBIOS-DGM, UDP 138 → 138"},
-        {UiLang::Lithuanian, L"SYSTEM: blokuoti NetBIOS",
-            L"NetBIOS-NS, UDP 137 → 137",
-            L"NetBIOS-DGM, UDP 138 → 138"},
-        {UiLang::Estonian, L"SYSTEM: blokeeri NetBIOS",
-            L"NetBIOS-NS, UDP 137 → 137",
-            L"NetBIOS-DGM, UDP 138 → 138"},
-        {UiLang::Romanian, L"SYSTEM: blochează traficul NetBIOS",
-            L"NetBIOS-NS, UDP 137 → 137",
-            L"NetBIOS-DGM, UDP 138 → 138"},
-        {UiLang::Swedish, L"SYSTEM: blockera NetBIOS",
-            L"NetBIOS-NS, UDP 137 → 137",
-            L"NetBIOS-DGM, UDP 138 → 138"},
-        {UiLang::Polish, L"SYSTEM: blokuj NetBIOS",
-            L"NetBIOS-NS, UDP 137 → 137",
-            L"NetBIOS-DGM, UDP 138 → 138"},
-        {UiLang::Vietnamese, L"SYSTEM: chặn NetBIOS",
-            L"NetBIOS-NS, UDP 137 → 137",
-            L"NetBIOS-DGM, UDP 138 → 138"},
-        {UiLang::Portuguese, L"SYSTEM: bloquear NetBIOS",
-            L"NetBIOS-NS, UDP 137 → 137",
-            L"NetBIOS-DGM, UDP 138 → 138"},
-        {UiLang::Italian, L"SYSTEM: blocca NetBIOS",
-            L"NetBIOS-NS, UDP 137 → 137",
-            L"NetBIOS-DGM, UDP 138 → 138"},
-        {UiLang::Persian, L"SYSTEM: مسدود کردن NetBIOS",
-            L"NetBIOS-NS, UDP 137 → 137",
-            L"NetBIOS-DGM, UDP 138 → 138"},
-        {UiLang::Japanese, L"SYSTEM: NetBIOS をブロック",
-            L"NetBIOS-NS, UDP 137 → 137",
-            L"NetBIOS-DGM, UDP 138 → 138"},
-        {UiLang::Turkish, L"SYSTEM: NetBIOS'u engelle",
-            L"NetBIOS-NS, UDP 137 → 137",
-            L"NetBIOS-DGM, UDP 138 → 138"},
-        {UiLang::Indonesian, L"SYSTEM: blokir NetBIOS",
-            L"NetBIOS-NS, UDP 137 → 137",
-            L"NetBIOS-DGM, UDP 138 → 138"},
-        {UiLang::Czech, L"SYSTEM: blokovat NetBIOS",
-            L"NetBIOS-NS, UDP 137 → 137",
-            L"NetBIOS-DGM, UDP 138 → 138"},
-        {UiLang::Thai, L"SYSTEM: บล็อก NetBIOS",
-            L"NetBIOS-NS, UDP 137 → 137",
-            L"NetBIOS-DGM, UDP 138 → 138"},
-        {UiLang::PortugueseBrazil, L"SYSTEM: bloquear NetBIOS",
-            L"NetBIOS-NS, UDP 137 → 137",
-            L"NetBIOS-DGM, UDP 138 → 138"},
-        {UiLang::ChineseTraditional, L"SYSTEM：封鎖 NetBIOS",
-            L"NetBIOS-NS, UDP 137 → 137",
-            L"NetBIOS-DGM, UDP 138 → 138"},
-        {UiLang::Hungarian, L"SYSTEM: NetBIOS tiltása",
-            L"NetBIOS-NS, UDP 137 → 137",
-            L"NetBIOS-DGM, UDP 138 → 138"},
-        {UiLang::Greek, L"SYSTEM: αποκλεισμός NetBIOS",
-            L"NetBIOS-NS, UDP 137 → 137",
-            L"NetBIOS-DGM, UDP 138 → 138"},
-        {UiLang::Dutch, L"SYSTEM: NetBIOS blokkeren",
-            L"NetBIOS-NS, UDP 137 → 137",
-            L"NetBIOS-DGM, UDP 138 → 138"},
-        {UiLang::Bulgarian, L"SYSTEM: блокиране на NetBIOS",
-            L"NetBIOS-NS, UDP 137 → 137",
-            L"NetBIOS-DGM, UDP 138 → 138"},
-        {UiLang::Danish, L"SYSTEM: bloker NetBIOS",
-            L"NetBIOS-NS, UDP 137 → 137",
-            L"NetBIOS-DGM, UDP 138 → 138"},
-        {UiLang::NorwegianBokmal, L"SYSTEM: blokker NetBIOS",
-            L"NetBIOS-NS, UDP 137 → 137",
-            L"NetBIOS-DGM, UDP 138 → 138"},
-        {UiLang::Finnish, L"SYSTEM: estä NetBIOS",
-            L"NetBIOS-NS, UDP 137 → 137",
-            L"NetBIOS-DGM, UDP 138 → 138"},
+        {UiLang::Russian, L"SYSTEM: блокировать NetBIOS"},
+        {UiLang::English, L"SYSTEM: block NetBIOS"},
+        {UiLang::Korean, L"SYSTEM: NetBIOS 차단"},
+        {UiLang::Chinese, L"SYSTEM：阻止 NetBIOS"},
+        {UiLang::Ukrainian, L"SYSTEM: блокувати NetBIOS"},
+        {UiLang::German, L"SYSTEM: NetBIOS blockieren"},
+        {UiLang::French, L"SYSTEM : bloquer NetBIOS"},
+        {UiLang::Spanish, L"SYSTEM: bloquear NetBIOS"},
+        {UiLang::Arabic, L"SYSTEM: حظر NetBIOS"},
+        {UiLang::Hindi, L"SYSTEM: NetBIOS अवरुद्ध करें"},
+        {UiLang::Latvian, L"SYSTEM: bloķēt NetBIOS"},
+        {UiLang::Lithuanian, L"SYSTEM: blokuoti NetBIOS"},
+        {UiLang::Estonian, L"SYSTEM: blokeeri NetBIOS"},
+        {UiLang::Romanian, L"SYSTEM: blochează traficul NetBIOS"},
+        {UiLang::Swedish, L"SYSTEM: blockera NetBIOS"},
+        {UiLang::Polish, L"SYSTEM: blokuj NetBIOS"},
+        {UiLang::Vietnamese, L"SYSTEM: chặn NetBIOS"},
+        {UiLang::Portuguese, L"SYSTEM: bloquear NetBIOS"},
+        {UiLang::Italian, L"SYSTEM: blocca NetBIOS"},
+        {UiLang::Persian, L"SYSTEM: مسدود کردن NetBIOS"},
+        {UiLang::Japanese, L"SYSTEM: NetBIOS をブロック"},
+        {UiLang::Turkish, L"SYSTEM: NetBIOS'u engelle"},
+        {UiLang::Indonesian, L"SYSTEM: blokir NetBIOS"},
+        {UiLang::Czech, L"SYSTEM: blokovat NetBIOS"},
+        {UiLang::Thai, L"SYSTEM: บล็อก NetBIOS"},
+        {UiLang::PortugueseBrazil, L"SYSTEM: bloquear NetBIOS"},
+        {UiLang::ChineseTraditional, L"SYSTEM：封鎖 NetBIOS"},
+        {UiLang::Hungarian, L"SYSTEM: NetBIOS tiltása"},
+        {UiLang::Greek, L"SYSTEM: αποκλεισμός NetBIOS"},
+        {UiLang::Dutch, L"SYSTEM: NetBIOS blokkeren"},
+        {UiLang::Bulgarian, L"SYSTEM: блокиране на NetBIOS"},
+        {UiLang::Danish, L"SYSTEM: bloker NetBIOS"},
+        {UiLang::NorwegianBokmal, L"SYSTEM: blokker NetBIOS"},
+        {UiLang::Finnish, L"SYSTEM: estä NetBIOS"},
     };
     Check(std::size(netbios) == count, "missing NetBIOS translation test");
     for (const auto& translation : netbios) {
-        SetUiLang(translation.language);
+        SelectPresetLanguage(translation.language);
         Check(LoadStringRes(IDS_PRESET_NETBIOS_BLOCK) == translation.title &&
-              LoadStringRes(IDS_PRESET_RULE_NETBIOS_NS_BLOCK) == translation.ns &&
-              LoadStringRes(IDS_PRESET_RULE_NETBIOS_DGM_BLOCK) == translation.dgm,
+              LoadStringRes(IDS_PRESET_RULE_NETBIOS_LOCAL_BLOCK) ==
+                  L"NetBIOS-NS / NetBIOS-DGM, UDP 137, 138" &&
+              LoadStringRes(IDS_PRESET_RULE_NETBIOS_NS_BLOCK).empty() &&
+              LoadStringRes(IDS_PRESET_RULE_NETBIOS_DGM_BLOCK).empty(),
               "NetBIOS preset text was decoded with the wrong code page");
     }
     struct InterfaceTranslation {
@@ -1091,37 +1015,37 @@ void TestNewResources() {
         {UiLang::Finnish, L"Asetukset", L"Prosessit: 12 · yhteydet: 34"},
     };
     for (const auto& translation : interfaces) {
-        SetUiLang(translation.language);
+        SelectPresetLanguage(translation.language);
         Check(LoadStringRes(IDS_SETTINGS_TITLE) == translation.settings,
               "interface text was decoded with the wrong code page");
         Check(LoadStringResFmt(IDS_STATUS_PROCS_FMT, 12u, 34u) == translation.processes,
               "localized process count was formatted incorrectly");
     }
-    SetUiLang(UiLang::Ukrainian);
+    SelectPresetLanguage(UiLang::Ukrainian);
     Check(std::to_wstring(5) + LoadStringRes(IDS_MON_TIME_AGO) == L"5 с тому",
           "Ukrainian inactivity time lost its seconds suffix");
     Check(LoadStringRes(IDS_RDS_ONLY_RUNNING) == L"Тільки запущені",
           "Ukrainian service filter does not describe running services");
-    SetUiLang(UiLang::Lithuanian);
+    SelectPresetLanguage(UiLang::Lithuanian);
     Check(std::to_wstring(5) + LoadStringRes(IDS_MON_TIME_AGO) == L"5 s anksčiau",
           "Lithuanian inactivity time is not a valid suffix");
-    SetUiLang(UiLang::Arabic);
+    SelectPresetLanguage(UiLang::Arabic);
     Check(LoadStringRes(IDS_MACRO_MORE_PREFIX) + L"5" == L"... المتبقي: 5",
           "Arabic remaining address count is incorrect");
-    SetUiLang(UiLang::Persian);
+    SelectPresetLanguage(UiLang::Persian);
     Check(LoadStringRes(IDS_MACRO_MORE_PREFIX) + L"5" == L"... باقی‌مانده: 5",
           "Persian remaining address count is incorrect");
-    SetUiLang(UiLang::Polish);
+    SelectPresetLanguage(UiLang::Polish);
     Check(L"1" + LoadStringRes(IDS_ALLRULES_ENABLED_SUFFIX) == L"1 wł.)",
           "Polish enabled rule count is incorrect");
     Check(LoadStringRes(IDS_MACRO_MORE_PREFIX) + L"5" == L"... i jeszcze 5",
           "Polish remaining address count is incorrect");
-    SetUiLang(previous);
+    SelectPresetLanguage(previous);
 }
 
 void TestAutomaticRuleNames() {
     const UiLang previous = CurrentUiLang();
-    SetUiLang(UiLang::Russian);
+    SelectPresetLanguage(UiLang::Russian);
     Rule example;
     example.appPath = SystemDirFile(L"taskhostw.exe");
     example.appName = L"TASKHOSTW.EXE";
@@ -1219,7 +1143,7 @@ void TestAutomaticRuleNames() {
     UiLangs(languageCount);
     Check(std::size(translations) == languageCount, "missing automatic rule name translation test");
     for (const auto& translation : translations) {
-        SetUiLang(translation.language);
+        SelectPresetLanguage(translation.language);
         Check(LoadStringRes(IDS_RULEN_FROM) == translation.from &&
               LoadStringRes(IDS_RULEN_TO) == translation.to &&
               LoadStringRes(IDS_RULEN_BETWEEN_FMT) == translation.between,
@@ -1280,7 +1204,7 @@ void TestAutomaticRuleNames() {
         {UiLang::Estonian, L" ulatus: "},
     };
     for (const auto& translation : scopeLabels) {
-        SetUiLang(translation.language);
+        SelectPresetLanguage(translation.language);
         for (RuleScope scope : {RuleScope::App, RuleScope::PostApp, RuleScope::Interface}) {
             Rule named = example;
             named.scope = scope;
@@ -1309,7 +1233,7 @@ void TestAutomaticRuleNames() {
     withInterface.conds |= CondInterface;
     withInterface.interfaceName = L"Ethernet";
     for (const auto& translation : interfaceLabels) {
-        SetUiLang(translation.language);
+        SelectPresetLanguage(translation.language);
         const std::wstring expectedMarkup = std::wstring(translation.prefix) +
             L"<a id=\"interface\">Ethernet</a>";
         Check(RuleExplainMarkup(withInterface).find(expectedMarkup) != std::wstring::npos,
@@ -1335,7 +1259,7 @@ void TestAutomaticRuleNames() {
          L"Dopuść wychodzący TCP usług Dnscache, W32Time"},
     };
     for (const auto& translation : serviceNames) {
-        SetUiLang(translation.language);
+        SelectPresetLanguage(translation.language);
         serviceRule.services.clear();
         Check(serviceRule.BuildAutoName() == translation.any,
               "localized rule name does not describe any service correctly");
@@ -1346,7 +1270,7 @@ void TestAutomaticRuleNames() {
         Check(serviceRule.BuildAutoName() == translation.many,
               "localized rule name does not describe multiple services correctly");
     }
-    SetUiLang(UiLang::Polish);
+    SelectPresetLanguage(UiLang::Polish);
     serviceRule.dir = Dir::In;
     serviceRule.conds &= ~CondProto;
     Check(serviceRule.BuildAutoName() == L"Dopuść przychodzący protokół (dowolny) usług Dnscache, W32Time",
@@ -1355,7 +1279,7 @@ void TestAutomaticRuleNames() {
     Check(RuleExplainMarkup(serviceRule).find(
               L"i identyfikator usługi: <a id=\"service\">«dowolny»</a>") != std::wstring::npos,
           "Polish service explanation disagrees with an unspecified service");
-    SetUiLang(UiLang::Russian);
+    SelectPresetLanguage(UiLang::Russian);
     Rule rule = example;
     rule.conds = CondProto | CondDirection | CondRemotePort | CondLocalPort;
     rule.remotePorts = {{137, 137}};
@@ -1409,12 +1333,12 @@ void TestAutomaticRuleNames() {
     rule.name = L"Custom rule";
     rule.SyncName();
     Check(rule.name == L"Custom rule" && !rule.autoName, "custom rule name was overwritten");
-    SetUiLang(previous);
+    SelectPresetLanguage(previous);
 }
 
 void TestAddressListRuleNames() {
     const UiLang previous = CurrentUiLang();
-    SetUiLang(UiLang::Russian);
+    SelectPresetLanguage(UiLang::Russian);
     Rule rule;
     rule.appPath = L"C:\\FirefoxPortable\\App\\Firefox64\\firefox.exe";
     rule.appName = L"FIREFOX.EXE";
@@ -1468,7 +1392,7 @@ void TestAddressListRuleNames() {
     Check(rule.BuildAutoName() == L"Разрешать Исходящее TCP на (" + macro.Text() +
               L", ...):HTTPS для FIREFOX.EXE",
           "macro address list was not shortened consistently");
-    SetUiLang(previous);
+    SelectPresetLanguage(previous);
 }
 
 void TestApplicationSuggestions() {
@@ -1484,7 +1408,7 @@ void TestApplicationSuggestions() {
     }
     browser.key.rport = 80;
     choices = RulePresets::Suggest(browser);
-    Check(choices.size() == 1 && choices.front().titleId == IDS_PRESET_BROWSER_WEB,
+    Check(choices.size() == 1 && choices.front().id == IDS_PRESET_BROWSER_WEB,
           "HTTP offered HTTPS-only profile");
     browser.key.rport = 42667;
     Check(RulePresets::Suggest(browser).empty(), "nonstandard browser port got a preset");
@@ -1501,16 +1425,16 @@ void TestApplicationSuggestions() {
     Check(RulePresets::Suggest(browser).empty(), "ambiguous owner got a preset");
 
     for (auto [file, proto, port, title] : {
-        std::tuple{L"outlook.exe", Proto::Tcp, uint16_t{993}, UINT{IDS_PRESET_MAIL}},
-        std::tuple{L"teams.exe", Proto::Udp, uint16_t{3478}, UINT{IDS_PRESET_CHAT}},
-        std::tuple{L"discord.exe", Proto::Udp, uint16_t{50001}, UINT{IDS_PRESET_DISCORD}},
-        std::tuple{L"telegram.exe", Proto::Tcp, uint16_t{5222}, UINT{IDS_PRESET_TELEGRAM}},
-        std::tuple{L"steam.exe", Proto::Udp, uint16_t{27015}, UINT{IDS_PRESET_STEAM}},
-        std::tuple{L"onedrive.exe", Proto::Tcp, uint16_t{443}, UINT{IDS_PRESET_CLOUD}},
-        std::tuple{L"curl.exe", Proto::Tcp, uint16_t{80}, UINT{IDS_PRESET_WEB_TOOLS}},
-        std::tuple{L"git.exe", Proto::Tcp, uint16_t{22}, UINT{IDS_PRESET_GIT}},
-        std::tuple{L"winscp.exe", Proto::Tcp, uint16_t{22}, UINT{IDS_PRESET_SSH}},
-        std::tuple{L"mstsc.exe", Proto::Udp, uint16_t{3389}, UINT{IDS_PRESET_RDP_CLIENT}}
+        std::tuple{L"outlook.exe", Proto::Tcp, uint16_t{993}, std::wstring_view{IDS_PRESET_MAIL}},
+        std::tuple{L"teams.exe", Proto::Udp, uint16_t{3478}, std::wstring_view{IDS_PRESET_CHAT}},
+        std::tuple{L"discord.exe", Proto::Udp, uint16_t{50001}, std::wstring_view{IDS_PRESET_DISCORD}},
+        std::tuple{L"telegram.exe", Proto::Tcp, uint16_t{5222}, std::wstring_view{IDS_PRESET_TELEGRAM}},
+        std::tuple{L"steam.exe", Proto::Udp, uint16_t{27015}, std::wstring_view{IDS_PRESET_STEAM}},
+        std::tuple{L"onedrive.exe", Proto::Tcp, uint16_t{443}, std::wstring_view{IDS_PRESET_CLOUD}},
+        std::tuple{L"curl.exe", Proto::Tcp, uint16_t{80}, std::wstring_view{IDS_PRESET_WEB_TOOLS}},
+        std::tuple{L"git.exe", Proto::Tcp, uint16_t{22}, std::wstring_view{IDS_PRESET_GIT}},
+        std::tuple{L"winscp.exe", Proto::Tcp, uint16_t{22}, std::wstring_view{IDS_PRESET_SSH}},
+        std::tuple{L"mstsc.exe", Proto::Udp, uint16_t{3389}, std::wstring_view{IDS_PRESET_RDP_CLIENT}}
     }) {
         choices = RulePresets::Suggest(Request(std::wstring(L"C:\\Apps\\") + file, proto, port));
         ChoiceOf(choices, title);
@@ -1520,7 +1444,7 @@ void TestApplicationSuggestions() {
 void TestCombinedPresetPorts() {
     struct Example {
         const wchar_t* path;
-        UINT titleId;
+        std::wstring_view titleId;
         const wchar_t* service;
         Proto proto;
         std::vector<std::pair<unsigned, unsigned>> ranges;
@@ -1596,10 +1520,10 @@ void TestCombinedPresetPorts() {
 
 void TestFeedbackOfficeAndWebViewPresets() {
     const UiLang previous = CurrentUiLang();
-    SetUiLang(UiLang::English);
+    SelectPresetLanguage(UiLang::English);
     struct WebProfile {
         const wchar_t* path;
-        UINT titleId;
+        std::wstring_view titleId;
         const wchar_t* title;
     };
     const WebProfile profiles[] = {
@@ -1653,7 +1577,7 @@ void TestFeedbackOfficeAndWebViewPresets() {
             flow.interfaceName = std::make_shared<const std::wstring>(L"Another interface");
             flow.conditionFlags.reset();
             const auto offered = RulePresets::Suggest(flow);
-            Check(offered.size() == 1 && offered.front().titleId == profile.titleId &&
+            Check(offered.size() == 1 && offered.front().id == profile.titleId &&
                   RuleStore::MatchesRule(rule, flow.ToQuery()),
                   "web preset missed a port or depended on the captured endpoint");
             flow.dir = Dir::In;
@@ -1688,7 +1612,7 @@ void TestFeedbackOfficeAndWebViewPresets() {
         size_t count = 0;
         const UiLangInfo* languages = UiLangs(count);
         for (size_t i = 0; i < count; ++i) {
-            SetUiLang(languages[i].lang);
+            SelectPresetLanguage(languages[i].lang);
             const auto localized = RulePresets::Suggest(request);
             const auto& translated = ChoiceOf(localized, profile.titleId);
             const std::wstring title = LoadStringRes(profile.titleId);
@@ -1701,7 +1625,7 @@ void TestFeedbackOfficeAndWebViewPresets() {
                   store.Count() == 1 && store.version() == version,
                   "localized web preset was lost or duplicated");
         }
-        SetUiLang(UiLang::English);
+        SelectPresetLanguage(UiLang::English);
     }
 
     const std::wstring path = L"C:\\Program Files (x86)\\Microsoft\\EdgeWebView\\Application\\157.0.4341.42\\msedgewebview2.exe";
@@ -1738,7 +1662,7 @@ void TestFeedbackOfficeAndWebViewPresets() {
             flow.interfaceName = std::make_shared<const std::wstring>(L"Another interface");
             flow.conditionFlags.reset();
             const auto offered = RulePresets::Suggest(flow);
-            Check(offered.size() == 1 && offered.front().titleId == IDS_PRESET_WEBVIEW2_MDNS &&
+            Check(offered.size() == 1 && offered.front().id == IDS_PRESET_WEBVIEW2_MDNS &&
                   RuleStore::MatchesRule(rule, flow.ToQuery()),
                   "WebView2 mDNS depended on direction, endpoint, interface or flags");
         }
@@ -1746,7 +1670,7 @@ void TestFeedbackOfficeAndWebViewPresets() {
     const auto rejectsMdns = [&](const AskRequest& other) {
         const auto offered = RulePresets::Suggest(other);
         Check(std::none_of(offered.begin(), offered.end(), [](const auto& choice) {
-                  return choice.titleId == IDS_PRESET_WEBVIEW2_MDNS;
+                  return choice.id == IDS_PRESET_WEBVIEW2_MDNS;
               }) && !RuleStore::MatchesRule(rule, other.ToQuery()),
               "WebView2 mDNS accepted an unrelated connection");
     };
@@ -1784,7 +1708,7 @@ void TestFeedbackOfficeAndWebViewPresets() {
     size_t count = 0;
     const UiLangInfo* languages = UiLangs(count);
     for (size_t i = 0; i < count; ++i) {
-        SetUiLang(languages[i].lang);
+        SelectPresetLanguage(languages[i].lang);
         const auto localized = RulePresets::Suggest(request);
         const auto& translated = ChoiceOf(localized, IDS_PRESET_WEBVIEW2_MDNS);
         const std::wstring title = LoadStringRes(IDS_PRESET_WEBVIEW2_MDNS);
@@ -1797,12 +1721,12 @@ void TestFeedbackOfficeAndWebViewPresets() {
               store.Count() == 4 && store.version() == version,
               "localized WebView2 mDNS preset was lost or duplicated");
     }
-    SetUiLang(previous);
+    SelectPresetLanguage(previous);
 }
 
 void TestITunesPreset() {
     const UiLang previous = CurrentUiLang();
-    SetUiLang(UiLang::English);
+    SelectPresetLanguage(UiLang::English);
     const std::wstring path = L"C:\\Program Files\\iTunes\\iTunes.exe";
     AskRequest request = Request(path, Proto::Tcp, 47001, L"127.0.0.1");
     request.key.local = Ip(L"127.0.0.1");
@@ -1875,7 +1799,7 @@ void TestITunesPreset() {
             flow.key.lport = 60000;
             const auto offered = RulePresets::Suggest(flow);
             RuleAction action = RuleAction::Block;
-            Check(offered.size() == 1 && offered.front().titleId == IDS_PRESET_ITUNES &&
+            Check(offered.size() == 1 && offered.front().id == IDS_PRESET_ITUNES &&
                   RuleStore::MatchesRule(web, flow.ToQuery()) &&
                   store.MatchVerdict(flow.ToQuery(), action) && action == RuleAction::Allow,
                   "iTunes web rule lost a port or existing direction handling");
@@ -1885,7 +1809,7 @@ void TestITunesPreset() {
         flow.key.lport = 5353;
         const auto offered = RulePresets::Suggest(flow);
         RuleAction action = RuleAction::Block;
-        Check(offered.size() == 1 && offered.front().titleId == IDS_PRESET_ITUNES &&
+        Check(offered.size() == 1 && offered.front().id == IDS_PRESET_ITUNES &&
               RuleStore::MatchesRule(mdns, flow.ToQuery()) &&
               store.MatchVerdict(flow.ToQuery(), action) && action == RuleAction::Allow,
               "iTunes mDNS rule missed matching traffic");
@@ -1914,7 +1838,7 @@ void TestITunesPreset() {
     size_t count = 0;
     const UiLangInfo* languages = UiLangs(count);
     for (size_t i = 0; i < count; ++i) {
-        SetUiLang(languages[i].lang);
+        SelectPresetLanguage(languages[i].lang);
         const auto localized = RulePresets::Suggest(request);
         const auto& translated = ChoiceOf(localized, IDS_PRESET_ITUNES);
         Check(translated.title == L"iTunes.exe: 127.0.0.1 / HTTPS / HTTP / mDNS" &&
@@ -1923,13 +1847,13 @@ void TestITunesPreset() {
               store.Count() == 4 && store.version() == version,
               "localized iTunes preset was lost or duplicated");
     }
-    SetUiLang(previous);
+    SelectPresetLanguage(previous);
 }
 
 void TestNewStorePresets() {
     struct Profile {
         const wchar_t* path;
-        UINT titleId;
+        std::wstring_view titleId;
         size_t count;
         std::vector<uint16_t> ports;
         bool tcpLoopback;
@@ -1947,7 +1871,7 @@ void TestNewStorePresets() {
             IDS_PRESET_APPLE_MUSIC, 2, {443, 80}, false, true, false}
     };
     const UiLang previous = CurrentUiLang();
-    SetUiLang(UiLang::English);
+    SelectPresetLanguage(UiLang::English);
     for (const Profile& profile : profiles) {
         AskRequest request = Request(profile.path, Proto::Tcp, 443, L"203.0.113.30");
         request.key.local = Ip(L"192.0.2.10");
@@ -2071,7 +1995,7 @@ void TestNewStorePresets() {
         size_t count = 0;
         const UiLangInfo* languages = UiLangs(count);
         for (size_t i = 0; i < count; ++i) {
-            SetUiLang(languages[i].lang);
+            SelectPresetLanguage(languages[i].lang);
             const auto localized = RulePresets::Suggest(request);
             const auto& translated = ChoiceOf(localized, profile.titleId);
             Check(translated.title == LoadStringRes(profile.titleId) && translated.rules.size() == profile.count &&
@@ -2079,14 +2003,14 @@ void TestNewStorePresets() {
                   store.Count() == profile.count && store.version() == version,
                   "localized Store preset lost its title or duplicated rules");
         }
-        SetUiLang(UiLang::English);
+        SelectPresetLanguage(UiLang::English);
     }
-    SetUiLang(previous);
+    SelectPresetLanguage(previous);
 }
 
 void TestTaskHostHttpPreset() {
     const UiLang previous = CurrentUiLang();
-    SetUiLang(UiLang::English);
+    SelectPresetLanguage(UiLang::English);
     AskRequest request = Request(SystemDirFile(L"taskhostw.exe"), Proto::Tcp, 80, L"165.204.91.91");
     request.key.local = Ip(L"192.168.0.116");
     request.key.lport = 4867;
@@ -2110,7 +2034,7 @@ void TestTaskHostHttpPreset() {
     AskRequest https = request;
     https.key.rport = 443;
     const auto httpsChoices = RulePresets::Suggest(https);
-    Check(httpsChoices.size() == 1 && httpsChoices.front().titleId == IDS_PRESET_TASK_HOST &&
+    Check(httpsChoices.size() == 1 && httpsChoices.front().id == IDS_PRESET_TASK_HOST &&
           !RuleStore::MatchesRule(rule, https.ToQuery()) &&
           RulePresets::Apply(store, https, httpsChoices.front().rules) == 1 && store.Count() == 2,
           "taskhostw HTTP preset changed or duplicated the existing HTTPS preset");
@@ -2142,7 +2066,7 @@ void TestTaskHostHttpPreset() {
     size_t count = 0;
     const UiLangInfo* languages = UiLangs(count);
     for (size_t i = 0; i < count; ++i) {
-        SetUiLang(languages[i].lang);
+        SelectPresetLanguage(languages[i].lang);
         const auto localized = RulePresets::Suggest(request);
         const auto& translated = ChoiceOf(localized, IDS_PRESET_TASK_HOST_HTTP);
         Check(translated.title == L"taskhostw.exe: HTTP" && translated.rules.size() == 1 &&
@@ -2150,19 +2074,19 @@ void TestTaskHostHttpPreset() {
               store.Count() == 2 && store.version() == version,
               "localized taskhostw HTTP preset was lost or duplicated");
     }
-    SetUiLang(previous);
+    SelectPresetLanguage(previous);
 }
 
 void TestVisualStudioPresets() {
     const UiLang previous = CurrentUiLang();
-    SetUiLang(UiLang::English);
+    SelectPresetLanguage(UiLang::English);
     const std::wstring path = L"C:\\Program Files\\Microsoft Visual Studio\\18\\Enterprise\\Common7\\IDE\\devenv.exe";
     AskRequest request = Request(path, Proto::Tcp, 443, L"198.51.100.25");
     request.key.lport = 52000;
     request.conditionFlags = 1;
     request.interfaceName = std::make_shared<const std::wstring>(L"Captured interface");
     const auto choices = RulePresets::Suggest(request);
-    Check(choices.size() == 2 && choices.front().titleId == IDS_PRESET_VISUAL_STUDIO_HTTPS,
+    Check(choices.size() == 2 && choices.front().id == IDS_PRESET_VISUAL_STUDIO_HTTPS,
           "Visual Studio HTTPS must offer the secure profile first");
     const auto& secure = ChoiceOf(choices, IDS_PRESET_VISUAL_STUDIO_HTTPS);
     const auto& web = ChoiceOf(choices, IDS_PRESET_VISUAL_STUDIO_WEB);
@@ -2252,7 +2176,7 @@ void TestVisualStudioPresets() {
     AskRequest changed = request;
     changed.key.rport = 80;
     const auto httpChoices = RulePresets::Suggest(changed);
-    Check(httpChoices.size() == 1 && httpChoices[0].titleId == IDS_PRESET_VISUAL_STUDIO_WEB &&
+    Check(httpChoices.size() == 1 && httpChoices[0].id == IDS_PRESET_VISUAL_STUDIO_WEB &&
           !RuleStore::MatchesRule(secure.rules[0], changed.ToQuery()),
           "Visual Studio HTTP must offer only the web preset");
     for (const auto& [proto, port] : {
@@ -2284,7 +2208,7 @@ void TestVisualStudioPresets() {
     size_t count = 0;
     const UiLangInfo* languages = UiLangs(count);
     for (size_t i = 0; i < count; ++i) {
-        SetUiLang(languages[i].lang);
+        SelectPresetLanguage(languages[i].lang);
         const auto translated = RulePresets::Suggest(request);
         const auto& localized = ChoiceOf(translated, IDS_PRESET_VISUAL_STUDIO_WEB);
         Check(localized.title == LoadStringRes(IDS_PRESET_VISUAL_STUDIO_WEB) &&
@@ -2293,7 +2217,7 @@ void TestVisualStudioPresets() {
               store.Count() == 2 && store.version() == version,
               "localized Visual Studio preset lost its title or duplicated rules");
     }
-    SetUiLang(previous);
+    SelectPresetLanguage(previous);
 }
 
 void TestIgmpPreset() {
@@ -2457,7 +2381,7 @@ void TestIgmpInboundPreset() {
           "incoming IGMP preset did not re-enable its existing rule");
 }
 
-void TestStoreAppPresets(const wchar_t* path, UINT titleId, uint16_t localPort) {
+void TestStoreAppPresets(const wchar_t* path, std::wstring_view titleId, uint16_t localPort) {
     AskRequest request = Request(path, Proto::Tcp, 80, L"23.11.40.157");
     request.key.local = Ip(L"10.221.84.6");
     request.key.lport = localPort;
@@ -2503,7 +2427,7 @@ void TestStoreAppPresets(const wchar_t* path, UINT titleId, uint16_t localPort) 
         AskRequest connection = Request(request.appPath, proto, port, remote);
         if (connection.key.remote.family == AF_INET6) connection.key.local = Ip(L"2001:db8::10");
         const auto suggested = RulePresets::Suggest(connection);
-        Check(suggested.size() == 1 && suggested.front().titleId == titleId,
+        Check(suggested.size() == 1 && suggested.front().id == titleId,
               "Store application missed a supported web or DNS connection");
         const MatchQuery query = MakeMatchQuery(connection.appPath, connection.pid, connection.key,
             connection.dir, connection.icmpType, connection.icmpCode,
@@ -2542,11 +2466,11 @@ void TestStoreAppPresets(const wchar_t* path, UINT titleId, uint16_t localPort) 
     Check(RulePresets::Apply(store, request, preset.rules) == 0 && store.version() == version,
           "repeated Store application profile changed the store");
     const UiLang previous = CurrentUiLang();
-    SetUiLang(UiLang::Russian);
+    SelectPresetLanguage(UiLang::Russian);
     const auto translated = RulePresets::Suggest(request);
     Check(RulePresets::Apply(store, request, ChoiceOf(translated, titleId).rules) == 0 &&
           store.version() == version, "Store application translation bypassed deduplication");
-    SetUiLang(previous);
+    SelectPresetLanguage(previous);
     AskRequest relocated = request;
     relocated.appPath = L"D:\\Apps\\" + request.appName;
     const auto separate = RulePresets::Suggest(relocated);
@@ -2640,11 +2564,11 @@ void TestTorrentPresets() {
     Check(RulePresets::Apply(store, request, torrent.rules) == 0 && store.version() == version,
           "repeated torrent profile changed the store");
     const UiLang previous = CurrentUiLang();
-    SetUiLang(UiLang::Russian);
+    SelectPresetLanguage(UiLang::Russian);
     const auto translated = RulePresets::Suggest(request);
     Check(RulePresets::Apply(store, request, ChoiceOf(translated, IDS_PRESET_TORRENT).rules) == 0 &&
           store.version() == version, "torrent translation bypassed deduplication");
-    SetUiLang(previous);
+    SelectPresetLanguage(previous);
     AskRequest portable = request;
     portable.appPath = L"D:\\Portable\\qbittorrent.exe";
     const auto separate = RulePresets::Suggest(portable);
@@ -2677,8 +2601,8 @@ void TestAdditionalApplicationPresets() {
 
     struct TestCase {
         AskRequest request;
-        UINT titleId;
-        UINT ruleNameId;
+        std::wstring_view titleId;
+        std::wstring_view ruleNameId;
         const wchar_t* service;
         const wchar_t* russianTitle;
         const wchar_t* englishTitle;
@@ -2732,7 +2656,7 @@ void TestAdditionalApplicationPresets() {
         const auto offered = [&](const AskRequest& connection) {
             const auto suggested = RulePresets::Suggest(connection);
             return std::any_of(suggested.begin(), suggested.end(), [&](const auto& choice) {
-                return choice.titleId == test.titleId;
+                return choice.id == test.titleId;
             });
         };
         for (auto [local, remote] : {
@@ -2790,14 +2714,14 @@ void TestAdditionalApplicationPresets() {
               "additional profile did not preserve existing application rules");
         const uint64_t version = store.version();
         const UiLang previous = CurrentUiLang();
-        SetUiLang(UiLang::Russian);
+        SelectPresetLanguage(UiLang::Russian);
         Check(LoadStringRes(test.titleId) == test.russianTitle, "additional Russian title was decoded incorrectly");
-        SetUiLang(UiLang::English);
+        SelectPresetLanguage(UiLang::English);
         Check(LoadStringRes(test.titleId) == test.englishTitle, "additional English title was decoded incorrectly");
         size_t count = 0;
         const UiLangInfo* languages = UiLangs(count);
         for (size_t i = 0; i < count; ++i) {
-            SetUiLang(languages[i].lang);
+            SelectPresetLanguage(languages[i].lang);
             const auto translated = RulePresets::Suggest(request);
             const auto& localized = ChoiceOf(translated, test.titleId);
             const std::wstring title = LoadStringRes(test.titleId);
@@ -2812,7 +2736,7 @@ void TestAdditionalApplicationPresets() {
                   store.Count() == expectedCount && store.version() == version,
                   "translated additional profile duplicated a rule");
         }
-        SetUiLang(previous);
+        SelectPresetLanguage(previous);
         if (test.service) {
             SetServices(request.pid, {L"BITS"});
             Check(!offered(request) && !matches(request), "camsvc HTTP rule leaked to another service");
@@ -2843,7 +2767,7 @@ void TestEdgeMdnsPreset() {
     request.interfaceName = std::make_shared<const std::wstring>(L"Captured Ethernet");
 
     const UiLang previous = CurrentUiLang();
-    SetUiLang(UiLang::English);
+    SelectPresetLanguage(UiLang::English);
     const auto choices = RulePresets::Suggest(request);
     Check(choices.size() == 1, "Edge mDNS connection did not get its own preset");
     const auto& preset = ChoiceOf(choices, IDS_PRESET_EDGE_MDNS);
@@ -2861,7 +2785,7 @@ void TestEdgeMdnsPreset() {
     const auto offered = [&](const AskRequest& connection) {
         const auto suggested = RulePresets::Suggest(connection);
         return std::any_of(suggested.begin(), suggested.end(), [](const auto& choice) {
-            return choice.titleId == IDS_PRESET_EDGE_MDNS;
+            return choice.id == IDS_PRESET_EDGE_MDNS;
         });
     };
     const auto matches = [&](const AskRequest& connection) {
@@ -2913,7 +2837,7 @@ void TestEdgeMdnsPreset() {
     size_t count = 0;
     const UiLangInfo* languages = UiLangs(count);
     for (size_t i = 0; i < count; ++i) {
-        SetUiLang(languages[i].lang);
+        SelectPresetLanguage(languages[i].lang);
         const auto translated = RulePresets::Suggest(request);
         const auto& localized = ChoiceOf(translated, IDS_PRESET_EDGE_MDNS);
         const std::wstring title = LoadStringRes(IDS_PRESET_EDGE_MDNS);
@@ -2926,12 +2850,12 @@ void TestEdgeMdnsPreset() {
               store.Count() == 5 && store.version() == version,
               "translated Edge mDNS preset duplicated a rule");
     }
-    SetUiLang(previous);
+    SelectPresetLanguage(previous);
 }
 
 void TestCopilotAppPreset() {
     const UiLang previous = CurrentUiLang();
-    SetUiLang(UiLang::English);
+    SelectPresetLanguage(UiLang::English);
     const std::wstring path = L"C:\\Program Files\\WindowsApps\\Microsoft.Copilot_1.2.3.0_x64__8wekyb3d8bbwe\\CopilotApp.exe";
     AskRequest request = Request(path);
     const auto choices = RulePresets::Suggest(request);
@@ -2984,7 +2908,7 @@ void TestCopilotAppPreset() {
     const auto offered = [](const AskRequest& connection) {
         const auto suggested = RulePresets::Suggest(connection);
         return std::any_of(suggested.begin(), suggested.end(), [](const auto& choice) {
-            return choice.titleId == IDS_PRESET_COPILOT_APP;
+            return choice.id == IDS_PRESET_COPILOT_APP;
         });
     };
     const auto matches = [&](size_t index, const AskRequest& connection) {
@@ -3051,14 +2975,14 @@ void TestCopilotAppPreset() {
     changed.ownerAmbiguous = true;
     Check(!offered(changed), "ambiguous owner received the Copilot preset");
 
-    const UINT names[] = {IDS_PRESET_RULE_DNS_UDP, IDS_PRESET_RULE_MDNS, IDS_PRESET_RULE_HTTPS,
+    const std::wstring_view names[] = {IDS_PRESET_RULE_DNS_UDP, IDS_PRESET_RULE_MDNS, IDS_PRESET_RULE_HTTPS,
                           IDS_PRESET_RULE_MDNS_IN_IPV4, IDS_PRESET_RULE_MDNS_IN_IPV6,
                           IDS_PRESET_RULE_QUIC};
     const uint64_t version = store.version();
     size_t count = 0;
     const UiLangInfo* languages = UiLangs(count);
     for (size_t i = 0; i < count; ++i) {
-        SetUiLang(languages[i].lang);
+        SelectPresetLanguage(languages[i].lang);
         const auto translated = RulePresets::Suggest(request);
         const auto& localized = ChoiceOf(translated, IDS_PRESET_COPILOT_APP);
         const std::wstring title = LoadStringRes(IDS_PRESET_COPILOT_APP);
@@ -3073,12 +2997,12 @@ void TestCopilotAppPreset() {
               store.Count() == 6 && store.version() == version,
               "localized Copilot preset duplicated a rule");
     }
-    SetUiLang(previous);
+    SelectPresetLanguage(previous);
 }
 
 void TestDiscordAndObsPresets() {
     const UiLang previous = CurrentUiLang();
-    SetUiLang(UiLang::English);
+    SelectPresetLanguage(UiLang::English);
     const std::wstring discordPath = L"C:\\Users\\Admin\\AppData\\Local\\Discord\\app-1.0.9267\\Discord.exe";
     AskRequest discord = Request(discordPath, Proto::Tcp, 80, L"23.11.40.157");
     const auto choices = RulePresets::Suggest(discord);
@@ -3186,7 +3110,7 @@ void TestDiscordAndObsPresets() {
     size_t count = 0;
     const UiLangInfo* languages = UiLangs(count);
     for (size_t i = 0; i < count; ++i) {
-        SetUiLang(languages[i].lang);
+        SelectPresetLanguage(languages[i].lang);
         const auto translatedDiscord = RulePresets::Suggest(discord);
         const auto& discordChoice = ChoiceOf(translatedDiscord, IDS_PRESET_DISCORD_HTTP);
         const auto translatedObs = RulePresets::Suggest(obs);
@@ -3209,12 +3133,12 @@ void TestDiscordAndObsPresets() {
               discordStore.version() == discordVersion && obsStore.version() == obsVersion,
               "localized Discord or OBS preset duplicated rules");
     }
-    SetUiLang(previous);
+    SelectPresetLanguage(previous);
 }
 
 void TestOneDriveAndYandexDiskPresets() {
     const UiLang previous = CurrentUiLang();
-    SetUiLang(UiLang::English);
+    SelectPresetLanguage(UiLang::English);
     const std::wstring oneDrivePath = L"C:\\Program Files\\Microsoft OneDrive\\OneDrive.exe";
     AskRequest oneDrive = Request(oneDrivePath, Proto::Tcp, 80, L"23.12.158.97");
     const auto oneDriveChoices = RulePresets::Suggest(oneDrive);
@@ -3324,7 +3248,7 @@ void TestOneDriveAndYandexDiskPresets() {
     size_t languageCount = 0;
     const UiLangInfo* languages = UiLangs(languageCount);
     for (size_t i = 0; i < languageCount; ++i) {
-        SetUiLang(languages[i].lang);
+        SelectPresetLanguage(languages[i].lang);
         const auto oneDriveTranslated = RulePresets::Suggest(oneDrive);
         const auto diskTranslated = RulePresets::Suggest(disk);
         const auto& oneDriveChoice = ChoiceOf(oneDriveTranslated, IDS_PRESET_ONEDRIVE_HTTP);
@@ -3334,7 +3258,7 @@ void TestOneDriveAndYandexDiskPresets() {
         Check(oneDriveChoice.title == oneDriveTitle && diskChoice.title == diskTitle &&
               oneDriveChoice.rules.size() == 1 && diskChoice.rules.size() == 2,
               "localized OneDrive or Yandex Disk title or count changed");
-        const UINT names[] = {IDS_PRESET_RULE_LOOPBACK_TCP, IDS_PRESET_RULE_HTTPS_HTTP};
+        const std::wstring_view names[] = {IDS_PRESET_RULE_LOOPBACK_TCP, IDS_PRESET_RULE_HTTPS_HTTP};
         for (size_t j = 0; j < diskChoice.rules.size(); ++j) {
             const std::wstring name = LoadStringRes(names[j]);
             Check(diskChoice.rules[j].name == LoadStringResFmt(IDS_PRESET_RULE_NAME_FMT,
@@ -3345,7 +3269,7 @@ void TestOneDriveAndYandexDiskPresets() {
               oneDriveStore.version() == oneDriveVersion && diskStore.version() == diskVersion,
               "localized OneDrive or Yandex Disk preset duplicated rules");
     }
-    SetUiLang(previous);
+    SelectPresetLanguage(previous);
 }
 
 void TestRemoteAccessPresets() {
@@ -3376,7 +3300,7 @@ void TestRemoteAccessPresets() {
         {Proto::Udp, Dir::Out, 53, 41002, L"1.1.1.1", L"192.0.2.10"},
         {Proto::Tcp, Dir::Out, 6568, 41003, L"198.51.100.22", L"192.0.2.10"}
     };
-    const UINT anyDeskNames[] = {IDS_PRESET_RULE_WEB_ANYDESK_TCP, IDS_PRESET_RULE_DNS_UDP};
+    const std::wstring_view anyDeskNames[] = {IDS_PRESET_RULE_WEB_ANYDESK_TCP, IDS_PRESET_RULE_DNS_UDP};
     const Expected rustDeskRules[] = {
         {Proto::Tcp, Dir::Out, 443, 0, nullptr, nullptr, {{80, 80}, {21115, 21116}}},
         {Proto::Udp, Dir::Out, 21116, 0, nullptr, nullptr}
@@ -3388,7 +3312,7 @@ void TestRemoteAccessPresets() {
         {Proto::Tcp, Dir::Out, 21115, 41007, L"198.51.100.23", L"192.0.2.10"},
         {Proto::Udp, Dir::Out, 21116, 41008, L"198.51.100.24", L"192.0.2.10"}
     };
-    const UINT rustDeskNames[] = {IDS_PRESET_RULE_WEB_RUSTDESK_TCP, IDS_PRESET_RULE_RUSTDESK_UDP_21116};
+    const std::wstring_view rustDeskNames[] = {IDS_PRESET_RULE_WEB_RUSTDESK_TCP, IDS_PRESET_RULE_RUSTDESK_UDP_21116};
     const Expected clientRules[] = {
         {Proto::Tcp, Dir::Out, 0, 0, L"127.0.0.1", L"127.0.0.1"},
         {Proto::Tcp, Dir::Out, 443, 0, nullptr, nullptr}
@@ -3397,7 +3321,7 @@ void TestRemoteAccessPresets() {
         {Proto::Tcp, Dir::Out, 52480, 5939, L"127.0.0.1", L"127.0.0.1"},
         {Proto::Tcp, Dir::Out, 443, 52481, L"198.51.100.20", L"192.0.2.10"}
     };
-    const UINT clientNames[] = {IDS_PRESET_RULE_LOOPBACK_TCP, IDS_PRESET_RULE_HTTPS};
+    const std::wstring_view clientNames[] = {IDS_PRESET_RULE_LOOPBACK_TCP, IDS_PRESET_RULE_HTTPS};
     const Expected serviceRules[] = {
         {Proto::Tcp, Dir::Out, 443, 0, nullptr, nullptr, {{80, 80}, {5938, 5938}}},
         {Proto::Tcp, Dir::In, 0, 0, L"127.0.0.1", L"127.0.0.1"},
@@ -3414,7 +3338,7 @@ void TestRemoteAccessPresets() {
         {Proto::Udp, Dir::Out, 5353, 5353, L"ff02::fb", L"::1"},
         {Proto::Udp, Dir::Out, 5353, 5353, L"224.0.0.251", L"192.168.219.24"}
     };
-    const UINT serviceNames[] = {IDS_PRESET_RULE_WEB_TEAMVIEWER_TCP, IDS_PRESET_RULE_LOOPBACK_TCP,
+    const std::wstring_view serviceNames[] = {IDS_PRESET_RULE_WEB_TEAMVIEWER_TCP, IDS_PRESET_RULE_LOOPBACK_TCP,
                                  IDS_PRESET_RULE_MDNS_IN_IPV4, IDS_PRESET_RULE_MDNS_OUT_IPV6,
                                  IDS_PRESET_RULE_MDNS_OUT_IPV4};
     const Expected vmwareAuthdRules[] = {
@@ -3423,7 +3347,7 @@ void TestRemoteAccessPresets() {
     const Flow vmwareAuthdFlows[] = {
         {Proto::Tcp, Dir::Out, 52693, 52694, L"127.0.0.1", L"127.0.0.1"}
     };
-    const UINT vmwareAuthdNames[] = {IDS_PRESET_RULE_LOOPBACK_TCP_IPV4};
+    const std::wstring_view vmwareAuthdNames[] = {IDS_PRESET_RULE_LOOPBACK_TCP_IPV4};
     const Expected vmwareRules[] = {
         {Proto::Tcp, Dir::Out, 0, 0, L"127.0.0.1", L"127.0.0.1"},
         {Proto::Tcp, Dir::Out, 0, 0, L"::1", L"::1"}
@@ -3432,7 +3356,7 @@ void TestRemoteAccessPresets() {
         {Proto::Tcp, Dir::Out, 52693, 52694, L"127.0.0.1", L"127.0.0.1"},
         {Proto::Tcp, Dir::Out, 52695, 52696, L"::1", L"::1"}
     };
-    const UINT vmwareNames[] = {IDS_PRESET_RULE_LOOPBACK_TCP_IPV4, IDS_PRESET_RULE_LOOPBACK_TCP_IPV6};
+    const std::wstring_view vmwareNames[] = {IDS_PRESET_RULE_LOOPBACK_TCP_IPV4, IDS_PRESET_RULE_LOOPBACK_TCP_IPV6};
     const std::wstring vmwareAuthdPath = L"C:\\Program Files\\VMware\\VMware Workstation\\vmware-authd.exe";
     const std::wstring vmwarePath = L"C:\\Program Files\\VMware\\VMware Workstation\\vmware.exe";
     const std::wstring anyDeskPath = L"C:\\Program Files\\AnyDesk\\AnyDesk.exe";
@@ -3440,7 +3364,7 @@ void TestRemoteAccessPresets() {
     const std::wstring clientPath = L"C:\\Program Files\\TeamViewer\\TeamViewer.exe";
     const std::wstring servicePath = L"C:\\Program Files\\TeamViewer\\TeamViewer_Service.exe";
     const UiLang previous = CurrentUiLang();
-    SetUiLang(UiLang::English);
+    SelectPresetLanguage(UiLang::English);
     const auto makeFlow = [](const std::wstring& path, const Flow& flow) {
         AskRequest request = Request(path, flow.proto, flow.remotePort, flow.remoteAddress);
         request.dir = flow.dir;
@@ -3448,15 +3372,15 @@ void TestRemoteAccessPresets() {
         request.key.lport = flow.localPort;
         return request;
     };
-    const auto offered = [](const AskRequest& request, UINT id) {
+    const auto offered = [](const AskRequest& request, std::wstring_view id) {
         const auto choices = RulePresets::Suggest(request);
         return std::any_of(choices.begin(), choices.end(), [id](const auto& choice) {
-            return choice.titleId == id;
+            return choice.id == id;
         });
     };
-    const auto verify = [&](const std::wstring& path, UINT id, const wchar_t* service,
+    const auto verify = [&](const std::wstring& path, std::wstring_view id, const wchar_t* service,
                             std::span<const Expected> expected, std::span<const Flow> flows,
-                            std::span<const UINT> names) {
+                            std::span<const std::wstring_view> names) {
         Check(!flows.empty() && expected.size() == names.size(), "invalid remote-access test");
         AskRequest request = makeFlow(path, flows.front());
         if (service) SetServices(request.pid, {service});
@@ -3546,7 +3470,7 @@ void TestRemoteAccessPresets() {
         size_t count = 0;
         const UiLangInfo* languages = UiLangs(count);
         for (size_t i = 0; i < count; ++i) {
-            SetUiLang(languages[i].lang);
+            SelectPresetLanguage(languages[i].lang);
             const auto localizedChoices = RulePresets::Suggest(request);
             const auto& localized = ChoiceOf(localizedChoices, id);
             const std::wstring title = LoadStringRes(id);
@@ -3564,7 +3488,7 @@ void TestRemoteAccessPresets() {
                   store.Count() == expected.size(), "localized remote-access preset duplicated rules");
         }
         SetServices(request.pid, {});
-        SetUiLang(UiLang::English);
+        SelectPresetLanguage(UiLang::English);
     };
     verify(anyDeskPath, IDS_PRESET_ANYDESK, nullptr, anyDeskRules, anyDeskFlows, anyDeskNames);
     verify(rustDeskPath, IDS_PRESET_RUSTDESK, nullptr, rustDeskRules, rustDeskFlows, rustDeskNames);
@@ -3681,7 +3605,7 @@ void TestRemoteAccessPresets() {
         const bool authd = i == 0;
         AskRequest loop = authd ? makeFlow(vmwareAuthdPath, vmwareAuthdFlows[0])
                                 : makeFlow(vmwarePath, vmwareFlows[i - 1]);
-        const UINT titleId = authd ? IDS_PRESET_VMWARE_AUTHD : IDS_PRESET_VMWARE;
+        std::wstring_view titleId = authd ? IDS_PRESET_VMWARE_AUTHD : IDS_PRESET_VMWARE;
         SetServices(loop.pid, authd ? std::initializer_list<const wchar_t*>{L"VMAuthdService"}
                                     : std::initializer_list<const wchar_t*>{});
         loop.conditionFlags = 1;
@@ -3721,13 +3645,13 @@ void TestRemoteAccessPresets() {
               "VMware preset accepted the other executable");
     }
     SetServices(service.pid, {});
-    SetUiLang(previous);
+    SelectPresetLanguage(previous);
 }
 
-void TestWebview2SinglePortPreset(UINT titleId, UINT nameId, Proto proto, uint16_t port,
+void TestWebview2SinglePortPreset(std::wstring_view titleId, std::wstring_view nameId, Proto proto, uint16_t port,
                                 const wchar_t* expectedTitle) {
     const UiLang previous = CurrentUiLang();
-    SetUiLang(UiLang::English);
+    SelectPresetLanguage(UiLang::English);
     const std::wstring path = L"C:\\Program Files (x86)\\Microsoft\\EdgeWebView\\Application\\157.0.4341.60\\msedgewebview2.exe";
     AskRequest request = Request(path, proto, port, L"31.13.72.52");
     request.key.local = Ip(L"192.168.219.24");
@@ -3738,7 +3662,7 @@ void TestWebview2SinglePortPreset(UINT titleId, UINT nameId, Proto proto, uint16
     const auto offered = [titleId](const AskRequest& flow) {
         const auto choices = RulePresets::Suggest(flow);
         return std::any_of(choices.begin(), choices.end(), [titleId](const auto& choice) {
-            return choice.titleId == titleId;
+            return choice.id == titleId;
         });
     };
     const auto choices = RulePresets::Suggest(request);
@@ -3807,7 +3731,7 @@ void TestWebview2SinglePortPreset(UINT titleId, UINT nameId, Proto proto, uint16
     size_t languageCount = 0;
     const UiLangInfo* languages = UiLangs(languageCount);
     for (size_t i = 0; i < languageCount; ++i) {
-        SetUiLang(languages[i].lang);
+        SelectPresetLanguage(languages[i].lang);
         const auto localized = RulePresets::Suggest(request);
         const auto& translated = ChoiceOf(localized, titleId);
         const std::wstring title = LoadStringRes(titleId);
@@ -3818,7 +3742,7 @@ void TestWebview2SinglePortPreset(UINT titleId, UINT nameId, Proto proto, uint16
               store.Count() == 4 && store.version() == version,
               "localized WebView2 single-port preset was lost or duplicated");
     }
-    SetUiLang(previous);
+    SelectPresetLanguage(previous);
 }
 
 void TestCapturedConnectionPresets() {
@@ -3829,7 +3753,7 @@ void TestCapturedConnectionPresets() {
                                 Proto::Tcp, 5222, L"msedgewebview2.exe: XMPP (TCP 5222)");
     struct Profile {
         std::wstring path;
-        UINT titleId;
+        std::wstring_view titleId;
         const wchar_t* service;
         size_t count;
         bool combinedWeb;
@@ -3929,7 +3853,7 @@ void TestCapturedConnectionPresets() {
         {svchost, IDS_PRESET_DIAGTRACK_BLOCK, L"DiagTrack", 1, false, RuleAction::Block}
     };
     const UiLang previous = CurrentUiLang();
-    SetUiLang(UiLang::English);
+    SelectPresetLanguage(UiLang::English);
     for (const Profile& profile : profiles) {
         const bool loopback = profile.titleId == IDS_PRESET_INTEL_IPF ||
                               profile.titleId == IDS_PRESET_WUDF_HOST;
@@ -3958,7 +3882,7 @@ void TestCapturedConnectionPresets() {
         const auto offered = [&](const AskRequest& connection) {
             const auto choices = RulePresets::Suggest(connection);
             return std::any_of(choices.begin(), choices.end(), [&](const auto& choice) {
-                return choice.titleId == profile.titleId;
+                return choice.id == profile.titleId;
             });
         };
         const auto choices = RulePresets::Suggest(request);
@@ -4205,7 +4129,7 @@ void TestCapturedConnectionPresets() {
         size_t languageCount = 0;
         const UiLangInfo* languages = UiLangs(languageCount);
         for (size_t i = 0; i < languageCount; ++i) {
-            SetUiLang(languages[i].lang);
+            SelectPresetLanguage(languages[i].lang);
             const auto translated = RulePresets::Suggest(request);
             const auto& localized = ChoiceOf(translated, profile.titleId);
             const std::wstring title = LoadStringRes(profile.titleId);
@@ -4231,7 +4155,7 @@ void TestCapturedConnectionPresets() {
                   store.Count() == profile.count && store.version() == version,
                   "localized captured preset lost its title or duplicated a rule");
             for (size_t j = 0; j < profile.count; ++j) {
-                const UINT nameId = loopback ? IDS_PRESET_RULE_LOOPBACK_TCP :
+                std::wstring_view nameId = loopback ? IDS_PRESET_RULE_LOOPBACK_TCP :
                     webview && j == 1 ? IDS_PRESET_RULE_QUIC :
                     webview && j == 2 ? IDS_PRESET_RULE_DNS_UDP :
                     profile.combinedWeb ? IDS_PRESET_RULE_HTTPS_HTTP :
@@ -4243,7 +4167,7 @@ void TestCapturedConnectionPresets() {
                 Check(localized.rules[j].name == expected, "captured preset lost a localized rule name");
             }
         }
-        SetUiLang(UiLang::English);
+        SelectPresetLanguage(UiLang::English);
         if (profile.service) {
             SetServices(request.pid, {L"AnotherService"});
             Check(!offered(request) && !matches(request), "captured rule leaked to another service");
@@ -4304,7 +4228,7 @@ void TestCapturedConnectionPresets() {
     RuleAction verdict = RuleAction::Allow;
     Check(!intelStore.MatchVerdict(intel.ToQuery(), verdict), "Intel IPF allowed another service");
     SetServices(intel.pid, {});
-    SetUiLang(UiLang::Russian);
+    SelectPresetLanguage(UiLang::Russian);
     Check(LoadStringRes(IDS_PRESET_DEFENDER_CORE) == L"Microsoft Defender Core: HTTPS / HTTP" &&
           LoadStringRes(IDS_PRESET_DIAGTRACK_BLOCK) == L"DiagTrack: блокировать исходящий HTTPS" &&
           LoadStringRes(IDS_PRESET_EDGE_UPDATE) == L"Обновление Microsoft Edge: HTTPS" &&
@@ -4313,7 +4237,7 @@ void TestCapturedConnectionPresets() {
           LoadStringRes(IDS_PRESET_PUSH_SERVICE) == L"Push-уведомления Windows: HTTPS" &&
           LoadStringRes(IDS_PRESET_WUDF_HOST) == L"WUDFHost: Локальные соединения (loopback), TCP",
           "captured preset Russian titles do not match the compiled translations");
-    SetUiLang(UiLang::English);
+    SelectPresetLanguage(UiLang::English);
     Check(LoadStringRes(IDS_PRESET_DEFENDER_CORE) == L"Microsoft Defender Core: HTTPS / HTTP" &&
           LoadStringRes(IDS_PRESET_DIAGTRACK_BLOCK) == L"DiagTrack: block outbound HTTPS" &&
           LoadStringRes(IDS_PRESET_PUSH_SERVICE) == L"Windows push notifications: HTTPS" &&
@@ -4352,7 +4276,7 @@ void TestCapturedConnectionPresets() {
           LoadStringRes(IDS_PRESET_SHARED_ACCESS_DHCP) == L"SharedAccess: DHCPv4" &&
           LoadStringRes(IDS_PRESET_SSDP_LOOPBACK) == L"SSDPSRV: Local connections (loopback), UDP",
           "captured preset English titles do not match the compiled translations");
-    SetUiLang(previous);
+    SelectPresetLanguage(previous);
 }
 
 void TestDnscacheMdnsPreset() {
@@ -4367,7 +4291,7 @@ void TestDnscacheMdnsPreset() {
     SetServices(request.pid, {L"Dnscache"});
 
     const UiLang previous = CurrentUiLang();
-    SetUiLang(UiLang::English);
+    SelectPresetLanguage(UiLang::English);
     const auto choices = RulePresets::Suggest(request);
     const auto& preset = ChoiceOf(choices, IDS_PRESET_DNSCACHE_MDNS);
     Check(preset.rules.size() == 1, "Dnscache mDNS preset included unrelated rules");
@@ -4386,7 +4310,7 @@ void TestDnscacheMdnsPreset() {
     const auto offered = [&](const AskRequest& connection) {
         const auto suggested = RulePresets::Suggest(connection);
         return std::any_of(suggested.begin(), suggested.end(), [](const auto& choice) {
-            return choice.titleId == IDS_PRESET_DNSCACHE_MDNS;
+            return choice.id == IDS_PRESET_DNSCACHE_MDNS;
         });
     };
     const auto matches = [&](const AskRequest& connection) {
@@ -4434,7 +4358,7 @@ void TestDnscacheMdnsPreset() {
     size_t count = 0;
     const UiLangInfo* languages = UiLangs(count);
     for (size_t i = 0; i < count; ++i) {
-        SetUiLang(languages[i].lang);
+        SelectPresetLanguage(languages[i].lang);
         const auto translated = RulePresets::Suggest(request);
         const auto& localized = ChoiceOf(translated, IDS_PRESET_DNSCACHE_MDNS);
         const std::wstring title = LoadStringRes(IDS_PRESET_DNSCACHE_MDNS);
@@ -4448,7 +4372,7 @@ void TestDnscacheMdnsPreset() {
               store.Count() == 6 && store.version() == version,
               "translated Dnscache mDNS preset duplicated a rule");
     }
-    SetUiLang(UiLang::English);
+    SelectPresetLanguage(UiLang::English);
     SetServices(request.pid, {L"AnotherService"});
     Check(!offered(request) && !matches(request), "Dnscache mDNS leaked to another service");
     SetServices(request.pid, {L"Dnscache", L"AnotherService"});
@@ -4469,13 +4393,13 @@ void TestDnscacheMdnsPreset() {
     Check(!offered(changed) && serviceReads == reads,
           "Dnscache mDNS queried SCM with a mismatched process handle");
     SetServices(request.pid, {});
-    SetUiLang(previous);
+    SelectPresetLanguage(previous);
 }
 
 void TestCapturedServicePresets() {
     enum class Kind { Dhcp, Dns, Loopback };
     struct Profile {
-        UINT titleId;
+        std::wstring_view titleId;
         const wchar_t* service;
         Kind kind;
     };
@@ -4485,7 +4409,7 @@ void TestCapturedServicePresets() {
         {IDS_PRESET_SSDP_LOOPBACK, L"SSDPSRV", Kind::Loopback}
     };
     const UiLang previous = CurrentUiLang();
-    SetUiLang(UiLang::English);
+    SelectPresetLanguage(UiLang::English);
     for (const Profile& profile : profiles) {
         const bool dhcp = profile.kind == Kind::Dhcp;
         const bool dns = profile.kind == Kind::Dns;
@@ -4502,7 +4426,7 @@ void TestCapturedServicePresets() {
         const auto offered = [&](const AskRequest& connection) {
             const auto choices = RulePresets::Suggest(connection);
             return std::any_of(choices.begin(), choices.end(), [&](const auto& choice) {
-                return choice.titleId == profile.titleId;
+                return choice.id == profile.titleId;
             });
         };
         const auto choices = RulePresets::Suggest(request);
@@ -4632,7 +4556,7 @@ void TestCapturedServicePresets() {
         size_t count = 0;
         const UiLangInfo* languages = UiLangs(count);
         for (size_t i = 0; i < count; ++i) {
-            SetUiLang(languages[i].lang);
+            SelectPresetLanguage(languages[i].lang);
             const auto translated = RulePresets::Suggest(request);
             const auto& localized = ChoiceOf(translated, profile.titleId);
             const std::wstring title = LoadStringRes(profile.titleId);
@@ -4643,14 +4567,14 @@ void TestCapturedServicePresets() {
                   RulePresets::Apply(store, request, localized.rules) == 0 && store.version() == version,
                   "localized service preset lost its title or duplicated rules");
             for (size_t j = 0; j < localized.rules.size(); ++j) {
-                const UINT nameId = dhcp ? (j ? IDS_PRESET_RULE_DHCP4_IN : IDS_PRESET_RULE_DHCP4)
+                std::wstring_view nameId = dhcp ? (j ? IDS_PRESET_RULE_DHCP4_IN : IDS_PRESET_RULE_DHCP4)
                                          : dns ? IDS_PRESET_RULE_DNS_SERVER_UDP : IDS_PRESET_RULE_LOOPBACK_UDP;
                 const std::wstring name = LoadStringRes(nameId);
                 Check(localized.rules[j].name == LoadStringResFmt(IDS_PRESET_SERVICE_RULE_NAME_FMT,
                       title.c_str(), profile.service, name.c_str()), "service preset lost a localized rule name");
             }
         }
-        SetUiLang(UiLang::English);
+        SelectPresetLanguage(UiLang::English);
         SetServices(request.pid, {L"AnotherService"});
         Check(!offered(request) && !matches(request), "captured service preset leaked to another service");
         SetServices(request.pid, {profile.service, L"AnotherService"});
@@ -4674,12 +4598,12 @@ void TestCapturedServicePresets() {
               "captured service preset queried SCM with a mismatched process handle");
         SetServices(request.pid, {});
     }
-    SetUiLang(previous);
+    SelectPresetLanguage(previous);
 }
 
 void TestGeolocationPreset() {
     const UiLang previous = CurrentUiLang();
-    SetUiLang(UiLang::English);
+    SelectPresetLanguage(UiLang::English);
     AskRequest request = Request(SystemDirFile(L"svchost.exe"), Proto::Tcp, 443, L"4.208.231.73");
     request.key.local = Ip(L"192.168.0.196");
     request.key.lport = 1570;
@@ -4690,7 +4614,7 @@ void TestGeolocationPreset() {
     const auto offered = [](const AskRequest& connection) {
         const auto choices = RulePresets::Suggest(connection);
         return std::any_of(choices.begin(), choices.end(), [](const auto& choice) {
-            return choice.titleId == IDS_PRESET_GEOLOCATION;
+            return choice.id == IDS_PRESET_GEOLOCATION;
         });
     };
     const auto choices = RulePresets::Suggest(request);
@@ -4753,7 +4677,7 @@ void TestGeolocationPreset() {
     size_t count = 0;
     const UiLangInfo* languages = UiLangs(count);
     for (size_t i = 0; i < count; ++i) {
-        SetUiLang(languages[i].lang);
+        SelectPresetLanguage(languages[i].lang);
         const auto translated = RulePresets::Suggest(request);
         const auto& localized = ChoiceOf(translated, IDS_PRESET_GEOLOCATION);
         const std::wstring title = LoadStringRes(IDS_PRESET_GEOLOCATION);
@@ -4766,10 +4690,10 @@ void TestGeolocationPreset() {
               store.Count() == 1 && store.version() == version,
               "localized geolocation preset was lost or duplicated");
     }
-    SetUiLang(UiLang::Russian);
+    SelectPresetLanguage(UiLang::Russian);
     Check(LoadStringRes(IDS_PRESET_GEOLOCATION) == L"Геолокация: HTTPS / HTTP",
           "geolocation Russian title was decoded incorrectly");
-    SetUiLang(UiLang::English);
+    SelectPresetLanguage(UiLang::English);
     SetServices(request.pid, {L"AnotherService"});
     Check(!offered(request) && !matches(request), "geolocation preset leaked to another service");
     SetServices(request.pid, {L"lfsvc", L"AnotherService"});
@@ -4789,13 +4713,13 @@ void TestGeolocationPreset() {
     Check(!offered(other) && serviceReads == reads,
           "geolocation preset queried SCM with a mismatched process handle");
     SetServices(request.pid, {});
-    SetUiLang(previous);
+    SelectPresetLanguage(previous);
 }
 
 void TestNvidiaPresets() {
     struct Profile {
         const wchar_t* path;
-        UINT titleId;
+        std::wstring_view titleId;
         size_t count;
     };
     const Profile profiles[] = {
@@ -4861,7 +4785,7 @@ void TestNvidiaPresets() {
         size_t count = 0;
         const UiLangInfo* languages = UiLangs(count);
         for (size_t i = 0; i < count; ++i) {
-            SetUiLang(languages[i].lang);
+            SelectPresetLanguage(languages[i].lang);
             const auto translated = RulePresets::Suggest(request);
             const auto& localized = ChoiceOf(translated, profile.titleId);
             Check(localized.title == LoadStringRes(profile.titleId) &&
@@ -4870,7 +4794,7 @@ void TestNvidiaPresets() {
                   "translated NVIDIA profile duplicated existing rules");
         }
     }
-    SetUiLang(previous);
+    SelectPresetLanguage(previous);
 
     for (auto [index, ruleIndex, proto, direction] : {
         std::tuple{size_t{0}, size_t{1}, Proto::Udp, Dir::Out},
@@ -5011,7 +4935,7 @@ void TestLsassServiceGroupPreset() {
     size_t count = 0;
     const UiLangInfo* languages = UiLangs(count);
     for (size_t i = 0; i < count; ++i) {
-        SetUiLang(languages[i].lang);
+        SelectPresetLanguage(languages[i].lang);
         const auto translated = RulePresets::Suggest(request);
         const auto& localized = ChoiceOf(translated, IDS_PRESET_LSASS_HTTP);
         Check(localized.title == LoadStringRes(IDS_PRESET_LSASS_HTTP) &&
@@ -5019,7 +4943,7 @@ void TestLsassServiceGroupPreset() {
               store.Count() == 1 && store.version() == version,
               "translated LSASS profile duplicated the service group rule");
     }
-    SetUiLang(previous);
+    SelectPresetLanguage(previous);
     for (auto [first, second] : {
         std::pair{L"keyiso", L"SAMSS"}, std::pair{L"SamSs", static_cast<const wchar_t*>(nullptr)},
         std::pair{L"KeyIso", static_cast<const wchar_t*>(nullptr)}
@@ -5283,14 +5207,14 @@ void TestSteamErrorReporterPresets() {
         std::pair{UiLang::Russian, L"Steam: отправка отчётов об ошибках по HTTPS"},
         std::pair{UiLang::English, L"Steam: error reporting over HTTPS"}
     }) {
-        SetUiLang(language);
+        SelectPresetLanguage(language);
         Check(LoadStringRes(IDS_PRESET_STEAM_ERROR_REPORTER) == title,
               "Steam error reporter title was decoded incorrectly");
     }
     size_t count = 0;
     const UiLangInfo* languages = UiLangs(count);
     for (size_t i = 0; i < count; ++i) {
-        SetUiLang(languages[i].lang);
+        SelectPresetLanguage(languages[i].lang);
         const auto translated = RulePresets::Suggest(request);
         const auto& localized = ChoiceOf(translated, IDS_PRESET_STEAM_ERROR_REPORTER);
         Check(localized.title == LoadStringRes(IDS_PRESET_STEAM_ERROR_REPORTER) &&
@@ -5302,7 +5226,7 @@ void TestSteamErrorReporterPresets() {
               store.Count() == 1 && store.version() == version,
               "translated Steam error reporter profile duplicated its HTTPS rule");
     }
-    SetUiLang(previous);
+    SelectPresetLanguage(previous);
 }
 
 void TestSteamLoopbackPresets() {
@@ -5382,7 +5306,7 @@ void TestSteamLoopbackPresets() {
         size_t languageCount = 0;
         const UiLangInfo* languages = UiLangs(languageCount);
         for (size_t i = 0; i < languageCount; ++i) {
-            SetUiLang(languages[i].lang);
+            SelectPresetLanguage(languages[i].lang);
             const auto translated = RulePresets::Suggest(request);
             const auto& localized = ChoiceOf(translated, IDS_PRESET_STEAM);
             Check(localized.rules.back().name.find(LoadStringRes(IDS_PRESET_RULE_LOOPBACK_TCP)) !=
@@ -5391,7 +5315,7 @@ void TestSteamLoopbackPresets() {
                   store.Count() == ruleCount && store.version() == version,
                   "translated Steam profile lost its loopback name or duplicated rules");
         }
-        SetUiLang(previous);
+        SelectPresetLanguage(previous);
     }
 }
 
@@ -5472,7 +5396,7 @@ void TestBitsLoopbackPresets() {
     size_t languageCount = 0;
     const UiLangInfo* languages = UiLangs(languageCount);
     for (size_t i = 0; i < languageCount; ++i) {
-        SetUiLang(languages[i].lang);
+        SelectPresetLanguage(languages[i].lang);
         const auto translated = RulePresets::Suggest(request);
         const auto& localized = ChoiceOf(translated, IDS_PRESET_BITS);
         Check(localized.rules.back().name.find(LoadStringRes(IDS_PRESET_RULE_WINRM_LOOPBACK)) !=
@@ -5480,7 +5404,7 @@ void TestBitsLoopbackPresets() {
               store.Count() == 4 && store.version() == version,
               "translated BITS profile lost its WinRM name or duplicated rules");
     }
-    SetUiLang(previous);
+    SelectPresetLanguage(previous);
     SetServices(request.pid, {L"W32Time"});
     Check(!matches(request) && RulePresets::Suggest(request).empty(),
           "BITS WinRM loopback permissions leaked to another service");
@@ -5551,7 +5475,7 @@ void TestBraveUpdatePresets() {
     size_t languageCount = 0;
     const UiLangInfo* languages = UiLangs(languageCount);
     for (size_t i = 0; i < languageCount; ++i) {
-        SetUiLang(languages[i].lang);
+        SelectPresetLanguage(languages[i].lang);
         const auto translated = RulePresets::Suggest(request);
         const auto& localized = ChoiceOf(translated, IDS_PRESET_BRAVE_UPDATE);
         Check(localized.title == LoadStringResFmt(IDS_PRESET_SERVICE_TITLE_FMT,
@@ -5560,7 +5484,7 @@ void TestBraveUpdatePresets() {
               store.Count() == 1 && store.version() == version,
               "translated Brave updater profile lost its service title or duplicated rules");
     }
-    SetUiLang(previous);
+    SelectPresetLanguage(previous);
     for (const wchar_t* service : {L"bravem", L"BITS", L"AnotherService"}) {
         SetServices(request.pid, {service});
         Check(!matches(request) && RulePresets::Suggest(request).empty(),
@@ -5703,7 +5627,7 @@ void TestDnscacheDohPresets() {
     Check(RulePresets::Suggest(https).empty(), "DoH leaked into another service");
     SetServices(request.pid, {L"Dnscache", L"W32Time"});
     const auto shared = RulePresets::Suggest(https);
-    Check(shared.size() == 1 && shared.front().titleId == IDS_PRESET_SVCHOST,
+    Check(shared.size() == 1 && shared.front().id == IDS_PRESET_SVCHOST,
           "shared svchost guessed Dnscache from HTTPS traffic");
 
     RuleStore store;
@@ -5766,7 +5690,7 @@ void TestIncomingDhcpPresets() {
     Check(RulePresets::Suggest(request).empty(), "BOOTPS port guessed the DHCP service");
     SetServices(request.pid, {L"Dhcp", L"Dnscache"});
     const auto shared = RulePresets::Suggest(request);
-    Check(shared.size() == 1 && shared.front().titleId == IDS_PRESET_SVCHOST,
+    Check(shared.size() == 1 && shared.front().id == IDS_PRESET_SVCHOST,
           "shared svchost lost its general incoming DHCP profile");
 
     RuleStore store;
@@ -5781,7 +5705,7 @@ void TestIncomingDhcpPresets() {
 
 void TestDhcpClientPortsPreset(const wchar_t* service) {
     const UiLang previous = CurrentUiLang();
-    SetUiLang(UiLang::English);
+    SelectPresetLanguage(UiLang::English);
     AskRequest request = Request(SystemDirFile(L"svchost.exe"), Proto::Udp, 67,
                                  EqualNoCase(service, L"SharedAccess") ? L"172.30.32.1" : L"192.168.69.254");
     request.dir = Dir::In;
@@ -5811,7 +5735,7 @@ void TestDhcpClientPortsPreset(const wchar_t* service) {
     auto hasPreset = [](const AskRequest& candidate) {
         const auto suggested = RulePresets::Suggest(candidate);
         return std::any_of(suggested.begin(), suggested.end(), [](const auto& choice) {
-            return choice.titleId == IDS_PRESET_DHCP_CLIENT_PORTS;
+            return choice.id == IDS_PRESET_DHCP_CLIENT_PORTS;
         });
     };
     for (Dir dir : {Dir::In, Dir::Out}) {
@@ -5861,7 +5785,7 @@ void TestDhcpClientPortsPreset(const wchar_t* service) {
     Check(RulePresets::Apply(store, request, preset.rules) == 1 && store.Count() == 1,
           "DHCP client port rule was not applied");
     const uint64_t version = store.version();
-    SetUiLang(UiLang::Russian);
+    SelectPresetLanguage(UiLang::Russian);
     const auto translated = RulePresets::Suggest(request);
     Check(RulePresets::Apply(store, request,
           ChoiceOf(translated, IDS_PRESET_DHCP_CLIENT_PORTS).rules) == 0 &&
@@ -5870,10 +5794,10 @@ void TestDhcpClientPortsPreset(const wchar_t* service) {
     Check(RulePresets::Apply(store, request, otherRules) == 1 && store.Count() == 2,
           "different DHCP services were deduplicated into one rule");
     SetServices(request.pid, {});
-    SetUiLang(previous);
+    SelectPresetLanguage(previous);
 }
 
-void TestStoreServicePresets(const wchar_t* service, UINT titleId, const wchar_t* remoteAddress,
+void TestStoreServicePresets(const wchar_t* service, std::wstring_view titleId, const wchar_t* remoteAddress,
                              const wchar_t* localAddress, uint16_t localPort) {
     AskRequest request = Request(SystemDirFile(L"svchost.exe"), Proto::Tcp, 443, remoteAddress);
     request.key.local = Ip(localAddress);
@@ -5944,7 +5868,7 @@ void TestStoreServicePresets(const wchar_t* service, UINT titleId, const wchar_t
     Check(RulePresets::Suggest(request).empty(), "Store service web access leaked to another service");
     SetServices(request.pid, {service, L"BITS"});
     const auto shared = RulePresets::Suggest(request);
-    Check(shared.size() == 1 && shared.front().titleId == IDS_PRESET_SVCHOST,
+    Check(shared.size() == 1 && shared.front().id == IDS_PRESET_SVCHOST,
           "shared svchost guessed a Store service from HTTPS traffic");
     SetServices(request.pid, {service});
     request.appPath = L"C:\\Downloads\\svchost.exe";
@@ -6013,7 +5937,7 @@ void TestUserPushServicePreset() {
           "user push service rule accepted an unrelated service");
     SetServices(request.pid, {L"WpnUserService_4f11e", L"OtherService"});
     const auto shared = RulePresets::Suggest(request);
-    Check(shared.size() == 1 && shared[0].titleId == IDS_PRESET_SVCHOST &&
+    Check(shared.size() == 1 && shared[0].id == IDS_PRESET_SVCHOST &&
               !RuleStore::MatchesRule(rule, request.ToQuery()),
           "user push service rule accepted a process with an unrelated service");
     SetServices(request.pid, {});
@@ -6114,7 +6038,7 @@ void TestLanguagePackPresets() {
     UiLangs(languageCount);
     Check(std::size(translations) == languageCount, "missing language pack translation test");
     for (const auto& translation : translations) {
-        SetUiLang(translation.language);
+        SelectPresetLanguage(translation.language);
         Check(LoadStringRes(IDS_PRESET_LANGUAGE_PACKS) == translation.title,
               "language pack profile title was decoded incorrectly");
         const auto translated = RulePresets::Suggest(request);
@@ -6122,14 +6046,14 @@ void TestLanguagePackPresets() {
               store.Count() == 1 && store.version() == version,
               "language pack translation bypassed semantic deduplication");
     }
-    SetUiLang(previous);
+    SelectPresetLanguage(previous);
 
     SetServices(request.pid, {L"W32Time"});
     Check(RulePresets::Suggest(request).empty() && !matches(request),
           "language pack HTTPS permission leaked to another service");
     SetServices(request.pid, {L"LxpSvc", L"BITS"});
     const auto shared = RulePresets::Suggest(request);
-    Check(shared.size() == 1 && shared.front().titleId == IDS_PRESET_SVCHOST && !matches(request),
+    Check(shared.size() == 1 && shared.front().id == IDS_PRESET_SVCHOST && !matches(request),
           "shared svchost guessed LxpSvc from an HTTPS connection");
     SetServices(request.pid, {L"lXpSvC"});
     const auto mixedCase = RulePresets::Suggest(request);
@@ -6147,7 +6071,7 @@ void TestLanguagePackPresets() {
     unrelated.process.reset();
     const size_t reads = serviceReads;
     const auto withoutProcess = RulePresets::Suggest(unrelated);
-    Check(withoutProcess.size() == 1 && withoutProcess.front().titleId == IDS_PRESET_SVCHOST &&
+    Check(withoutProcess.size() == 1 && withoutProcess.front().id == IDS_PRESET_SVCHOST &&
           serviceReads == reads && !matches(unrelated),
           "language pack profile used a service PID without the original process handle");
 }
@@ -6170,11 +6094,11 @@ void TestDiscoveryDeliveryPresets() {
         Check(RulePresets::Apply(store, request, preset.rules) == 0 && store.version() == version,
               "repeated discovery/delivery profile duplicated rules");
         const UiLang previous = CurrentUiLang();
-        SetUiLang(UiLang::Russian);
+        SelectPresetLanguage(UiLang::Russian);
         const auto translated = RulePresets::Suggest(request);
-        Check(RulePresets::Apply(store, request, ChoiceOf(translated, preset.titleId).rules) == 0,
+        Check(RulePresets::Apply(store, request, ChoiceOf(translated, preset.id).rules) == 0,
               "discovery/delivery translation bypassed deduplication");
-        SetUiLang(previous);
+        SelectPresetLanguage(previous);
         SetServices(request.pid, {L"W32Time"});
         const MatchQuery query = MakeMatchQuery(request.appPath, request.pid, request.key,
             request.dir, request.icmpType, request.icmpCode, request.process.get());
@@ -6183,7 +6107,7 @@ void TestDiscoveryDeliveryPresets() {
         SetServices(request.pid, {service, L"BITS"});
         const auto shared = RulePresets::Suggest(request);
         Check(std::none_of(shared.begin(), shared.end(), [](const auto& choice) {
-                  return choice.titleId != IDS_PRESET_SVCHOST;
+                  return choice.id != IDS_PRESET_SVCHOST;
               }), "shared svchost guessed a discovery/delivery service");
         SetServices(request.pid, {service});
         AskRequest unrelated = request;
@@ -6193,7 +6117,7 @@ void TestDiscoveryDeliveryPresets() {
         unrelated.appPath = L"C:\\Downloads\\svchost.exe";
         Check(RulePresets::Suggest(unrelated).empty(), "fake svchost got a discovery/delivery preset");
     };
-    const auto expectConnection = [](const AskRequest& request, UINT titleId) {
+    const auto expectConnection = [](const AskRequest& request, std::wstring_view titleId) {
         const auto suggested = RulePresets::Suggest(request);
         const auto& preset = ChoiceOf(suggested, titleId);
         const MatchQuery query = MakeMatchQuery(request.appPath, request.pid, request.key,
@@ -6315,7 +6239,7 @@ void TestDiscoveryDeliveryPresets() {
 
 void TestGitHttpsLoopbackPreset() {
     const UiLang previous = CurrentUiLang();
-    SetUiLang(UiLang::English);
+    SelectPresetLanguage(UiLang::English);
     AskRequest request = Request(L"C:\\Program Files\\Git\\mingw64\\libexec\\git-core\\git-remote-https.exe",
                                  Proto::Tcp, 28906, L"127.0.0.1");
     request.key.local = Ip(L"127.0.0.1");
@@ -6325,7 +6249,7 @@ void TestGitHttpsLoopbackPreset() {
     const auto offered = [](const AskRequest& flow) {
         const auto choices = RulePresets::Suggest(flow);
         return std::any_of(choices.begin(), choices.end(), [](const auto& choice) {
-            return choice.titleId == IDS_PRESET_GIT_HTTPS_LOOPBACK;
+            return choice.id == IDS_PRESET_GIT_HTTPS_LOOPBACK;
         });
     };
     const auto choices = RulePresets::Suggest(request);
@@ -6391,7 +6315,7 @@ void TestGitHttpsLoopbackPreset() {
     size_t count = 0;
     const UiLangInfo* languages = UiLangs(count);
     for (size_t i = 0; i < count; ++i) {
-        SetUiLang(languages[i].lang);
+        SelectPresetLanguage(languages[i].lang);
         const auto localized = RulePresets::Suggest(request);
         const auto& translated = ChoiceOf(localized, IDS_PRESET_GIT_HTTPS_LOOPBACK);
         const std::wstring title = LoadStringRes(IDS_PRESET_GIT_HTTPS_LOOPBACK);
@@ -6403,13 +6327,13 @@ void TestGitHttpsLoopbackPreset() {
               store.Count() == 1 && store.version() == version,
               "localized Git HTTPS loopback preset was lost or duplicated");
     }
-    SetUiLang(previous);
+    SelectPresetLanguage(previous);
 }
 
 void TestExactTcpLoopbackPresets() {
     struct Profile {
         std::wstring path;
-        UINT titleId;
+        std::wstring_view titleId;
         bool system;
     };
     const Profile profiles[] = {
@@ -6418,7 +6342,7 @@ void TestExactTcpLoopbackPresets() {
     };
     const UiLang previous = CurrentUiLang();
     for (const Profile& profile : profiles) {
-        SetUiLang(UiLang::English);
+        SelectPresetLanguage(UiLang::English);
         AskRequest request = Request(profile.path, Proto::Tcp, 47001, L"127.0.0.1");
         request.key.local = Ip(L"127.0.0.1");
         request.key.lport = 52774;
@@ -6433,7 +6357,7 @@ void TestExactTcpLoopbackPresets() {
         const auto offered = [&](const AskRequest& flow) {
             const auto choices = RulePresets::Suggest(flow);
             return std::any_of(choices.begin(), choices.end(), [&](const auto& choice) {
-                return choice.titleId == profile.titleId;
+                return choice.id == profile.titleId;
             });
         };
         const auto choices = RulePresets::Suggest(request);
@@ -6505,7 +6429,7 @@ void TestExactTcpLoopbackPresets() {
         size_t count = 0;
         const UiLangInfo* languages = UiLangs(count);
         for (size_t i = 0; i < count; ++i) {
-            SetUiLang(languages[i].lang);
+            SelectPresetLanguage(languages[i].lang);
             const auto translated = RulePresets::Suggest(request);
             const auto& localized = ChoiceOf(translated, profile.titleId);
             const std::wstring title = LoadStringRes(profile.titleId);
@@ -6521,7 +6445,7 @@ void TestExactTcpLoopbackPresets() {
             }
         }
     }
-    SetUiLang(previous);
+    SelectPresetLanguage(previous);
 }
 
 void TestSystemLoopbackPresets() {
@@ -6602,16 +6526,16 @@ void TestSystemLoopbackPresets() {
     const uint64_t version = store.version();
     for (const wchar_t* address : {L"127.0.0.1", L"::1"}) {
         for (auto [proto, direction, remotePort, localPort, titleId] : {
-            std::tuple{Proto::Tcp, Dir::Out, uint16_t{445}, uint16_t{50948}, UINT{IDS_PRESET_SYSTEM_SMB_LOOPBACK}},
-            std::tuple{Proto::Tcp, Dir::In, uint16_t{50948}, uint16_t{445}, UINT{IDS_PRESET_SYSTEM_SMB_LOOPBACK}},
-            std::tuple{Proto::Udp, Dir::Out, uint16_t{443}, uint16_t{39374}, UINT{IDS_PRESET_SYSTEM_UDP_LOOPBACK}}
+            std::tuple{Proto::Tcp, Dir::Out, uint16_t{445}, uint16_t{50948}, std::wstring_view{IDS_PRESET_SYSTEM_SMB_LOOPBACK}},
+            std::tuple{Proto::Tcp, Dir::In, uint16_t{50948}, uint16_t{445}, std::wstring_view{IDS_PRESET_SYSTEM_SMB_LOOPBACK}},
+            std::tuple{Proto::Udp, Dir::Out, uint16_t{443}, uint16_t{39374}, std::wstring_view{IDS_PRESET_SYSTEM_UDP_LOOPBACK}}
         }) {
             AskRequest connection = smb;
             connection.dir = direction;
             connection.key = MakeFlowKey(proto, Ip(address), Ip(address), localPort, remotePort);
             const auto choices = RulePresets::Suggest(connection);
             Check(choices.size() == (proto == Proto::Tcp ? 2u : 1u) &&
-                  ChoiceOf(choices, titleId).titleId == titleId,
+                  ChoiceOf(choices, titleId).id == titleId,
                   "System loopback profile did not cover a pictured IPv4 or IPv6 connection");
             RuleAction action = RuleAction::Block;
             Check(store.MatchVerdict(connection.ToQuery(), action) && action == RuleAction::Allow,
@@ -6636,7 +6560,7 @@ void TestSystemLoopbackPresets() {
         RuleAction action = RuleAction::Block;
         const auto choices = RulePresets::Suggest(wrong);
         Check((proto == Proto::Tcp
-                  ? choices.size() == 1 && choices.front().titleId == IDS_PRESET_SYSTEM_TCP_LOOPBACK
+                  ? choices.size() == 1 && choices.front().id == IDS_PRESET_SYSTEM_TCP_LOOPBACK
                   : choices.empty()) && !store.MatchVerdict(wrong.ToQuery(), action),
               "System SMB or UDP loopback profile allowed an unrelated protocol or port");
     }
@@ -6652,7 +6576,7 @@ void TestSystemLoopbackPresets() {
     Check(RulePresets::Suggest(ambiguous).empty(), "ambiguous owner received a System profile");
     const UiLang previous = CurrentUiLang();
     for (UiLang language : {UiLang::Russian, UiLang::English}) {
-        SetUiLang(language);
+        SelectPresetLanguage(language);
         const auto translatedSmb = RulePresets::Suggest(smb);
         const auto translatedUdp = RulePresets::Suggest(udp);
         Check(RulePresets::Apply(store, smb,
@@ -6662,12 +6586,12 @@ void TestSystemLoopbackPresets() {
               store.Count() == 3 && store.version() == version,
               "translated System loopback profile duplicated rules");
     }
-    SetUiLang(previous);
+    SelectPresetLanguage(previous);
 }
 
 void TestSppExtComObjPreset() {
     const UiLang previous = CurrentUiLang();
-    SetUiLang(UiLang::English);
+    SelectPresetLanguage(UiLang::English);
     AskRequest request = Request(SystemDirFile(L"SppExtComObj.exe"), Proto::Tcp, 1688, L"10.3.0.20");
     request.dir = Dir::Out;
     request.key.local = Ip(L"192.168.0.116");
@@ -6703,7 +6627,7 @@ void TestSppExtComObjPreset() {
         flow.conditionFlags.reset();
         const auto offered = RulePresets::Suggest(flow);
         RuleAction action = RuleAction::Block;
-        Check(offered.size() == 1 && offered.front().titleId == IDS_PRESET_SPP_EXT_COM_OBJ &&
+        Check(offered.size() == 1 && offered.front().id == IDS_PRESET_SPP_EXT_COM_OBJ &&
               RuleStore::MatchesRule(rule, flow.ToQuery()) &&
               store.MatchVerdict(flow.ToQuery(), action) && action == RuleAction::Allow,
               "SppExtComObj preset pinned an endpoint or changed direction handling");
@@ -6730,7 +6654,7 @@ void TestSppExtComObjPreset() {
     size_t count = 0;
     const UiLangInfo* languages = UiLangs(count);
     for (size_t i = 0; i < count; ++i) {
-        SetUiLang(languages[i].lang);
+        SelectPresetLanguage(languages[i].lang);
         const auto localized = RulePresets::Suggest(request);
         const auto& translated = ChoiceOf(localized, IDS_PRESET_SPP_EXT_COM_OBJ);
         const std::wstring title = LoadStringRes(IDS_PRESET_SPP_EXT_COM_OBJ);
@@ -6743,7 +6667,7 @@ void TestSppExtComObjPreset() {
               store.Count() == 1 && store.version() == version,
               "localized SppExtComObj preset was lost or duplicated");
     }
-    SetUiLang(previous);
+    SelectPresetLanguage(previous);
 }
 
 void TestNetbiosBlockPresets() {
@@ -6843,7 +6767,7 @@ void TestNetbiosBlockPresets() {
     size_t count = 0;
     const UiLangInfo* languages = UiLangs(count);
     for (size_t i = 0; i < count; ++i) {
-        SetUiLang(languages[i].lang);
+        SelectPresetLanguage(languages[i].lang);
         const auto translated = RulePresets::Suggest(request);
         const auto& localized = ChoiceOf(translated, IDS_PRESET_NETBIOS_BLOCK);
         const std::wstring title = LoadStringRes(IDS_PRESET_NETBIOS_BLOCK);
@@ -6855,7 +6779,7 @@ void TestNetbiosBlockPresets() {
               RulePresets::Apply(store, request, localized.rules) == 0 && store.version() == version,
               "language change lost or duplicated the NetBIOS block rule");
     }
-    SetUiLang(previous);
+    SelectPresetLanguage(previous);
     Rule disabled = store.ForApp(request.appPath).front();
     disabled.enabled = false;
     disabled.name = L"Custom NetBIOS block";
@@ -6907,7 +6831,7 @@ void TestServiceSuggestions() {
     choices = RulePresets::Suggest(request);
     ChoiceOf(choices, IDS_PRESET_DHCP);
     ChoiceOf(choices, IDS_PRESET_DHCP_CLIENT_PORTS);
-    Check(choices.front().titleId == IDS_PRESET_DHCP_CLIENT_PORTS,
+    Check(choices.front().id == IDS_PRESET_DHCP_CLIENT_PORTS,
           "DHCP client port preset was not selected for automatic application");
     request.key = MakeFlowKey(Proto::Udp, Ip(L"fe80::10"), Ip(L"ff02::1:2"), 546, 547);
     choices = RulePresets::Suggest(request);
@@ -6918,7 +6842,7 @@ void TestServiceSuggestions() {
     request.key = MakeFlowKey(Proto::Udp, Ip(L"192.0.2.10"), Ip(L"198.51.100.20"), 41000, 123);
     SetServices(request.pid, {L"W32Time", L"Dnscache"});
     choices = RulePresets::Suggest(request);
-    Check(choices.size() == 1 && choices.front().titleId == IDS_PRESET_SVCHOST,
+    Check(choices.size() == 1 && choices.front().id == IDS_PRESET_SVCHOST,
           "shared svchost guessed a specific service");
     for (const Rule& rule : choices.front().rules)
         Check(!(rule.conds & CondService), "fallback depends on an ambiguous service list");
@@ -6956,11 +6880,11 @@ void TestDuplicatesAndPersistence() {
           "repeat preset duplicated or rewrote rules");
     Check(RulePresets::Apply(store, request, web.rules) == 1 && store.Count() == 5,
           "overlapping preset duplicated shared rules");
-    SetUiLang(UiLang::Ukrainian);
+    SelectPresetLanguage(UiLang::Ukrainian);
     const auto translated = RulePresets::Suggest(request);
     Check(RulePresets::Apply(store, request, ChoiceOf(translated, IDS_PRESET_BROWSER_WEB).rules) == 0,
           "language change bypassed deduplication");
-    SetUiLang(UiLang::English);
+    SelectPresetLanguage(UiLang::English);
 
     Rule existing = store.ForApp(request.appPath).front();
     const uint64_t id = existing.id;
@@ -7037,7 +6961,7 @@ void TestAskWindowRtl() {
     AskWindow window;
     AskRequest request = Request(L"C:\\Apps\\chrome.exe");
     for (UiLang language : {UiLang::Arabic, UiLang::English, UiLang::Persian}) {
-        SetUiLang(language);
+        SelectPresetLanguage(language);
         const bool rtl = language == UiLang::Arabic || language == UiLang::Persian;
         Check(window.Show(nullptr, GetModuleHandleW(nullptr), nullptr, request, 0),
               "RTL ask window creation failed");
@@ -7056,7 +6980,7 @@ void TestAskWindowRtl() {
         Check((allow.left > block.left) == rtl, "ask once buttons were not mirrored");
         window.Close();
     }
-    SetUiLang(previous);
+    SelectPresetLanguage(previous);
 }
 
 void TestAskWindowHeader() {
@@ -7069,7 +6993,7 @@ void TestAskWindowHeader() {
                                           DPI_AWARENESS_CONTEXT_UNAWARE}) {
         SetThreadDpiAwarenessContext(context);
         for (UiLang language : {UiLang::English, UiLang::Russian, UiLang::Arabic, UiLang::Persian}) {
-            SetUiLang(language);
+            SelectPresetLanguage(language);
             const bool rtl = language == UiLang::Arabic || language == UiLang::Persian;
             Check(window.Show(nullptr, GetModuleHandleW(nullptr), nullptr, request, 0),
                   "ask header window creation failed");
@@ -7114,7 +7038,7 @@ void TestAskWindowHeader() {
         }
     }
     SetThreadDpiAwarenessContext(previousDpi);
-    SetUiLang(previous);
+    SelectPresetLanguage(previous);
 }
 
 void TestAskWindowActions() {
@@ -7498,7 +7422,7 @@ void TestRuleEditorPidFilter() {
     Check(InitCommonControlsEx(&controls) != FALSE, "PID editor controls initialization failed");
     const UiLang original = CurrentUiLang();
     for (UiLang language : { UiLang::Russian, UiLang::English, UiLang::Arabic }) {
-        SetUiLang(language);
+        SelectPresetLanguage(language);
         for (RuleScope scope : { RuleScope::Global, RuleScope::App, RuleScope::PostApp })
         for (bool editing : { false, true })
         for (bool zero : { false, true })
@@ -7534,7 +7458,7 @@ void TestRuleEditorPidFilter() {
                   "PID selection or clipboard paste saved an incorrect scope-specific filter");
         }
     }
-    SetUiLang(original);
+    SelectPresetLanguage(original);
     Ui::ReleaseFonts();
 }
 
@@ -7638,7 +7562,7 @@ void TestRuleEditorPayload() {
     }
     const std::vector<uint8_t> binary{0x00, 0x80, 0xff, 0x01};
     for (UiLang language : {UiLang::Arabic, UiLang::Persian, UiLang::English}) {
-        SetUiLang(language);
+        SelectPresetLanguage(language);
         run(binary, L"AID/AQ==");
     }
     std::vector<uint8_t> large(65536, 0);
@@ -9265,7 +9189,8 @@ int main(int argc, char** argv) {
     try {
         std::wstring settingsError;
         Check(Settings::Open(L":memory:", settingsError), "cannot open isolated test settings");
-        SetUiLang(UiLang::English);
+        SelectPresetLanguage(UiLang::English);
+        Check(RulePresets::Load() == ERROR_SUCCESS, "cannot load external presets");
         if (argc == 2 && std::string(argv[1]) == "--preview-rule-dialogs") {
             PreviewRuleEditors();
             WSACleanup();
@@ -9449,7 +9374,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (argc == 2 && std::string(argv[1]) == "--new-presets-only") {
-            SetUiLang(UiLang::English);
+            SelectPresetLanguage(UiLang::English);
             TestNvidiaPresets();
             TestLsassServiceGroupPreset();
             TestSystemLoopbackPresets();

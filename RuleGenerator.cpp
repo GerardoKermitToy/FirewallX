@@ -165,7 +165,7 @@ void DiscoverServices(std::vector<ServiceCandidate>& out, const std::atomic_bool
         // Для разделяемого процесса без доступной DLL нельзя подтвердить
         // подпись самой службы по одной только подписи её хост-процесса.
         if (((config->dwServiceType & SERVICE_WIN32_SHARE_PROCESS) ||
-             EqualNoCase(FileName(image), L"svchost.exe") || hasDll) && dll.empty()) continue;
+             RulePresets::RequiresServiceDll(FileName(image), entry.name) || hasDll) && dll.empty()) continue;
         out.push_back({entry, image, dll});
     }
     CloseServiceHandle(manager);
@@ -267,94 +267,27 @@ Result Scan(const std::atomic_bool& cancel, const Progress& progress) {
     const std::wstring local = KnownFolder(FOLDERID_LocalAppData);
     const std::wstring roaming = KnownFolder(FOLDERID_RoamingAppData);
     const std::wstring programData = KnownFolder(FOLDERID_ProgramData);
-    static constexpr const wchar_t* common[] = {
-        L"Google\\Chrome\\Application\\chrome.exe", L"Microsoft\\Edge\\Application\\msedge.exe",
-        L"Mozilla Firefox\\firefox.exe", L"Mozilla Firefox\\pingsender.exe",
-        L"Mozilla Thunderbird\\thunderbird.exe", L"BraveSoftware\\Brave-Browser\\Application\\brave.exe",
-        L"Vivaldi\\Application\\vivaldi.exe", L"Opera\\*\\opera.exe", L"Opera\\opera.exe",
-        L"Opera GX\\*\\opera.exe", L"Microsoft\\EdgeWebView\\Application\\*\\msedgewebview2.exe",
-        L"Microsoft\\EdgeUpdate\\MicrosoftEdgeUpdate.exe", L"Windows Defender\\MpCmdRun.exe",
-        L"Steam\\steam.exe", L"Steam\\bin\\cef\\cef.win7x64\\steamwebhelper.exe",
-        L"Common Files\\Steam\\steamservice.exe",
-        L"Steam\\bin\\steamerrorreporter64.exe", L"obs-studio\\bin\\64bit\\obs64.exe",
-        L"TeamViewer\\TeamViewer.exe", L"TeamViewer\\TeamViewer_Service.exe",
-        L"AnyDesk\\AnyDesk.exe", L"RustDesk\\rustdesk.exe", L"qBittorrent\\qbittorrent.exe",
-        L"BitTorrent\\BitTorrent.exe", L"uTorrent\\uTorrent.exe", L"Transmission\\transmission-qt.exe",
-        L"Dropbox\\Client\\Dropbox.exe", L"Google\\Drive File Stream\\*\\GoogleDriveFS.exe",
-        L"PuTTY\\putty.exe", L"WinSCP\\WinSCP.exe", L"Microsoft OneDrive\\OneDrive.exe",
-        L"Microsoft OneDrive\\*\\OneDrive.Sync.Service.exe",
-        L"Microsoft VS Code\\Code.exe", L"Microsoft Visual Studio\\*\\*\\Common7\\IDE\\devenv.exe",
-        L"Microsoft Visual Studio *\\Common7\\IDE\\devenv.exe",
-        L"Microsoft Visual Studio\\*\\*\\Common7\\IDE\\Blend.exe",
-        L"Microsoft Visual Studio *\\Common7\\IDE\\Blend.exe",
-        L"Microsoft Visual Studio\\*\\*\\Common7\\IDE\\PerfWatson2.exe",
-        L"Microsoft Visual Studio *\\Common7\\IDE\\PerfWatson2.exe",
-        L"Microsoft Visual Studio\\Installer\\resources\\app\\ServiceHub\\Services\\Microsoft.VisualStudio.Setup.Service\\BackgroundDownload.exe",
-        L"iTunes\\iTunes.exe", L"Wireshark\\Wireshark.exe",
-        L"Git\\cmd\\git.exe", L"Git\\mingw64\\libexec\\git-core\\git-remote-https.exe",
-        L"Microsoft Office\\root\\Office16\\EXCEL.EXE", L"Microsoft Office\\root\\Office16\\OUTLOOK.EXE",
-        L"Microsoft Office\\root\\Office16\\ONENOTE.EXE", L"Microsoft Office\\root\\Office16\\MSACCESS.EXE",
-        L"Microsoft Office\\root\\Office16\\MSPUB.EXE", L"Microsoft Office\\root\\Office16\\POWERPNT.EXE",
-        L"Microsoft Office\\root\\Office16\\WINWORD.EXE",
-        L"NVIDIA Corporation\\NvContainer\\nvcontainer.exe", L"NVIDIA Corporation\\Display.NvContainer\\nvdisplay.container.exe"
-    };
-    static constexpr const wchar_t* user[] = {
-        L"Google\\Chrome\\Application\\chrome.exe", L"Microsoft\\Edge\\Application\\msedge.exe",
-        L"BraveSoftware\\Brave-Browser\\Application\\brave.exe", L"Vivaldi\\Application\\vivaldi.exe",
-        L"Programs\\Opera\\opera.exe", L"Programs\\Opera\\*\\opera.exe",
-        L"Programs\\Microsoft VS Code\\Code.exe", L"Discord\\app-*\\Discord.exe",
-        L"DiscordCanary\\app-*\\DiscordCanary.exe", L"DiscordPTB\\app-*\\DiscordPTB.exe",
-        L"Microsoft\\OneDrive\\OneDrive.exe", L"Microsoft\\OneDrive\\*\\OneDrive.Sync.Service.exe",
-        L"Zoom\\bin\\Zoom.exe", L"slack\\app-*\\slack.exe", L"Telegram Desktop\\Telegram.exe",
-        L"Programs\\Opera GX\\*\\opera.exe",
-        L"Dropbox\\Client\\Dropbox.exe", L"Google\\Drive File Stream\\*\\GoogleDriveFS.exe",
-        L"Yandex\\YandexDisk4\\YandexDisk4.exe", L"Microsoft\\EdgeUpdate\\MicrosoftEdgeUpdate.exe"
-    };
-    for (const std::wstring* root : {&programFiles, &programFilesX86})
-        if (onWindowsDrive(*root)) for (const wchar_t* pattern : common)
-            ExpandPattern(*root + L"\\" + pattern, cancel, safeDirectory, add);
-    for (const std::wstring* root : {&local, &roaming})
-        if (onWindowsDrive(*root)) for (const wchar_t* pattern : user)
-            ExpandPattern(*root + L"\\" + pattern, cancel, safeDirectory, add);
-    if (onWindowsDrive(programData))
-        ExpandPattern(programData + L"\\Microsoft\\Windows Defender\\Platform\\*\\MpCmdRun.exe",
-                      cancel, safeDirectory, add);
-
-    // Системные приложения и MSIX проверяются только в известных семействах.
-    static constexpr const wchar_t* packages[] = {
-        L"Microsoft.WindowsStore_*\\WinStore.App.exe", L"Microsoft.Windows.Photos_*\\Photos.exe",
-        L"Microsoft.WindowsFeedbackHub_*\\WinUI3App\\FeedbackHub.exe",
-        L"Microsoft.WindowsAlarms_*\\HxCalendarAppImm.exe", L"microsoft.windowscommunicationsapps_*\\HxOutlook.exe",
-        L"microsoft.windowscommunicationsapps_*\\HxCalendarAppImm.exe",
-        L"Microsoft.MicrosoftOfficeHub_*\\M365Copilot.exe", L"Microsoft.Copilot_*\\CopilotApp.exe",
-        L"Microsoft.MicrosoftSolitaireCollection_*\\Solitaire.exe", L"Microsoft.XboxApp_*\\XboxPcApp.exe",
-        L"Microsoft.GamingApp_*\\XboxPcApp.exe", L"Microsoft.GamingApp_*\\XboxPcAppFT.exe",
-        L"TelegramMessengerLLP.TelegramDesktop_*\\Telegram.exe",
-        L"Microsoft.WindowsAlarms_*\\Time.exe",
-        L"Microsoft.PowerAutomateDesktop_*\\dotnet\\PAD.Console.Host.exe",
-        L"Microsoft.DesktopAppInstaller_*\\winget.exe",
-        L"Microsoft.DesktopAppInstaller_*\\AppInstaller.exe",
-        L"5319275A.WhatsAppDesktop_*\\WhatsApp.Root.exe",
-        L"AppleInc.AppleMusicWin_*\\AMPLibraryAgent.exe", L"AppleInc.AppleMusicWin_*\\AppleMusic.exe",
-        L"Microsoft.YourPhone_*\\PhoneExperienceHost.exe", L"MicrosoftWindows.Client.WebExperience_*\\WebExperienceHostApp.exe",
-        L"Microsoft.MicrosoftStickyNotes_*\\Microsoft.Notes.exe", L"Microsoft.Todos_*\\Todo.exe",
-        L"Microsoft.BingNews_*\\Microsoft.Msn.News.exe", L"Microsoft.BingWeather_*\\Microsoft.Msn.Weather.exe",
-        L"Clipchamp.Clipchamp_*\\Clipchamp.exe", L"Microsoft.XboxGamingOverlay_*\\GameBar.exe",
-        L"A025C540.Yandex.Music_*\\Y.Music.exe"
-    };
-    if (onWindowsDrive(programFiles)) for (const wchar_t* pattern : packages)
-        ExpandPattern(programFiles + L"\\WindowsApps\\" + pattern, cancel, safeDirectory, add);
-    static constexpr const wchar_t* systemApps[] = {
-        L"Microsoft.Windows.StartMenuExperienceHost_*\\StartMenuExperienceHost.exe",
-        L"Microsoft.Windows.Search_*\\SearchHost.exe", L"MicrosoftWindows.Client.CBS_*\\SearchHost.exe",
-        L"MicrosoftWindows.Client.CBS_*\\SoftLandingTask\\SoftLandingTask.exe",
-        L"Microsoft.Windows.AppResolverUX_*\\AppHostRegistrationVerifier.exe"
-    };
-    if (!windows.empty()) for (const wchar_t* pattern : systemApps)
-        ExpandPattern(windows + L"\\SystemApps\\" + pattern, cancel, safeDirectory, add);
-    if (!windows.empty()) {
-        ExpandPattern(windows + L"\\ImmersiveControlPanel\\SystemSettings.exe", cancel, safeDirectory, add);
-        ExpandPattern(windows + L"\\UUS\\amd64\\MoUsoCoreWorker.exe", cancel, safeDirectory, add);
+    for (const auto& location : RulePresets::SearchLocations()) {
+        if (cancel.load(std::memory_order_relaxed)) break;
+        switch (location.root) {
+        case RulePresets::SearchRoot::ProgramFiles:
+            for (const std::wstring* root : {&programFiles, &programFilesX86})
+                if (onWindowsDrive(*root))
+                    ExpandPattern(*root + L"\\" + location.pattern, cancel, safeDirectory, add);
+            break;
+        case RulePresets::SearchRoot::LocalAppData:
+            if (onWindowsDrive(local)) ExpandPattern(local + L"\\" + location.pattern, cancel, safeDirectory, add);
+            break;
+        case RulePresets::SearchRoot::RoamingAppData:
+            if (onWindowsDrive(roaming)) ExpandPattern(roaming + L"\\" + location.pattern, cancel, safeDirectory, add);
+            break;
+        case RulePresets::SearchRoot::ProgramData:
+            if (onWindowsDrive(programData)) ExpandPattern(programData + L"\\" + location.pattern, cancel, safeDirectory, add);
+            break;
+        case RulePresets::SearchRoot::Windows:
+            if (!windows.empty()) ExpandPattern(windows + L"\\" + location.pattern, cancel, safeDirectory, add);
+            break;
+        }
     }
 
     std::vector<ServiceCandidate> services;
@@ -426,10 +359,10 @@ Result VerifyCandidates(const std::vector<std::wstring>& paths,
         result.files.clear();
         return result;
     }
-    // IGMP с PID 0 не связан с исполняемым файлом и не требует подписи.
-    auto igmp = RulePresets::GenerateIgmp();
-    result.rules.insert(result.rules.end(), std::make_move_iterator(igmp.begin()),
-                        std::make_move_iterator(igmp.end()));
+    // Шаблоны без исполняемого файла задают возможность генерации в INI.
+    auto system = RulePresets::GenerateSystem();
+    result.rules.insert(result.rules.end(), std::make_move_iterator(system.begin()),
+                        std::make_move_iterator(system.end()));
     return result;
 }
 

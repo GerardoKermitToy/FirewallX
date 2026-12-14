@@ -200,7 +200,6 @@ add_executable(FirewallX WIN32
     RulePresets.cpp
     RuleGenerator.cpp
     RuleGenerator.h
-    RulePresetsData.h
     RulePresetsResource.h
     MacroAddr.cpp
     ServiceControl.cpp
@@ -219,6 +218,14 @@ add_executable(FirewallX WIN32
     pipe_support.cpp
     firewall.rc
 )
+
+# Внешние шаблоны копируются и при изменении только INI, без перекомпиляции EXE.
+add_custom_target(firewallx_templates ALL
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+        "${CMAKE_CURRENT_SOURCE_DIR}/templates"
+        "$<TARGET_FILE_DIR:FirewallX>/templates"
+    VERBATIM)
+add_dependencies(FirewallX firewallx_templates)
 
 # ---------------------------------------------------------------------------
 # Зависимости компиляции ресурсов.
@@ -453,7 +460,10 @@ if(FIREWALLX_BUILD_TESTS)
         set_property(TARGET auto_rules_tests PROPERTY ${property} "${value}")
     endforeach()
     target_compile_definitions(auto_rules_tests PRIVATE FIREWALLX_TEST_VERDICTS)
+    add_dependencies(auto_rules_tests firewallx_templates)
     add_test(NAME auto_rules COMMAND auto_rules_tests)
+    add_test(NAME external_templates COMMAND auto_rules_tests --templates-only)
+    set_tests_properties(external_templates PROPERTIES TIMEOUT 60 LABELS "no-driver")
     set_tests_properties(auto_rules PROPERTIES TIMEOUT 60 RESOURCE_LOCK firewallx_ui)
     add_test(NAME service_control_pending COMMAND auto_rules_tests --service-control-only)
     set_tests_properties(service_control_pending PROPERTIES TIMEOUT 30 LABELS "no-driver" RESOURCE_LOCK firewallx_ui)
@@ -704,6 +714,7 @@ if(FIREWALLX_BUILD_TESTS)
         pipe_support.cpp
         rules_matching_tests.rc
     )
+    add_dependencies(ask_actions_tests firewallx_templates)
     target_include_directories(ask_actions_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_compile_definitions(ask_actions_tests PRIVATE
         UNICODE _UNICODE
@@ -751,7 +762,9 @@ if(FIREWALLX_BUILD_TESTS)
     add_test(NAME ask_actions_layout COMMAND ask_actions_tests --rule-layout-only)
     add_test(NAME ask_actions_inheritance_editor COMMAND ask_actions_tests --inheritance-editor-only)
     add_test(NAME ask_actions_pid_editor COMMAND ask_actions_tests --rule-pid-only)
-    set_tests_properties(ask_actions ask_actions_inheritance_editor ask_actions_pid_editor
+    # Смена языка перечитывает все INI; матрица шаблонов проверяет каждый из 34 языков.
+    set_tests_properties(ask_actions PROPERTIES TIMEOUT 600 RESOURCE_LOCK firewallx_ui)
+    set_tests_properties(ask_actions_inheritance_editor ask_actions_pid_editor
         PROPERTIES TIMEOUT 90 RESOURCE_LOCK firewallx_ui)
     set_tests_properties(ask_actions_layout PROPERTIES TIMEOUT 120 RESOURCE_LOCK firewallx_ui)
 

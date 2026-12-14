@@ -561,7 +561,7 @@ struct ServiceProxyHandoffProbe {
                 Check(serviceMonitoring, "handoff did not retain SCM for the restored local route");
             }
             Check(probe.service.Count() == 2, "handoff did not load the initial rules");
-            Check(RulePresets::ApplyGenerated(probe.writer, RulePresets::GenerateIgmp()) == 2,
+            Check(RulePresets::ApplyGenerated(probe.writer, RulePresets::GenerateSystem()) == 2,
                   "cannot save the late IGMP rules after handoff");
             Check(probe.service.Count() == 2, "service unexpectedly shares desktop rule memory");
         }

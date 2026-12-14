@@ -2,6 +2,7 @@
 #include "../main.cpp"
 #include "package_test_path.h"
 #include "ingest_work_probe.h"
+#include "preset_catalog_probe.h"
 
 #include <cstdlib>
 #include <iostream>
@@ -1018,7 +1019,7 @@ void GeneratedRules(const std::wstring& signedPath, const std::wstring& unsigned
     Rule manual = browser.front();
     manual.action = manual.action == RuleAction::Allow ? RuleAction::Block : RuleAction::Allow;
     const uint64_t manualId = store.Add(manual);
-    const auto igmp = RulePresets::GenerateIgmp();
+    const auto igmp = RulePresets::GenerateSystem();
     CheckAuto(igmp.size() == 2, "missing IGMP presets");
     const auto outgoing = std::find_if(igmp.begin(), igmp.end(),
         [](const Rule& rule) { return rule.dir == Dir::Out; });
@@ -1843,9 +1844,230 @@ void GenerationDialog() {
     }
 }
 
+void TestExternalPresetCatalog() {
+    TempDirectory dir;
+    const std::wstring file = dir.File(L"preset.ini");
+    const std::wstring second = dir.File(L"second.INI");
+    const auto write = [&](const std::wstring& path, const std::wstring& text, unsigned encoding = 0) {
+        std::string bytes;
+        if (encoding < 2) {
+            bytes = WideToUtf8(text);
+            if (encoding == 1) bytes.insert(0, "\xef\xbb\xbf");
+        } else {
+            bytes = encoding == 2 ? "\xff\xfe" : "\xfe\xff";
+            for (wchar_t c : text) {
+                const char low = static_cast<char>(c & 255);
+                const char high = static_cast<char>(c >> 8);
+                bytes += encoding == 2 ? low : high;
+                bytes += encoding == 2 ? high : low;
+            }
+        }
+        HANDLE output = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                     FILE_ATTRIBUTE_NORMAL, nullptr);
+        CheckAuto(output != INVALID_HANDLE_VALUE, "cannot write template fixture");
+        DWORD written = 0;
+        const bool ok = WriteFile(output, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr) &&
+                        written == bytes.size();
+        CloseHandle(output);
+        CheckAuto(ok, "incomplete template fixture write");
+    };
+    auto replace = [](std::wstring text, std::wstring_view from, std::wstring_view to) {
+        const size_t position = text.find(from);
+        CheckAuto(position != std::wstring::npos, "invalid replacement in template fixture");
+        text.replace(position, from.size(), to);
+        return text;
+    };
+    const std::wstring sample =
+        L"[Template]\nId=custom\nOrder=20\nHost=app\nExecutables=external-only.exe\n"
+        L"NameFormat=fmt\nGenerate=1\nRules=1\n"
+        L"[Discovery]\nProgramFiles=Example\\external-only.exe\n"
+        L"[Rule.1]\nName=caption\nProtocol=17\nDirection=out\nAction=block\n"
+        L"RemotePorts=12345-12346\nRemoteAddresses=198.51.100.0/24\n"
+        L"LocalAddresses=192.0.2.1\nInterface=Example interface\nConditionFlags=17\n"
+        L"[Strings.0409]\ncustom=First title\ncaption=Local rule\nfmt=%s :: %s\nunused=Unused English payload\n"
+        L"[Strings.0419]\ncustom=Первый шаблон\ncaption=Локальное правило\nfmt=%s / %s\nunused=Неиспользуемый русский текст\n";
+    const UiLang previous = CurrentUiLang();
+    CheckAuto(RulePresets::Load(dir.path) == ERROR_SUCCESS && RulePresets::Executables().empty() &&
+              RulePresets::GenerateSystem().empty(), "empty folder retained built-in presets");
+    CheckAuto(RulePresets::Load(dir.File(L"missing")) == ERROR_SUCCESS && RulePresets::Executables().empty(),
+              "missing folder retained built-in presets");
+    for (unsigned encoding = 0; encoding != 4; ++encoding) {
+        write(file, sample, encoding);
+        SetUiLang(UiLang::English);
+        std::wstring badFile;
+        CheckAuto(RulePresets::Load(dir.path, &badFile) == ERROR_SUCCESS && badFile.empty(),
+                  "template encoding could not be loaded");
+        const auto english = PresetCatalogProbe::Inspect();
+        CheckAuto(english.presets == 1 && english.rules == 1 && english.ruleReferences == 1 &&
+                  english.localizedStrings == 3 && english.uniqueLocalizedStrings == 3 &&
+                  !PresetCatalogProbe::ContainsText(L"Первый шаблон") &&
+                  !PresetCatalogProbe::ContainsText(L"Unused English payload") &&
+                  !PresetCatalogProbe::ContainsText(L"Неиспользуемый русский текст"),
+                  "unselected language or unused strings remained in the catalog");
+        const auto rules = RulePresets::Generate(L"C:\\Example\\external-only.exe", {});
+        CheckAuto(rules.size() == 1 && rules[0].name == L"First title :: Local rule" &&
+                  rules[0].action == RuleAction::Block && rules[0].proto == Proto::Udp &&
+                  rules[0].remotePorts.size() == 1 && rules[0].remotePorts[0].from == 12345 &&
+                  rules[0].remotePorts[0].to == 12346 && rules[0].remoteAddrs.size() == 1 &&
+                  rules[0].remoteAddrs[0].prefix == 24 && rules[0].localAddrs.size() == 1 &&
+                  rules[0].interfaceName == L"Example interface" && rules[0].conditionFlags == 17,
+                  "external-only rule data was changed or omitted");
+        const auto locations = RulePresets::SearchLocations();
+        CheckAuto(locations.size() == 1 && locations[0].root == RulePresets::SearchRoot::ProgramFiles &&
+                  locations[0].pattern == L"Example\\external-only.exe", "external discovery pattern was omitted");
+        SetUiLang(UiLang::Russian);
+        CheckAuto(RulePresets::Load(dir.path) == ERROR_SUCCESS && english.lifetime.expired() &&
+                  !PresetCatalogProbe::ContainsText(L"First title") &&
+                  !PresetCatalogProbe::ContainsText(L"Local rule"),
+                  "language reload retained the previous catalog or language");
+        const auto russian = PresetCatalogProbe::Inspect();
+        CheckAuto(RulePresets::Generate(L"C:\\Example\\external-only.exe", {})[0].name ==
+                  L"Первый шаблон / Локальное правило", "template translation did not follow language selection");
+        SetUiLang(UiLang::Japanese);
+        CheckAuto(RulePresets::Load(dir.path) == ERROR_SUCCESS && russian.lifetime.expired() &&
+                  !PresetCatalogProbe::ContainsText(L"Первый шаблон"),
+                  "fallback retained an unnecessary language");
+        CheckAuto(RulePresets::Generate(L"C:\\Example\\external-only.exe", {})[0].name ==
+                  L"First title :: Local rule", "template-local English fallback failed");
+    }
+    // Для каждой строки выбирается свой fallback, а не целая языковая секция.
+    SetUiLang(UiLang::Russian);
+    for (const auto missing : {L"unused_caption=Локальное правило", L"caption="}) {
+        write(file, replace(sample, L"caption=Локальное правило", missing));
+        CheckAuto(RulePresets::Load(dir.path) == ERROR_SUCCESS &&
+                  RulePresets::Generate(L"C:\\Example\\external-only.exe", {})[0].name ==
+                  L"Первый шаблон / Local rule" && !PresetCatalogProbe::ContainsText(L"First title"),
+                  "missing or empty translation did not use the per-key English fallback");
+    }
+    auto withoutEnglish = sample;
+    const size_t englishStart = withoutEnglish.find(L"[Strings.0409]");
+    withoutEnglish.erase(englishStart, withoutEnglish.find(L"[Strings.0419]") - englishStart);
+    write(file, withoutEnglish);
+    SetUiLang(UiLang::Japanese);
+    CheckAuto(RulePresets::Load(dir.path) == ERROR_SUCCESS &&
+              RulePresets::Generate(L"C:\\Example\\external-only.exe", {})[0].name ==
+              L"Первый шаблон / Локальное правило",
+              "fallback without English did not select the first available translation");
+
+    // Перечитываются и переводы, и условия шаблона; готовые копии правил не меняются.
+    write(file, sample);
+    SetUiLang(UiLang::English);
+    CheckAuto(RulePresets::Load(dir.path) == ERROR_SUCCESS, "cannot load reread fixture");
+    const auto originalRules = RulePresets::Generate(L"C:\\Example\\external-only.exe", {});
+    write(file, replace(replace(sample, L"Первый шаблон", L"Изменённый шаблон"),
+                        L"RemotePorts=12345-12346", L"RemotePorts=23456"));
+    SetUiLang(UiLang::Russian);
+    CheckAuto(RulePresets::Load(dir.path) == ERROR_SUCCESS, "cannot reread changed template");
+    const auto changedRules = RulePresets::Generate(L"C:\\Example\\external-only.exe", {});
+    CheckAuto(changedRules[0].name == L"Изменённый шаблон / Локальное правило" &&
+              changedRules[0].remotePorts[0].from == 23456 &&
+              originalRules[0].name == L"First title :: Local rule" &&
+              originalRules[0].remotePorts[0].from == 12345,
+              "language reload did not reread the template or changed an existing rule copy");
+    write(file, sample);
+    SetUiLang(UiLang::English);
+
+    // Одинаковые ключи перевода из второго файла не подменяют первый шаблон.
+    auto alternate = replace(sample, L"First title", L"Second title");
+    alternate = replace(alternate, L"Order=20", L"Order=10");
+    write(second, alternate);
+    CheckAuto(RulePresets::Load(dir.path) == ERROR_SUCCESS, "two independent templates could not be loaded");
+    SetUiLang(UiLang::English);
+    auto rules = RulePresets::Generate(L"C:\\Example\\external-only.exe", {});
+    CheckAuto(rules.size() == 2 && rules[0].name == L"Second title :: Local rule" &&
+              rules[1].name == L"First title :: Local rule", "template-local strings or ordering were lost");
+    const auto shared = PresetCatalogProbe::Inspect();
+    CheckAuto(shared.presets == 2 && shared.rules == 1 && shared.ruleReferences == 2 &&
+              shared.localizedStrings == 6 && shared.uniqueLocalizedStrings == 4 && shared.locations == 1,
+              "identical network conditions, translations or discovery paths were duplicated");
+    write(second, replace(alternate, L"Action=block", L"Action=invalid"));
+    std::wstring badFile;
+    CheckAuto(RulePresets::Load(dir.path, &badFile) == ERROR_BAD_FORMAT && badFile == second &&
+              !shared.lifetime.expired() && RulePresets::Generate(L"C:\\Example\\external-only.exe", {}).size() == 2,
+              "invalid file published a partial catalog or lost its filename");
+    CheckAuto(DeleteFileW(second.c_str()), "cannot remove invalid fixture");
+    // Читатель может закончить работу со старым снимком после замены каталога.
+    auto reader = shared.lifetime.lock();
+    CheckAuto(RulePresets::Load(dir.path) == ERROR_SUCCESS && !shared.lifetime.expired(),
+              "catalog was destroyed while a reader still owned it");
+    reader.reset();
+    CheckAuto(shared.lifetime.expired(), "old catalog survived its final reader");
+    const auto baseline = PresetCatalogProbe::Inspect();
+    for (unsigned reload = 0; reload != 8; ++reload) {
+        const auto previousCatalog = PresetCatalogProbe::Inspect();
+        CheckAuto(RulePresets::Load(dir.path) == ERROR_SUCCESS && previousCatalog.lifetime.expired(),
+                  "successful reload retained an old catalog");
+        const auto currentCatalog = PresetCatalogProbe::Inspect();
+        CheckAuto(currentCatalog.texts == baseline.texts &&
+                  currentCatalog.textCharacters == baseline.textCharacters &&
+                  currentCatalog.rules == baseline.rules && currentCatalog.locations == baseline.locations,
+                  "repeated loading accumulated template data");
+    }
+    for (const auto& invalid : {
+            replace(sample, L"Protocol=17", L"Protocol=1"),
+            replace(sample, L"198.51.100.0/24", L"198.51.100.0/99"),
+            replace(sample, L"Example\\external-only.exe", L"..\\external-only.exe"),
+            replace(sample, L"Name=caption", L"Name=missing"),
+            replace(sample, L"Generate=1", L"Generate=1\nAutoWithoutSignature=1"),
+            sample + L"[Rule.1]\nAction=allow\n"}) {
+        write(file, invalid);
+        CheckAuto(RulePresets::Load(dir.path) == ERROR_BAD_FORMAT, "malformed template was accepted");
+    }
+    // Системное автоправило управляется INI, а не номером IGMP в программе.
+    const std::wstring system =
+        L"[Template]\nId=system\nHost=postapp_pid_zero\nRules=1\nNameFormat=fmt\n"
+        L"Generate=1\nAutoWithoutSignature=1\n"
+        L"[Rule.1]\nName=caption\nProtocol=17\nDirection=out\nAction=block\nRemotePorts=40000\n"
+        L"[Strings.0409]\nsystem=External system\ncaption=UDP\nfmt=%s - %s\n";
+    write(file, system);
+    CheckAuto(RulePresets::Load(dir.path) == ERROR_SUCCESS && RulePresets::GenerateSystem().size() == 1,
+              "external system template could not be generated");
+    AskRequest request;
+    request.key.proto = Proto::Udp;
+    request.key.rport = 40000;
+    request.dir = Dir::Out;
+    CheckAuto(RulePresets::CanAutoWithoutSignature(request), "system automatic flag was ignored");
+    request.key.rport = 40001;
+    CheckAuto(RulePresets::Suggest(request).empty(), "system template ignored port restrictions");
+    CheckAuto(DeleteFileW(file.c_str()), "cannot remove system fixture");
+
+    // Каждый поставляемый INI должен загружаться в одиночку без общего файла строк.
+    WIN32_FIND_DATAW entry{};
+    HANDLE find = FindFirstFileW(ModuleDirFile(L"templates\\*.ini").c_str(), &entry);
+    CheckAuto(find != INVALID_HANDLE_VALUE, "cannot enumerate installed template fixtures");
+    size_t count = 0;
+    do {
+        if (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        const auto source = ModuleDirFile(L"templates\\") + entry.cFileName;
+        CheckAuto(CopyFileW(source.c_str(), file.c_str(), FALSE) &&
+                  RulePresets::Load(dir.path) == ERROR_SUCCESS,
+                  "shipped template depends on another INI file");
+        CheckAuto(DeleteFileW(file.c_str()), "cannot remove independent template fixture");
+        ++count;
+    } while (FindNextFileW(find, &entry));
+    FindClose(find);
+    CheckAuto(count >= 164, "shipped templates were not copied next to the test executable");
+    SetUiLang(previous);
+    CheckAuto(RulePresets::Load() == ERROR_SUCCESS, "cannot restore shipped catalog");
+    const auto shipped = PresetCatalogProbe::Inspect();
+    CheckAuto(shipped.presets == count && shipped.ruleReferences > shipped.rules &&
+              shipped.localizedStrings > shipped.uniqueLocalizedStrings,
+              "shipped catalog did not share repeated data");
+    std::cout << "External template loading tests passed: " << count << " independent INI files\n"
+              << "Catalog memory: " << shipped.rules << " unique network definitions for "
+              << shipped.ruleReferences << " rule references; " << shipped.uniqueLocalizedStrings
+              << " unique selected-language texts for " << shipped.localizedStrings
+              << " localized references; " << shipped.locations << " discovery paths\n";
+}
+
 } // анонимное пространство имён
 
 int main(int argc, char** argv) {
+    CheckAuto(RulePresets::Load() == ERROR_SUCCESS, "cannot load external presets");
+    if (argc == 2 && std::string(argv[1]) == "--templates-only") {
+        TestExternalPresetCatalog();
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--service-control-only") {
         TempDirectory dir;
         std::wstring error;
