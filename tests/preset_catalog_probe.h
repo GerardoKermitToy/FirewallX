@@ -2,10 +2,13 @@
 
 #include <cstddef>
 #include <memory>
+#include <string>
 #include <string_view>
 
 // Снимок внутреннего каталога доступен только тестам, без счётчиков в программе.
 namespace PresetCatalogProbe {
+// Изолирует проверки старта и смены языка от templates рядом с тестовым EXE.
+inline thread_local const std::wstring* defaultDirectory = nullptr;
 struct Snapshot {
     size_t presets = 0;
     size_t rules = 0;

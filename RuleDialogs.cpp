@@ -1739,6 +1739,11 @@ bool ParsePortList(const std::wstring& text, std::vector<PortItem>& out, std::ws
         if (comma == std::wstring::npos) break;
         pos = comma + 1;
     }
+    // Пустой ввод снимает условие, но список из одних разделителей — ошибка.
+    if (out.empty()) {
+        err = LoadStringRes(IDS_RDPO_ERR_BAD_PORT) + s;
+        return false;
+    }
     return true;
 }
 
@@ -1792,6 +1797,11 @@ bool ParseIcmpTypeList(const std::wstring& text, std::vector<IcmpTypeItem>& out,
         }
         if (comma == std::wstring::npos) break;
         pos = comma + 1;
+    }
+    // Непустой список не должен незаметно снимать ограничение по ICMP.
+    if (out.empty()) {
+        err = LoadStringRes(IDS_RDI_ERR_TYPE_RANGE) + s;
+        return false;
     }
     return true;
 }

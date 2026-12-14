@@ -2057,6 +2057,8 @@ void TestPortListErrorResources() {
               "некорректный порт принят при проверке ресурсов");
         Check(error == expected + L"443abc",
               "ошибка порта не содержит сообщение на выбранном языке");
+        Check(!RuleDialogs::ParsePortList(L",", parsed, error) && error == expected + L",",
+              "пустой список портов не использует локализованную ошибку");
     }
     SetUiLang(original);
 }
@@ -2092,6 +2094,7 @@ void TestPortListParsing() {
     }
 
     const std::wstring invalid[] = {
+        L",", L",,", L" , \t, \r\n, ",
         L"443abc", L"80;443", L"1e3", L"0x50", L"443.0", L"4 43",
         L"abc", L"+443", L"-1", L"0", L"65536",
         L"2147483648", L"4294967376", L"999999999999999999999999999999",
@@ -2583,6 +2586,7 @@ void TestIcmpTypeListParsing() {
     }
 
     const std::wstring invalid[] = {
+        L",", L",,", L" , \t, \r\n, ",
         L"abc", L"8junk", L"8;3", L"1e2", L"0x08", L"8.0", L"8 1",
         L"+8", L"-1", L"256", L"2147483648", L"4294967296",
         L"999999999999999999999999999999",

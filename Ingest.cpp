@@ -1437,23 +1437,34 @@ void portmaster_prepare_desktop_exit(bool serviceInstalled) {
 }
 
 void portmaster_start(HWND failureWindow, UINT failureMessage,
-                      pmkext::KextClient::LogLineCallback onLogLine) {
-    const DWORD totalsError = DriverTraffic::Open();
-    if (totalsError != ERROR_SUCCESS) {
-        g_driverStartError.store(totalsError, std::memory_order_release);
-        NotifyDriverStartFailure(failureWindow, failureMessage, totalsError);
-        return;
-    }
+                      pmkext::KextClient::LogLineCallback onLogLine,
+                      std::wstring* templateErrorFile) {
+    if (templateErrorFile) templateErrorFile->clear();
     AcquireSRWLockShared(&g_driverLock);
     const bool alreadyStarted = g_driver != nullptr;
     ReleaseSRWLockShared(&g_driverLock);
     if (alreadyStarted) return;
     // Сначала загружаем все внешние шаблоны, затем разрешаем подключение
     // к службе и запуск обоих драйверных источников.
-    const DWORD templatesError = RulePresets::Load();
+    std::wstring errorFile;
+    const DWORD templatesError = RulePresets::Load({}, &errorFile);
     if (templatesError != ERROR_SUCCESS) {
+        if (templateErrorFile) *templateErrorFile = std::move(errorFile);
         g_driverStartError.store(templatesError, std::memory_order_release);
         NotifyDriverStartFailure(failureWindow, failureMessage, templatesError);
+        return;
+    }
+#ifdef FIREWALLX_TEST_VERDICTS
+    // Тест проверяет границу запуска, не открывая хранилище и транспорт.
+    if (IngestWorkProbe::beforeTransportStart) {
+        IngestWorkProbe::beforeTransportStart();
+        return;
+    }
+#endif
+    const DWORD totalsError = DriverTraffic::Open();
+    if (totalsError != ERROR_SUCCESS) {
+        g_driverStartError.store(totalsError, std::memory_order_release);
+        NotifyDriverStartFailure(failureWindow, failureMessage, totalsError);
         return;
     }
     ResetDesktopConnections();

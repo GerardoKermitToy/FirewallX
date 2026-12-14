@@ -25,6 +25,7 @@ inline thread_local void (*afterPolicyMatch)() = nullptr;
 inline thread_local void (*afterServicePolicyLoad)() = nullptr;
 inline thread_local bool (*enableRoutePolicies)() = nullptr;
 inline thread_local void (*onConnectionsPaused)() = nullptr;
+inline thread_local void (*beforeTransportStart)() = nullptr;
 inline thread_local ULONGLONG (*serviceLoopClock)() = nullptr;
 inline thread_local DWORD (*serviceLoopWait)(DWORD, const HANDLE*, DWORD, bool&) = nullptr;
 void ServiceMaintenance(bool local);

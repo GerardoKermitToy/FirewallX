@@ -47,8 +47,11 @@ void on_connection_v6(const pmkext::ConnectionFixedV6* event_, const uint8_t* pa
 // к освобождённой памяти.
 // ---------------------------------------------------------------------------
 // Окно получает сообщение только при ошибке этой попытки запуска.
+// При ошибке шаблонов templateErrorFile заполняется до отправки сообщения;
+// при остальных результатах очищается. Указатель не сохраняется после вызова.
 void portmaster_start(HWND failureWindow = nullptr, UINT failureMessage = 0,
-                      pmkext::KextClient::LogLineCallback onLogLine = nullptr);
+                      pmkext::KextClient::LogLineCallback onLogLine = nullptr,
+                      std::wstring* templateErrorFile = nullptr);
 void portmaster_stop();
 // Барьер только для начала desktop-маршрута, не для работающих reader-ов.
 // Перед остановкой оба источника завершают начатое подключение; новые ждут

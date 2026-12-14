@@ -622,7 +622,11 @@ DWORD Load(const std::wstring& directory, std::wstring* errorFile) {
     // Повторные загрузки сериализованы, но читатели прежнего снимка не блокируются.
     std::lock_guard lock(loadMutex);
     if (errorFile) errorFile->clear();
-    const std::wstring folder = directory.empty() ? ModuleDirFile(L"templates") : directory;
+    std::wstring folder = directory.empty() ? ModuleDirFile(L"templates") : directory;
+#ifdef FIREWALLX_TEST_VERDICTS
+    if (directory.empty() && PresetCatalogProbe::defaultDirectory)
+        folder = *PresetCatalogProbe::defaultDirectory;
+#endif
     const UiLang current = CurrentUiLang();
     size_t languageCount = 0;
     const UiLangInfo* languages = UiLangs(languageCount);
@@ -638,10 +642,16 @@ DWORD Load(const std::wstring& directory, std::wstring* errorFile) {
         } while (FindNextFileW(find, &entry));
         const DWORD error = GetLastError();
         FindClose(find);
-        if (error != ERROR_NO_MORE_FILES) return error;
+        if (error != ERROR_NO_MORE_FILES) {
+            if (errorFile) *errorFile = folder;
+            return error;
+        }
     } else {
         const DWORD error = GetLastError();
-        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) return error;
+        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) {
+            if (errorFile) *errorFile = folder;
+            return error;
+        }
     }
     std::sort(files.begin(), files.end());
     auto data = std::make_shared<Data::Catalog>();

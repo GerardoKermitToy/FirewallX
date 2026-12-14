@@ -549,6 +549,7 @@ private:
     void UpdateStatus();
     void UpdateTitle(bool force = false);
     void ShowDriverInstruction();
+    void ShowTemplateLoadError(DWORD error, const std::wstring& file);
     void ResetSort();
     void SetProcessTree(bool enabled);
     void SortColumn(int col);
@@ -661,6 +662,8 @@ private:
     MenuSig menuSig_{};
     bool    menuSigValid_ = false;
     bool    driverUnavailable_ = false;
+    // Заполняется синхронно до сообщения об ошибке запуска; worker её не меняет.
+    std::wstring templateErrorFile_;
 
     // Текст частей строки состояния: SB_SETTEXT перерисовывает часть, поэтому
     // неизменившиеся не переписываем.
@@ -1235,7 +1238,10 @@ LRESULT App::WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case kMsgDriverStartFailed:
-        if (!exiting_ && pendingOperation_ == PendingOperation::None) ShowDriverInstruction();
+        if (!exiting_ && pendingOperation_ == PendingOperation::None) {
+            if (templateErrorFile_.empty()) ShowDriverInstruction();
+            else ShowTemplateLoadError(static_cast<DWORD>(wp), templateErrorFile_);
+        }
         return 0;
 
     case kMsgServiceInfoChanged:
@@ -1396,7 +1402,7 @@ LRESULT App::WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         Layout();
         Tick();
         SetTimer(h, kTimerId, kInterval, nullptr);
-        portmaster_start(h, kMsgDriverStartFailed, &DebugWindow::OnLogLine);
+        portmaster_start(h, kMsgDriverStartFailed, &DebugWindow::OnLogLine, &templateErrorFile_);
         return 0;
     }
     case WM_DROPFILES: {
@@ -1818,11 +1824,11 @@ void App::ApplyUiLang(UiLang lang) {
     if (!SetUiLang(lang)) return;        // тот же язык, менять нечего
     // Перечитываем именно шаблоны; уже созданные правила не меняются.
     // При ошибке сохраняем прежний целый каталог и прежний язык интерфейса.
-    const DWORD templatesError = RulePresets::Load();
+    std::wstring errorFile;
+    const DWORD templatesError = RulePresets::Load({}, &errorFile);
     if (templatesError != ERROR_SUCCESS) {
         SetUiLang(previous);
-        Ui::ShowMessage(hwnd_, FormatWinError(templatesError).c_str(),
-                        LoadStringRes(IDS_ERROR_TITLE).c_str(), MB_ICONERROR | MB_OK);
+        ShowTemplateLoadError(templatesError, errorFile);
         return;
     }
     UiLangSetting::Save(lang);
@@ -2132,7 +2138,7 @@ void App::DoServiceRemove() {
     std::wstring err;
     portmaster_stop();
     const bool removed = FirewallX::ServiceRemove(err);
-    portmaster_start(nullptr, 0, &DebugWindow::OnLogLine);
+    portmaster_start(hwnd_, kMsgDriverStartFailed, &DebugWindow::OnLogLine, &templateErrorFile_);
     // Остановка transport закрыла поколение и сбросила данные прежнего маршрута.
     // Обновление снимка запрашивается до показа результата операции, чтобы
     // Monitor мог перечитать активные соединения и во время модального сообщения.
@@ -2158,7 +2164,7 @@ void App::DoServiceRun(bool start) {
     const bool ok = start ? FirewallX::ServiceStart(err) : FirewallX::ServiceStop(err);
     // Даже при ошибке SCM восстанавливаем прежний маршрут: иначе одна
     // неудачная команда меню оставляет оконный процесс без мониторинга.
-    portmaster_start(nullptr, 0, &DebugWindow::OnLogLine);
+    portmaster_start(hwnd_, kMsgDriverStartFailed, &DebugWindow::OnLogLine, &templateErrorFile_);
     Tick();
     if (!ok) {
         const std::wstring head = LoadStringRes(start ? IDS_SVC_START_ERROR
@@ -3072,6 +3078,15 @@ void App::UpdateTitle(bool force) {
     if (!force && driverUnavailable_ == unavailable) [[likely]] return;
     driverUnavailable_ = unavailable;
     SetWindowTextW(hwnd_, AppInfo::WindowTitle(unavailable).c_str());
+}
+
+void App::ShowTemplateLoadError(DWORD error, const std::wstring& file) {
+    if (!WindowShown()) ShowWindow(hwnd_, IsIconic(hwnd_) ? SW_RESTORE : SW_SHOW);
+    HWND owner = Ui::ModalWindow(hwnd_);
+    if (!owner) owner = ask_.visible() ? ask_.hwnd() : hwnd_;
+    Ui::ShowMessage(owner, LoadStringResFmt(IDS_TEMPLATE_LOAD_ERROR_FMT,
+        file.c_str(), static_cast<unsigned>(error), FormatWinError(error).c_str()).c_str(),
+        LoadStringRes(IDS_ERROR_TITLE).c_str(), MB_ICONERROR | MB_OK);
 }
 
 void App::ShowDriverInstruction() {

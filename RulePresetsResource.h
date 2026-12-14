@@ -3,6 +3,7 @@
 
 /* Общие строки интерфейса; каталог шаблонов хранится в templates. */
 #define IDS_PRESET_OTHER                   2000
+#define IDS_TEMPLATE_LOAD_ERROR_FMT        2001
 
 
 

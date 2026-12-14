@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <thread>
+#include <tuple>
 
 namespace {
 DriverVerdictSession testSession;
@@ -125,7 +126,103 @@ struct TempDirectory {
     std::wstring File(const wchar_t* name) const { return path + L"\\" + name; }
 };
 
+struct TemplateErrorDialog {
+    std::wstring text, title;
+    unsigned shown = 0;
+    HHOOK hook = nullptr;
+    static inline TemplateErrorDialog* active = nullptr;
+
+    TemplateErrorDialog() {
+        active = this;
+        hook = SetWindowsHookExW(WH_CBT, Activate, nullptr, GetCurrentThreadId());
+        CheckAuto(hook != nullptr, "cannot capture template error dialog");
+    }
+    ~TemplateErrorDialog() { UnhookWindowsHookEx(hook); active = nullptr; }
+
+    static std::wstring WindowText(HWND window) {
+        std::wstring value(static_cast<size_t>(GetWindowTextLengthW(window)) + 1, L'\0');
+        value.resize(GetWindowTextW(window, value.data(), static_cast<int>(value.size())));
+        return value;
+    }
+    static BOOL CALLBACK ReadText(HWND window, LPARAM) {
+        wchar_t name[32]{};
+        GetClassNameW(window, name, static_cast<int>(std::size(name)));
+        if (_wcsicmp(name, L"Static") == 0) active->text += WindowText(window);
+        return TRUE;
+    }
+    static LRESULT CALLBACK Activate(int code, WPARAM wp, LPARAM lp) {
+        if (code == HCBT_ACTIVATE) {
+            const HWND window = reinterpret_cast<HWND>(wp);
+            wchar_t name[32]{};
+            GetClassNameW(window, name, static_cast<int>(std::size(name)));
+            if (wcscmp(name, L"#32770") == 0) {
+                ++active->shown;
+                active->title = WindowText(window);
+                EnumChildWindows(window, ReadText, 0);
+                // Закрываем сообщение событием, без опроса и участия пользователя.
+                PostMessageW(window, WM_CLOSE, 0, 0);
+            }
+        }
+        return CallNextHookEx(nullptr, code, wp, lp);
+    }
+};
+
 struct AppStorageTestAccess {
+    static void TemplateLoadFailures(const std::wstring& directory, const std::wstring& file) {
+        App app;
+        app.inst_ = GetModuleHandleW(nullptr);
+        const HWND window = CreateWindowExW(0, L"STATIC", L"Template error test", 0,
+            0, 0, 0, 0, HWND_MESSAGE, nullptr, app.inst_, nullptr);
+        CheckAuto(window != nullptr, "cannot create template failure notification window");
+        app.hwnd_ = window;
+        PresetCatalogProbe::defaultDirectory = &directory;
+        static unsigned transportStarts = 0;
+        transportStarts = 0;
+        IngestWorkProbe::beforeTransportStart = [] { ++transportStarts; };
+        const auto catalog = PresetCatalogProbe::Inspect();
+
+        portmaster_start(window, kMsgDriverStartFailed, nullptr, &app.templateErrorFile_);
+        MSG message{};
+        CheckAuto(transportStarts == 0 && !portmaster_get_driver() &&
+                  portmaster_last_error() == ERROR_BAD_FORMAT &&
+                  app.templateErrorFile_ == file &&
+                  PeekMessageW(&message, window, kMsgDriverStartFailed, kMsgDriverStartFailed, PM_REMOVE) &&
+                  message.wParam == ERROR_BAD_FORMAT && !catalog.lifetime.expired(),
+                  "template failure lost its context, replaced the catalog or reached transport startup");
+        {
+            TemplateErrorDialog dialog;
+            app.WndProc(window, message.message, message.wParam, message.lParam);
+            const auto expected = LoadStringResFmt(IDS_TEMPLATE_LOAD_ERROR_FMT, file.c_str(),
+                static_cast<unsigned>(ERROR_BAD_FORMAT), FormatWinError(ERROR_BAD_FORMAT).c_str());
+            if (dialog.shown != 1 || dialog.title != LoadStringRes(IDS_ERROR_TITLE) || dialog.text != expected)
+                std::cerr << "Template dialog count=" << dialog.shown << ", title=" << WideToUtf8(dialog.title)
+                          << "\nactual=[" << WideToUtf8(dialog.text) << "]\nexpected=[" << WideToUtf8(expected) << "]\n";
+            CheckAuto(dialog.shown == 1 && dialog.title == LoadStringRes(IDS_ERROR_TITLE) &&
+                      dialog.text == expected,
+                      "startup template error showed driver instructions or lost the INI filename");
+        }
+        const UiLang previous = CurrentUiLang();
+        {
+            TemplateErrorDialog dialog;
+            app.ApplyUiLang(previous == UiLang::English ? UiLang::Russian : UiLang::English);
+            CheckAuto(CurrentUiLang() == previous && !catalog.lifetime.expired() &&
+                      dialog.shown == 1 && dialog.title == LoadStringRes(IDS_ERROR_TITLE) &&
+                      dialog.text == LoadStringResFmt(IDS_TEMPLATE_LOAD_ERROR_FMT, file.c_str(),
+                          static_cast<unsigned>(ERROR_BAD_FORMAT), FormatWinError(ERROR_BAD_FORMAT).c_str()),
+                      "language reload changed the catalog/language or lost the failing INI filename");
+        }
+        // После исправления файла предыдущая причина не должна стать ошибкой драйвера.
+        CheckAuto(DeleteFileW(file.c_str()), "cannot remove invalid startup template");
+        portmaster_start(window, kMsgDriverStartFailed, nullptr, &app.templateErrorFile_);
+        CheckAuto(transportStarts == 1 && app.templateErrorFile_.empty() &&
+                  !PeekMessageW(&message, window, kMsgDriverStartFailed, kMsgDriverStartFailed, PM_REMOVE),
+                  "successful template reload kept a stale template error");
+        IngestWorkProbe::beforeTransportStart = nullptr;
+        PresetCatalogProbe::defaultDirectory = nullptr;
+        app.hwnd_ = nullptr;
+        DestroyWindow(window);
+    }
+
     struct Fixture {
         App app;
         Fixture() {
@@ -1844,7 +1941,48 @@ void GenerationDialog() {
     }
 }
 
+void TestTemplateErrorResources() {
+    const UiLang previous = CurrentUiLang();
+    size_t count = 0;
+    const UiLangInfo* languages = UiLangs(count);
+    const HMODULE module = GetModuleHandleW(nullptr);
+    constexpr UINT id = IDS_TEMPLATE_LOAD_ERROR_FMT;
+    const std::wstring file = L"C:\\templates\\ошибка%u.ini";
+    const std::wstring reason = FormatWinError(ERROR_BAD_FORMAT);
+    for (size_t i = 0; i < count; ++i) {
+        // Проверяем все ресурсы напрямую, чтобы fallback не скрыл пропуск перевода.
+        const HRSRC resource = FindResourceExW(module, RT_STRING,
+            MAKEINTRESOURCEW(id / 16 + 1), languages[i].winLangId);
+        CheckAuto(resource != nullptr, "missing template error resource block");
+        const HGLOBAL block = LoadResource(module, resource);
+        const auto* data = static_cast<const wchar_t*>(LockResource(block));
+        CheckAuto(data != nullptr, "cannot read template error resource block");
+        const size_t size = SizeofResource(module, resource) / sizeof(wchar_t);
+        size_t offset = 0;
+        for (UINT index = 0; index < id % 16; ++index) {
+            CheckAuto(offset < size && data[offset] < size - offset, "invalid template error resource block");
+            offset += 1 + data[offset];
+        }
+        CheckAuto(offset < size && data[offset] > 0 && data[offset] < size - offset,
+                  "missing template error translation");
+        const std::wstring format(data + offset + 1, data[offset]);
+        const size_t path = format.find(L"%s");
+        const size_t code = format.find(L"%u", path + 2);
+        const size_t error = format.find(L"%s", code + 2);
+        CheckAuto(path != std::wstring::npos && code != std::wstring::npos &&
+                  error != std::wstring::npos && std::count(format.begin(), format.end(), L'%') == 3,
+                  "template error translation changed the path/code/reason placeholders");
+        SetUiLang(languages[i].lang);
+        CheckAuto(LoadStringResFmt(id, file.c_str(), static_cast<unsigned>(ERROR_BAD_FORMAT), reason.c_str()) ==
+                  format.substr(0, path) + file + format.substr(path + 2, code - path - 2) +
+                  std::to_wstring(ERROR_BAD_FORMAT) + format.substr(code + 2, error - code - 2) +
+                  reason + format.substr(error + 2), "template error formatting lost its locale or context");
+    }
+    SetUiLang(previous);
+}
+
 void TestExternalPresetCatalog() {
+    TestTemplateErrorResources();
     TempDirectory dir;
     const std::wstring file = dir.File(L"preset.ini");
     const std::wstring second = dir.File(L"second.INI");
@@ -1930,6 +2068,12 @@ void TestExternalPresetCatalog() {
         CheckAuto(RulePresets::Generate(L"C:\\Example\\external-only.exe", {})[0].name ==
                   L"First title :: Local rule", "template-local English fallback failed");
     }
+    const auto beforeDirectoryError = PresetCatalogProbe::Inspect();
+    std::wstring directoryError;
+    const std::wstring invalidDirectory = dir.File(L"invalid<directory");
+    CheckAuto(RulePresets::Load(invalidDirectory, &directoryError) != ERROR_SUCCESS &&
+              directoryError == invalidDirectory && !beforeDirectoryError.lifetime.expired(),
+              "directory enumeration error lost its path or replaced the catalog");
     // Для каждой строки выбирается свой fallback, а не целая языковая секция.
     SetUiLang(UiLang::Russian);
     for (const auto missing : {L"unused_caption=Локальное правило", L"caption="}) {
@@ -2013,6 +2157,34 @@ void TestExternalPresetCatalog() {
         write(file, invalid);
         CheckAuto(RulePresets::Load(dir.path) == ERROR_BAD_FORMAT, "malformed template was accepted");
     }
+    // Непустые списки без значений не могут расширить разрешающее правило.
+    for (const auto& [protocol, field, value, condition] : {
+            std::tuple{L"6", L"RemotePorts", L"443", CondRemotePort},
+            std::tuple{L"6", L"LocalPorts", L"443", CondLocalPort},
+            std::tuple{L"1", L"IcmpTypes", L"8:0", CondIcmpType},
+            std::tuple{L"58", L"IcmpTypes", L"128:0", CondIcmpType}}) {
+        const std::wstring entry = std::wstring(field) + L"=" + value;
+        auto valid = replace(sample, L"Protocol=17", std::wstring(L"Protocol=") + protocol);
+        valid = replace(valid, L"Action=block", L"Action=allow");
+        valid = replace(valid, L"RemotePorts=12345-12346", entry);
+        write(file, valid);
+        CheckAuto(RulePresets::Load(dir.path) == ERROR_SUCCESS, "valid constrained template was rejected");
+        const auto constrained = PresetCatalogProbe::Inspect();
+        const auto generated = RulePresets::Generate(L"C:\\Example\\external-only.exe", {});
+        CheckAuto(generated.size() == 1 && generated[0].action == RuleAction::Allow &&
+                  (generated[0].conds & condition), "valid template lost its restriction");
+        for (const auto separators : {L",", L",,", L" , \t, "}) {
+            write(file, replace(valid, entry, std::wstring(field) + L"=" + separators));
+            std::wstring errorFile;
+            CheckAuto(RulePresets::Load(dir.path, &errorFile) == ERROR_BAD_FORMAT && errorFile == file &&
+                      !constrained.lifetime.expired(),
+                      "separator-only template list was accepted, replaced the catalog or lost its filename");
+            const auto retained = RulePresets::Generate(L"C:\\Example\\external-only.exe", {});
+            CheckAuto(retained.size() == 1 && (retained[0].conds & condition),
+                      "invalid list removed a live rule restriction");
+        }
+    }
+    AppStorageTestAccess::TemplateLoadFailures(dir.path, file);
     // Системное автоправило управляется INI, а не номером IGMP в программе.
     const std::wstring system =
         L"[Template]\nId=system\nHost=postapp_pid_zero\nRules=1\nNameFormat=fmt\n"
