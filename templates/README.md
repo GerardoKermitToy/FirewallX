@@ -1,107 +1,223 @@
-# Шаблоны правил / Rule templates
+# Rule templates
 
-Каждый `.ini` — самостоятельный шаблон: условия, параметры поиска программ,
-генерации и **собственные переводы**. Общего файла переводов нет. Папка `templates`
-должна лежать рядом с `FirewallX.exe`; путь не зависит от текущего рабочего каталога.
+[Документация на русском](README.ru.md)
 
-All `.ini` files are loaded before connecting to the service or starting either
-driver. Every file is self-contained, including its translations. Restart the
-application or service after editing files. Existing saved rules are unchanged.
-The build copies this folder next to the executable.
+Each `.ini` file is a self-contained rule template: it includes conditions,
+application discovery and generation settings, and **its own translations**.
+There is no shared translation file. The `templates` directory must be next to
+`FirewallX.exe`; its location does not depend on the working directory. The build
+copies this directory next to the executable.
 
-Поддерживаются UTF-8 с BOM или без него и UTF-16 LE/BE с BOM. Секции и ключи
-регистронезависимы. Значения после `=` — буквальный текст без кавычек и
-экранирования. Комментарии начинаются с `;` или `#` в начале строки; `;` внутри
-значения — разделитель списка. Неизвестные параметры, неверные условия и
-отсутствующие необходимые строки считаются ошибкой файла: неполный каталог
-не применяется, подключение транспорта не начинается. Если папка отсутствует
-или пуста, встроенных шаблонов на замену нет.
+All INI files are loaded before connecting to the service or starting a driver.
+Restart the application or service after editing the files. Changing the UI
+language also reloads the templates. Existing saved rules are not changed.
+
+## File format
+
+Supported encodings are UTF-8 with or without a BOM, and UTF-16 LE/BE with a BOM.
+Section and key names are case-insensitive. Leading and trailing whitespace is
+trimmed from keys and values. Values after `=` are literal text without quoting
+or escaping. A line starting with `;` or `#` is a comment; inside a value, `;` can
+be a list separator.
+
+Unknown settings, duplicate sections or keys, invalid conditions, and missing
+required translations are file errors. A partial catalog is never applied: the
+previous catalog is retained, and transport startup does not proceed. The error
+message includes the INI or inaccessible directory path and the system error.
+There are no built-in fallback templates if the directory is missing or empty.
 
 ## `[Template]`
 
-| Ключ / Key | Значение / Value |
+| Key | Value |
 | --- | --- |
-| `Id` | Ключ названия в языковых секциях этого же файла. Может повторяться у вариантов одного набора. / Title key in this file's language sections. |
-| `Order` | Необязательный порядок предложения шаблонов, меньшее число раньше. Автосоздание выбирает первый подходящий. При отсутствии — после явно упорядоченных шаблонов. Равные значения сортируются по имени файла. Это не приоритет правил. / Optional suggestion order; automatic creation selects the first match. Not a rule priority. |
-| `Host` | Тип владельца, см. ниже. / Owner type, below. |
-| `Executables` | Имена EXE через `;`, регистр не важен. Для `postapp_pid_zero` пусто. / Case-insensitive executable names separated by `;`. |
-| `Services` | Ключи SCM или маски с `*` через `;`. Нужны для сервисных типов, иначе пусто. / SCM service names or `*` patterns. |
-| `Rules` | Число секций `[Rule.1]` … `[Rule.N]`, от 1 до 4096. / Number of rule sections. |
-| `RequireServiceDll` | По умолчанию `0`; `1` требует обнаружить DLL службы для проверки её подписи при генерации, даже если SCM сообщает отдельный процесс. / Require a service DLL for signature verification during generation. |
-| `Generate` | `1` — участвует в генерации; `0` — только предложения по соединениям. По умолчанию `1`. / Include in generation; defaults to `1`. |
-| `AutoWithoutSignature` | По умолчанию `0`. `1` допускается только для `postapp_pid_zero`: автосоздание без файла для проверки подписи. / Explicit signature-free automatic creation for PID 0 templates only. |
-| `ExcludeFromGeneration` | Необязательные имена EXE через `;`, исключаемые из генерации. Предложения в Ask сохраняются. / Optional executable exclusions for generation, not for interactive suggestions. |
-| `NameFormat` | Ключ формата имени обычного правила: два `%s` — название шаблона и название правила. / Rule-name format key: title and rule caption. |
-| `ServiceNameFormat` | Формат имени сервисного правила: три `%s` — шаблон, ключ службы, правило. / Service rule-name format key: title, service, rule caption. |
-| `ServiceTitleFormat` | Формат названия предложения службы: два `%s` — шаблон, ключ службы. / Service suggestion format key: title and service. |
+| `Id` | Template title key in this file's language sections. Variants of the same set may reuse it. |
+| `Order` | Optional suggestion order: lower numbers come first. Automatic creation selects the first match. Unspecified values follow explicitly ordered templates; equal values are ordered by filename. This is not a rule priority. |
+| `Host` | Owner type listed below. |
+| `Executables` | Case-insensitive EXE names separated by `;`. Not needed for `postapp_pid_zero`. |
+| `Services` | SCM service names or `*` patterns separated by `;`. Required for `service`, `app_service`, and `system_service_group`; otherwise omitted. This selects the template owner, not an individual rule's service list. |
+| `Rules` | Number of sections `[Rule.1]` … `[Rule.N]`, from 1 to 4096. |
+| `RequireServiceDll` | Defaults to `0`. Set to `1` to require a service DLL for signature verification during generation, even if SCM reports a separate process. |
+| `Generate` | `1` includes the template in generation; `0` offers it only for matching connections. Defaults to `1`. |
+| `AutoWithoutSignature` | Defaults to `0`. `1` is allowed only for the existing `postapp_pid_zero` type: automatic creation without a file whose signature can be checked. |
+| `ExcludeFromGeneration` | Optional EXE names separated by `;`, excluded from generation but still eligible for interactive suggestions. |
+| `NameFormat` | Ordinary rule-name format key: two `%s` placeholders for the template title and rule caption. Not required if all rules use `AutoName=1`. |
+| `ServiceNameFormat` | Rule-name format key for `service` and `app_service`: three `%s` placeholders for the template title, service name, and rule caption. Not required if all rules use `AutoName=1`. |
+| `ServiceTitleFormat` | Suggestion-title format key for `service` and `app_service`: two `%s` placeholders for the template title and service name. |
 
-`Host`:
+`Host` values:
 
-- `app` — обычное приложение / ordinary application.
-- `service` — служба; файл должен находиться в системном каталоге / service hosted by an executable in the system directory.
-- `app_service` — служба приложения / application service.
-- `system_service_group` — заданная группа служб в системном EXE / explicit service group in a system executable.
-- `service_fallback` — резервный набор для системного сервисного EXE, когда единственная служба не определена; не используется генерацией / fallback when no single hosted service is established; not generated.
-- `kernel` — только настоящий образ ядра Windows / actual Windows kernel image only.
-- `postapp_pid_zero` — правило после приложений для трафика хоста с PID 0 и без имени файла / post-application rule for host traffic with PID 0 and no executable.
+- `app`: an ordinary application.
+- `service`: a service whose executable is in the system directory.
+- `app_service`: an application service.
+- `system_service_group`: an explicit service group in a system executable.
+- `service_fallback`: a fallback set for a system service executable when no
+  single hosted service is established; not used for generation.
+- `kernel`: the actual Windows kernel image only.
+- `postapp_pid_zero`: the existing special post-application template for host
+  traffic with PID 0 and no executable path.
 
-Сервисные ограничения используют подтверждённый исходный процесс и состав служб,
-а не догадку по порту. `system_service_group` не разрешает неуказанные службы.
+Service selection uses the verified original process and its hosted services,
+not guesses based on ports. `system_service_group` does not select processes
+hosting services outside the configured list.
 
-## `[Rule.N]`
+## `[Rule.N]`: application rule settings
 
-| Ключ / Key | Значение / Value |
+All application rule properties are configurable. The target application comes
+from the template and discovered EXE or the current request: the executable path,
+application display name, and saved rule ID are not set in `[Rule.N]`. The
+existing `Host` determines the scope; there are no `Scope`, `AppPath`, or `PidZero`
+keys. `Interface` below is an application rule condition, not a separate rule group.
+
+| Key | Value |
 | --- | --- |
-| `Name` | Ключ подписи правила в переводах этого файла. / Rule caption key. |
-| `Protocol` | Номер IP-протокола `0..255`, стандартное имя (`tcp`, `udp`, `icmp`, …) или `any`. / Protocol number, known name, or `any`. |
-| `Direction` | `out`, `in`, `any`. |
-| `Action` | `allow`, `block`, `drop`. |
-| `RemotePorts`, `LocalPorts` | Порты и диапазоны через `,`, например `80,443,5000-5010`; пусто — без условия. / Comma-separated ports/ranges, empty for no restriction. |
-| `RemoteAddresses`, `LocalAddresses` | IPv4/IPv6, CIDR, макроадреса (`@DNS_SERVERS`, `@LOCAL_NETWORK`, …), GeoIP-токены через `;`. / Semicolon-separated addresses, CIDRs, macro or GeoIP tokens. |
-| `IcmpTypes` | Типы и пары тип:код через `,`, например `8,3:1`; только для ICMP. / ICMP types or type:code pairs. |
-| `Interface` | Необязательное точное отображаемое имя интерфейса. / Optional exact interface display name. |
-| `ConditionFlags` | Необязательная десятичная маска WFP `0..4294967295`. / Optional decimal WFP condition mask. |
+| `Name` | Rule caption key in this file's translations. Required with `AutoName=0`. |
+| `AutoName` | `0` uses the template caption and format, the default. `1` builds the name from the rule conditions; neither `Name` nor a rule-name format is required. |
+| `Enabled` | `1` enables the rule, the default. `0` creates a disabled rule that does not participate in connection matching. |
+| `Priority` | Optional integer `0..2147483647`, default `0`. Lower values put rules earlier in the new batch; ties retain section order. |
+| `Protocol` | Required IP protocol number `0..255`, a standard name (`tcp`, `udp`, `icmp`, …), or `any`. |
+| `Direction` | Required direction: `out`, `in`, or `any`. |
+| `Action` | Required action: `allow`, `block` (block with notification), or `drop` (block without notification). |
+| `RemotePorts`, `LocalPorts` | Comma-separated ports and ranges, such as `80,443,5000-5010`. Empty means unrestricted. |
+| `RemoteAddresses`, `LocalAddresses` | IPv4/IPv6 addresses, CIDRs, address macros (`@DNS_SERVERS`, `@LOCAL_NETWORK`, …), and GeoIP tokens separated by `;`. |
+| `IcmpTypes` | Comma-separated types or type:code pairs, such as `8,3:1`. The condition applies only to ICMP/ICMPv6. |
+| `Services` | SCM service names or `*` patterns separated by `;`, such as `Dnscache;WpnUserService_*`. Case-insensitive duplicates are removed. An omitted key differs from an explicitly empty list, as explained below. |
+| `Interface` | Exact network interface display name. Empty means no interface condition. |
+| `ConditionFlags` | Decimal WFP flag mask `0..4294967295`. All specified bits are required. Defaults to `0`. |
+| `Conditions` | Optional decimal mask of enabled conditions from the table below. Keeps stored condition values while disabling them, as in the rule editor. |
 
-Пустые списки не создают условий. Порты у протоколов без портов и типы ICMP у
-других протоколов запрещены: загрузчик не удаляет такие ошибки молча.
+Empty address, port, and ICMP type lists impose no restriction. A nonempty port
+or ICMP type list consisting only of commas is invalid. Enabled port conditions
+require a fixed protocol with ports; enabled ICMP type conditions require fixed
+ICMP/ICMPv6. Incompatible enabled conditions are rejected, not silently removed.
 
-## `[Discovery]` — необязательная секция / optional section
+### Per-rule services
 
-Ключи `ProgramFiles`, `LocalAppData`, `RoamingAppData`, `ProgramData`, `Windows`
-содержат относительные пути поиска EXE через `;`. Поддерживаются маски `*` и `?`
-в компонентах пути. `ProgramFiles` проверяется и в обычном каталоге, и в x86.
-Например: `ProgramFiles=Vendor\Product\app.exe;Vendor\Product\*\helper.exe`.
-Абсолютные пути и переходы `..` запрещены. Обычный поиск по системным каталогам,
-App Paths и конфигурации служб выполняется независимо от этой секции. Проверка
-цифровой подписи перед генерацией сохраняется.
+- When `Services` is omitted, ordinary application templates have no service
+  condition. Service templates retain their existing binding to the selected
+  service or service group.
+- `Services=Dnscache;WpnUserService_*` sets this individual rule's service list
+  and replaces the default binding. It does not change `[Template].Services`
+  owner selection.
+- Explicit `Services=` enables the “any process hosting a service” condition;
+  it does not match every process. To disable it, omit its bit from `Conditions`.
 
-Optional root-relative executable search patterns, separated by `;`. Wildcards
-are supported. Absolute paths and parent-directory traversal are rejected.
-Signature checks still apply before generating rules.
+With the condition enabled, every service hosted by the original process must
+be covered by the rule's list. Service names cannot contain either slash and
+must be at most 255 characters. Empty list elements, including a trailing `;`,
+are rejected.
+
+### `Conditions` mask
+
+Without `Conditions`, conditions are inferred from the supplied values: a fixed
+protocol, direction, nonempty lists, interface name, and nonzero WFP mask.
+Service conditions follow the rules above. An explicit mask replaces this
+inference without discarding stored values.
+
+| Bit | Condition |
+| --- | --- |
+| `1` | Direction |
+| `2` | Remote addresses |
+| `4` | Remote ports |
+| `8` | Local addresses |
+| `16` | Local ports |
+| `32` | ICMP types |
+| `64` | Protocol |
+| `128` | Services |
+| `512` | Interface |
+| `1024` | WFP flags |
+
+Add the desired bits. For example, `Conditions=69` enables protocol, direction,
+and remote ports (`64 + 1 + 4`); `Conditions=0` disables all application conditions
+without erasing their values. Unknown bits are rejected. Bit `256` belongs only
+to the existing special PID 0 templates and is invalid for application rules.
+Direction cannot be enabled with `Direction=any`, protocol with `Protocol=any`,
+or interface without a name.
+
+### Ordering and repeated application
+
+New rules are appended after existing application rules without reordering them.
+`Priority` orders the new batch; saved positions are renumbered consecutively.
+A disabled INI rule remains disabled. Repeated generation leaves existing rules,
+including disabled ones, unchanged. Applying a selected template can re-enable
+an existing disabled duplicate if the template rule is enabled; a disabled
+template never disables an existing rule.
+
+## Application rule example
+
+```ini
+[Template]
+Id=example
+Host=app
+Executables=example.exe
+Rules=2
+NameFormat=rule_name
+
+[Rule.1]
+Name=https
+AutoName=0
+Enabled=1
+Priority=0
+Protocol=tcp
+Direction=out
+Action=allow
+RemotePorts=443
+Conditions=69
+
+[Rule.2]
+AutoName=1
+Enabled=0
+Priority=10
+Protocol=udp
+Direction=out
+Action=block
+RemotePorts=53
+RemoteAddresses=@DNS_SERVERS
+Services=Dnscache;WpnUserService_*
+Interface=Ethernet
+ConditionFlags=17
+
+[Strings.0409]
+example=Example application
+https=HTTPS only
+rule_name=%s — %s
+
+[Strings.0419]
+example=Пример приложения
+https=Только HTTPS
+rule_name=%s — %s
+```
+
+The second rule is saved disabled, with an automatically generated name and all
+specified restrictions. Service and interface names are actual system names,
+not translation keys.
+
+## `[Discovery]`: optional section
+
+The keys `ProgramFiles`, `LocalAppData`, `RoamingAppData`, `ProgramData`, and
+`Windows` contain root-relative EXE search patterns separated by `;`. Path
+components support `*` and `?` wildcards. `ProgramFiles` searches both the normal
+and x86 directories. Example:
+`ProgramFiles=Vendor\Product\app.exe;Vendor\Product\*\helper.exe`.
+
+Absolute paths and parent-directory traversal (`..`) are rejected. Standard
+searches through system directories, App Paths, and service configuration run
+independently of this section. Signature checks still apply before generation.
 
 ## `[Strings.XXXX]`
 
-`XXXX` — шестнадцатеричный Windows LANGID: `0419` — русский, `0409` — English,
-`0416` — Português (Brasil), `0804` — 简体中文, `0404` — 繁體中文 и т. д.
-Каждый поставляемый шаблон содержит 34 языка. Ключи `Id`, `Name` и форматов
-ссылаются **только на строки собственного INI**. Одинаковый ключ в другом файле
-не влияет на этот шаблон. В строках формата поддерживаются `%s` и `%%`;
-произвольные printf-директивы не исполняются.
+`XXXX` is a hexadecimal Windows LANGID: for example, `0409` for English, `0419`
+for Russian, `0416` for Portuguese (Brazil), `0804` for Simplified Chinese, and
+`0404` for Traditional Chinese. Each shipped template includes 34 languages.
+Title and format keys reference **only translations in the same INI file**.
+An identical key in another file cannot replace this template's text. Format
+substitution supports `%s` and `%%`, not arbitrary executable printf directives.
 
-В памяти хранятся только используемые строки выбранного языка. При смене языка
-шаблоны перечитываются из INI и каталог целиком заменяется; уже созданные правила
-не меняются. Если выбранного перевода строки нет или он пуст, берётся английский,
-затем первый имеющийся непустой перевод из этого же файла. Остальные языки и временные таблицы
-после чтения освобождаются. Одинаковые строки, сетевые условия и пути поиска
-не хранятся повторно.
+Only used strings in the selected UI language are retained in memory. Changing
+the UI language rereads the templates and replaces the entire catalog without
+changing saved rules. Missing or empty translations fall back to English, then
+to the first nonempty translation in the same file. Other languages and temporary
+parsing tables are released after loading. Identical strings, rule definitions,
+and discovery paths share storage. `AutoName=1` does not require translated
+captions or rule-name formats for that rule.
 
-Language sections use hexadecimal Windows LANGIDs. All shipped templates
-include 34 languages. String keys are local to their file. Only the selected
-text for each used key is retained in memory. Changing the UI language rereads
-the templates and replaces the catalog, without changing existing rules.
-Missing or empty translations fall back to English, then the first nonempty local
-translation. Other languages and temporary parsing data are discarded;
-identical strings, network conditions and discovery paths share storage.
-Format substitution supports `%s` and `%%`, not executable printf directives.
-
-Полный пример / Complete example: [001-browser_https.ini](001-browser_https.ini).
+Shipped template example: [001-browser_https.ini](001-browser_https.ini).

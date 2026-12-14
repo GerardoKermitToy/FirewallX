@@ -1757,8 +1757,12 @@ uint64_t RuleStore::Add(Rule& r) {
 }
 
 size_t RuleStore::AddMissingRules(std::vector<Rule> candidates,
-                                  bool (*same)(const Rule&, const Rule&)) {
+                                  bool (*same)(const Rule&, const Rule&), bool enableExisting) {
     if (!same || candidates.empty()) return 0;
+    // Priority упорядочивает новый пакет, не переставляя сохранённые правила.
+    std::stable_sort(candidates.begin(), candidates.end(), [](const Rule& a, const Rule& b) {
+        return a.priority < b.priority;
+    });
     Changes changes;
     {
         std::lock_guard<std::mutex> lk(mtx_);
@@ -1766,48 +1770,53 @@ size_t RuleStore::AddMissingRules(std::vector<Rule> candidates,
             std::vector<size_t> indices;
             int priority = -1;
         };
-        std::unordered_map<std::wstring, Group> groups;
+        std::unordered_map<std::wstring, Group> apps;
         Group postApps;
+        const auto groupOf = [&](const Rule& rule) -> Group* {
+            if (rule.scope == RuleScope::App && !rule.appPath.empty())
+                return &apps[FoldCaseCopy(rule.appPath)];
+            if (rule.isPostApp() && rule.appPath.empty()) return &postApps;
+            return nullptr;
+        };
         for (size_t i = 0; i < rules_.size(); ++i) {
             const Rule& rule = rules_[i];
-            Group* group = nullptr;
-            if (rule.scope == RuleScope::App && !rule.appPath.empty())
-                group = &groups[FoldCaseCopy(rule.appPath)];
-            else if (rule.scope == RuleScope::PostApp)
-                group = &postApps;
+            Group* group = groupOf(rule);
             if (!group) continue;
             group->indices.push_back(i);
             group->priority = std::max(group->priority, rule.priority);
         }
-        std::vector<uint64_t> added;
+        std::unordered_map<uint64_t, RuleChange> changed;
         for (Rule& rule : candidates) {
-            Group* group = nullptr;
-            if (rule.scope == RuleScope::App && !rule.appPath.empty()) {
-                group = &groups[FoldCaseCopy(rule.appPath)];
-            } else if (rule.scope == RuleScope::PostApp && rule.appPath.empty()) {
-                group = &postApps;
-            }
+            Group* group = groupOf(rule);
             if (!group) continue;
             NormalizeRuleConds(rule);
-            if (std::any_of(group->indices.begin(), group->indices.end(),
-                    [&](size_t index) { return same(rules_[index], rule); })) continue;
+            const auto existing = std::find_if(group->indices.begin(), group->indices.end(),
+                [&](size_t index) { return same(rules_[index], rule); });
+            if (existing != group->indices.end()) {
+                Rule& found = rules_[*existing];
+                if (enableExisting && rule.enabled && !found.enabled) {
+                    found.enabled = true;
+                    if (!changed.contains(found.id)) changed.emplace(found.id, RuleChange::Modified);
+                }
+                continue;
+            }
             rule.id = nextId_++;
             rule.priority = ++group->priority;
-            rule.enabled = true;
             if (rule.isPostApp()) rule.appName = LoadStringRes(IDS_RULE_POSTAPP_APP);
             else if (rule.appName.empty()) rule.appName = PathBaseUpper(rule.appPath);
             rule.SyncName();
-            added.push_back(rule.id);
+            changed.emplace(rule.id, RuleChange::Added);
             group->indices.push_back(rules_.size());
             rules_.push_back(std::move(rule));
         }
-        if (added.empty()) return 0;
+        if (changed.empty()) return 0;
         NormalizeLocked();
         SaveLocked();
         // Сортировка могла переместить правила, поэтому ищем их по новым ID.
-        std::unordered_set<uint64_t> ids(added.begin(), added.end());
-        for (const Rule& rule : rules_)
-            if (ids.contains(rule.id)) changes.push_back(Change{ RuleChange::Added, rule });
+        for (const Rule& rule : rules_) {
+            const auto found = changed.find(rule.id);
+            if (found != changed.end()) changes.push_back(Change{ found->second, rule });
+        }
     }
     Fire(changes);
     return changes.size();

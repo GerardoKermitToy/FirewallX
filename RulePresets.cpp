@@ -25,6 +25,7 @@ enum class Host { App, Service, AppService, SystemServiceGroup, ServiceFallback,
 struct NetworkRule {
     std::wstring_view name;
     const Rule* rule = nullptr;
+    bool bindServices = false;
 };
 
 struct Preset {
@@ -88,7 +89,7 @@ bool Number(std::wstring_view text, uint32_t maximum, uint32_t& result, unsigned
 
 using Fields = std::map<std::wstring, std::wstring, std::less<>>;
 using Ini = std::map<std::wstring, Fields>;
-using NetworkCache = std::map<Fields, const Rule*>;
+using NetworkCache = std::map<std::pair<RuleScope, Fields>, const Rule*>;
 
 std::wstring Take(Fields& fields, const wchar_t* key) {
     auto node = fields.extract(key);
@@ -219,20 +220,36 @@ bool Addresses(std::wstring_view text, std::vector<AddrItem>& items) {
     return true;
 }
 
-bool ParseNetwork(Fields fields, Data::NetworkRule& network, Data::Catalog& data, NetworkCache& networks) {
+std::vector<ServiceItem> BuildServiceGroup(std::wstring_view names,
+                                         std::span<const ServiceEntry> hosted);
+
+bool ParseNetwork(Fields fields, Data::NetworkRule& network, Data::Catalog& data,
+                  NetworkCache& networks, const Data::Preset& preset) {
     network.name = data.Intern(Lower(Take(fields, L"name")));
-    if (network.name.empty()) return false;
-    const auto existing = networks.find(fields);
+    const RuleScope scope = preset.host == Data::Host::PostAppPidZero ? RuleScope::PostApp : RuleScope::App;
+    network.bindServices = (preset.host == Data::Host::Service || preset.host == Data::Host::AppService ||
+        preset.host == Data::Host::SystemServiceGroup) && !fields.contains(L"services");
+    if (network.bindServices) fields.emplace(L"services", L"");
+    const auto existing = networks.find({scope, fields});
     if (existing != networks.end()) {
         network.rule = existing->second;
-        return true;
+        return !network.name.empty() || network.rule->autoName;
     }
     // Индекс исходных условий нужен только при загрузке и не входит в каталог.
     Fields definition = fields;
+    Rule rule;
+    rule.scope = scope;
+    rule.autoName = false;
+    if (!Boolean(fields, L"autoname", rule.autoName) ||
+        !Boolean(fields, L"enabled", rule.enabled) ||
+        (network.name.empty() && !rule.autoName)) return false;
+    const std::wstring priority = Take(fields, L"priority");
+    uint32_t rank = 0;
+    if (!priority.empty() && !Number(priority, INT_MAX, rank)) return false;
+    rule.priority = static_cast<int>(rank);
     const std::wstring protocol = Lower(Take(fields, L"protocol"));
     uint8_t number = 0;
     if (protocol != L"any" && !ParseProtoToken(protocol, number)) return false;
-    Rule rule;
     rule.SetProto(ProtoFromNumber(number), protocol != L"any");
     const std::wstring direction = Lower(Take(fields, L"direction"));
     if (direction == L"out") rule.dir = Dir::Out;
@@ -251,14 +268,17 @@ bool ParseNetwork(Fields fields, Data::NetworkRule& network, Data::Catalog& data
         !RuleDialogs::ParseIcmpTypeList(Take(fields, L"icmptypes"), rule.icmpTypes, error) ||
         !Addresses(Take(fields, L"remoteaddresses"), rule.remoteAddrs) ||
         !Addresses(Take(fields, L"localaddresses"), rule.localAddrs)) return false;
-    // Ошибочные условия не должны молча исчезать при нормализации.
-    if ((!rule.remotePorts.empty() || !rule.localPorts.empty()) && !rule.hasPorts()) return false;
-    if (!rule.icmpTypes.empty() && !rule.isIcmp()) return false;
     if (!rule.remotePorts.empty()) rule.conds |= CondRemotePort;
     if (!rule.localPorts.empty()) rule.conds |= CondLocalPort;
     if (!rule.icmpTypes.empty()) rule.conds |= CondIcmpType;
     if (!rule.remoteAddrs.empty()) rule.conds |= CondRemoteAddr;
     if (!rule.localAddrs.empty()) rule.conds |= CondLocalAddr;
+    if (fields.contains(L"services")) {
+        const std::wstring services = Take(fields, L"services");
+        rule.services = BuildServiceGroup(services, {});
+        if (!services.empty() && rule.services.empty()) return false;
+        rule.conds |= CondService;
+    }
     rule.interfaceName = Take(fields, L"interface");
     if (!rule.interfaceName.empty()) rule.conds |= CondInterface;
     const std::wstring flags = Take(fields, L"conditionflags");
@@ -266,11 +286,27 @@ bool ParseNetwork(Fields fields, Data::NetworkRule& network, Data::Catalog& data
         if (!Number(flags, UINT32_MAX, rule.conditionFlags)) return false;
         if (rule.conditionFlags) rule.conds |= CondWfpFlags;
     }
+    if (rule.isPostApp()) rule.conds |= CondPidZero;
+    // Явная маска позволяет хранить выключенные условия, как в редакторе правил.
+    if (fields.contains(L"conditions")) {
+        constexpr uint32_t supported = CondDirection | CondRemoteAddr | CondRemotePort |
+            CondLocalAddr | CondLocalPort | CondIcmpType | CondProto | CondService |
+            CondPidZero | CondInterface | CondWfpFlags;
+        if (!Number(Take(fields, L"conditions"), supported, rule.conds)) return false;
+    }
+    if (rule.isPostApp()) rule.conds |= CondPidZero;
+    // Ни одно включённое условие не должно исчезать при нормализации.
+    if ((rule.protoFixed() && protocol == L"any") ||
+        ((rule.conds & (CondRemotePort | CondLocalPort)) && !rule.hasPorts()) ||
+        ((rule.conds & CondIcmpType) && !rule.isIcmp()) ||
+        ((rule.conds & CondDirection) && rule.dir == Dir::Unknown) ||
+        ((rule.conds & CondPidZero) && !rule.isPostApp()) ||
+        ((rule.conds & CondInterface) && rule.interfaceName.empty())) return false;
     NormalizeRuleConds(rule);
     if (!fields.empty()) return false;
     data.rules.push_back(std::make_unique<const Rule>(std::move(rule)));
     network.rule = data.rules.back().get();
-    networks.emplace(std::move(definition), network.rule);
+    networks.emplace(std::pair{scope, std::move(definition)}, network.rule);
     return true;
 }
 
@@ -351,27 +387,32 @@ bool ParseFile(Ini ini, Data::Catalog& data, NetworkCache& networks, WORD select
         (preset.autoWithoutSignature && preset.host != Data::Host::PostAppPidZero)) return false;
     const bool serviceHost = preset.host == Data::Host::Service || preset.host == Data::Host::AppService ||
         preset.host == Data::Host::SystemServiceGroup;
-    if (serviceHost != !preset.services.empty()) return false;
+    if (serviceHost != !preset.services.empty() ||
+        (!preset.services.empty() && BuildServiceGroup(preset.services, {}).empty())) return false;
     uint32_t count = 0;
     if (!Number(Take(fields, L"rules"), 4096, count) || !count || !fields.empty() || ini.size() != count) return false;
     preset.rules.reserve(count);
     for (uint32_t i = 1; i <= count; ++i) {
         auto rule = ini.extract(L"rule." + std::to_wstring(i));
         Data::NetworkRule network;
-        if (rule.empty() || !ParseNetwork(std::move(rule.mapped()), network, data, networks)) return false;
+        if (rule.empty() || !ParseNetwork(std::move(rule.mapped()), network, data, networks, preset)) return false;
         preset.rules.push_back(std::move(network));
     }
+    std::stable_sort(preset.rules.begin(), preset.rules.end(), [](const auto& a, const auto& b) {
+        return a.rule->priority < b.rule->priority;
+    });
     const bool service = preset.host == Data::Host::Service || preset.host == Data::Host::AppService;
     if (service) {
         preset.serviceNameFormat = data.Intern(std::move(serviceNameFormat));
         preset.serviceTitleFormat = data.Intern(std::move(serviceTitleFormat));
     }
-    std::vector<std::wstring_view> keys{preset.id, preset.nameFormat};
-    if (service) {
-        keys.push_back(preset.serviceNameFormat);
-        keys.push_back(preset.serviceTitleFormat);
+    std::vector<std::wstring_view> keys{preset.id};
+    if (service) keys.push_back(preset.serviceTitleFormat);
+    for (const auto& rule : preset.rules) {
+        if (rule.rule->autoName) continue;
+        keys.push_back(rule.name);
+        keys.push_back(service ? preset.serviceNameFormat : preset.nameFormat);
     }
-    for (const auto& rule : preset.rules) keys.push_back(rule.name);
     std::sort(keys.begin(), keys.end());
     keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
     for (const auto key : keys) {
@@ -452,15 +493,19 @@ std::vector<ServiceItem> BuildServiceGroup(std::wstring_view names,
     while (!names.empty()) {
         const size_t end = names.find(L';');
         const std::wstring_view name = Trim(names.substr(0, end));
-        if (name.empty()) return {};
+        if (name.empty() || name.size() > 255 || name.find_first_of(L"\\/") != std::wstring_view::npos)
+            return {};
         ServiceItem item;
         item.name = name;
         const auto found = std::find_if(hosted.begin(), hosted.end(),
             [&](const ServiceEntry& entry) { return EqualNoCase(entry.name, name); });
         if (found != hosted.end()) item.display = found->display;
-        result.push_back(std::move(item));
+        if (std::none_of(result.begin(), result.end(), [&](const ServiceItem& existing) {
+            return ServiceInfo::SameName(existing.name, item.name);
+        })) result.push_back(std::move(item));
         if (end == std::wstring_view::npos) break;
         names.remove_prefix(end + 1);
+        if (names.empty()) return {};
     }
     return result;
 }
@@ -469,29 +514,25 @@ Rule BuildRule(const AskRequest& request, const Data::Preset& preset,
                const Data::NetworkRule& network, const ServiceItem* service,
                std::span<const ServiceItem> serviceGroup) {
     Rule rule = *network.rule;
-    if (preset.host == Data::Host::PostAppPidZero) {
-        rule.scope = RuleScope::PostApp;
+    if (rule.isPostApp()) {
         rule.appName = LoadStringRes(IDS_RULE_POSTAPP_APP);
-        rule.conds |= CondPidZero;
     } else {
-        rule.scope = RuleScope::App;
         rule.appPath = request.appPath;
         rule.appName = request.appName;
     }
-    rule.autoName = false;
     const std::wstring_view title = Text(preset, preset.id);
     const std::wstring_view name = Text(preset, network.name);
-    rule.name = service
-        ? Format(preset, preset.serviceNameFormat, {title, service->name, name})
-        : Format(preset, preset.nameFormat, {title, name});
-    if (service) {
-        rule.conds |= CondService;
-        rule.services.push_back(ServiceItem{ service->name, service->display });
-    } else if (!serviceGroup.empty()) {
-        rule.conds |= CondService;
-        rule.services.assign(serviceGroup.begin(), serviceGroup.end());
+    if (!rule.autoName) {
+        rule.name = service
+            ? Format(preset, preset.serviceNameFormat, {title, service->name, name})
+            : Format(preset, preset.nameFormat, {title, name});
+    }
+    if (network.bindServices) {
+        if (service) rule.services.push_back(ServiceItem{ service->name, service->display });
+        else rule.services.assign(serviceGroup.begin(), serviceGroup.end());
     }
     NormalizeRuleConds(rule);
+    rule.SyncName();
     return rule;
 }
 
@@ -793,35 +834,14 @@ size_t Apply(RuleStore& store, const AskRequest& request, const std::vector<Rule
     const bool postAppPidZero = request.key.source == TrafficSource::Host &&
         request.appPath.empty() && request.pid == 0 && !request.ownerAmbiguous;
     if (request.appPath.empty() && !postAppPidZero) return 0;
-    std::vector<Rule> list = postAppPidZero ? store.PostApps() : store.ForApp(request.appPath);
-    size_t changed = 0;
-    for (Rule candidate : rules) {
+    std::vector<Rule> candidates;
+    for (const Rule& rule : rules) {
         if (postAppPidZero) {
-            if (candidate.scope != RuleScope::PostApp || !(candidate.conds & CondPidZero)) continue;
-        } else if (candidate.scope != RuleScope::App ||
-                   !EqualNoCase(candidate.appPath, request.appPath)) {
-            continue;
-        }
-        NormalizeRuleConds(candidate);
-        const auto existing = std::find_if(list.begin(), list.end(),
-            [&](const Rule& rule) { return SameRule(rule, candidate); });
-        if (existing != list.end()) {
-            if (!existing->enabled) {
-                existing->enabled = true;
-                ++changed;
-            }
-            continue;
-        }
-        candidate.id = 0;
-        candidate.enabled = true;
-        list.push_back(std::move(candidate));
-        ++changed;
+            if (!rule.isPostApp() || !(rule.conds & CondPidZero)) continue;
+        } else if (rule.scope != RuleScope::App || !EqualNoCase(rule.appPath, request.appPath)) continue;
+        candidates.push_back(rule);
     }
-    if (changed) {
-        if (postAppPidZero) store.ReplacePostApps(std::move(list));
-        else store.ReplaceApp(request.appPath, request.appName, std::move(list));
-    }
-    return changed;
+    return store.AddMissingRules(std::move(candidates), SameRule, true);
 }
 
 bool ExcludedFromGeneration(std::wstring_view path) {

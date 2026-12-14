@@ -2184,6 +2184,133 @@ void TestExternalPresetCatalog() {
                       "invalid list removed a live rule restriction");
         }
     }
+    // Все свойства правила приложения доходят до создания и сохранения.
+    const uint32_t appConditions = CondProto | CondDirection | CondRemoteAddr | CondLocalAddr |
+        CondRemotePort | CondLocalPort | CondService | CondInterface | CondWfpFlags;
+    auto complete = replace(sample, L"Name=caption", L"AutoName=1\nEnabled=0\nPriority=7\n"
+        L"LocalPorts=1000-2000\nServices=Dnscache;WpnUserService_*;dnscache\nConditions=" +
+        std::to_wstring(appConditions));
+    write(file, complete);
+    CheckAuto(RulePresets::Load(dir.path) == ERROR_SUCCESS, "complete application rule was rejected");
+    auto completeRules = RulePresets::Generate(L"C:\\Example\\external-only.exe", {});
+    CheckAuto(completeRules.size() == 1, "complete application rule was not generated");
+    const Rule& completeRule = completeRules.front();
+    CheckAuto(completeRule.scope == RuleScope::App && !completeRule.enabled && completeRule.autoName &&
+              completeRule.priority == 7 && completeRule.conds == appConditions &&
+              completeRule.appPath == L"C:\\Example\\external-only.exe" &&
+              completeRule.name == completeRule.BuildAutoName() && !completeRule.name.empty() &&
+              completeRule.localPorts.size() == 1 && completeRule.localPorts[0].from == 1000 &&
+              completeRule.localPorts[0].to == 2000 && completeRule.services.size() == 2 &&
+              completeRule.services[0].name == L"Dnscache" && completeRule.services[1].name == L"WpnUserService_*" &&
+              completeRule.remoteAddrs.size() == 1 && completeRule.localAddrs.size() == 1 &&
+              completeRule.interfaceName == L"Example interface" && completeRule.conditionFlags == 17,
+              "application rule properties were reset or omitted");
+    CheckAuto(!PresetCatalogProbe::ContainsText(L"Local rule") &&
+              !PresetCatalogProbe::ContainsText(L"%s :: %s"), "automatic names retained unused translations");
+    AskRequest application;
+    application.appPath = completeRule.appPath;
+    application.appName = L"external-only.exe";
+    for (bool interactive : {false, true}) {
+        RuleStore store;
+        CheckAuto((interactive ? RulePresets::ApplySelected(store, application, completeRules) :
+                                 RulePresets::ApplyGenerated(store, completeRules)) == 1,
+                  "complete application rule could not be saved");
+        const auto saved = store.ForApp(application.appPath);
+        CheckAuto(saved.size() == 1 && !saved[0].enabled && saved[0].autoName &&
+                  saved[0].conds == appConditions && saved[0].services.size() == 2 &&
+                  saved[0].localPorts.size() == 1 && saved[0].conditionFlags == 17,
+                  "saving discarded application rule properties");
+    }
+    // Маска хранит выключенные значения, а не выкидывает их при загрузке.
+    auto inactive = replace(complete, L"Conditions=" + std::to_wstring(appConditions), L"Conditions=0");
+    write(file, inactive);
+    CheckAuto(RulePresets::Load(dir.path) == ERROR_SUCCESS, "disabled conditions were rejected");
+    const auto inactiveRules = RulePresets::Generate(application.appPath, {});
+    CheckAuto(inactiveRules.size() == 1 && inactiveRules[0].conds == 0 &&
+              inactiveRules[0].remotePorts.size() == 1 && inactiveRules[0].localPorts.size() == 1 &&
+              inactiveRules[0].remoteAddrs.size() == 1 && inactiveRules[0].localAddrs.size() == 1 &&
+              inactiveRules[0].services.size() == 2 && inactiveRules[0].conditionFlags == 17 &&
+              inactiveRules[0].interfaceName == L"Example interface", "inactive condition values were lost");
+    auto ordered = replace(sample, L"Rules=1", L"Rules=3");
+    ordered = replace(ordered, L"Name=caption", L"Name=caption\nPriority=20");
+    ordered += L"[Rule.2]\nName=caption\nProtocol=6\nDirection=in\nAction=drop\nPriority=10\nEnabled=0\n"
+               L"[Rule.3]\nName=caption\nProtocol=1\nDirection=any\nAction=allow\nPriority=10\nIcmpTypes=8:0\n";
+    write(file, ordered);
+    CheckAuto(RulePresets::Load(dir.path) == ERROR_SUCCESS, "ordered application rules were rejected");
+    const auto orderedRules = RulePresets::Generate(application.appPath, {});
+    CheckAuto(orderedRules.size() == 3 && orderedRules[0].action == RuleAction::Drop &&
+              !orderedRules[0].enabled && orderedRules[1].proto == Proto::Icmp &&
+              orderedRules[1].icmpTypes.size() == 1 && orderedRules[2].proto == Proto::Udp,
+              "rule priority or stable tie order was ignored");
+    for (bool interactive : {false, true}) {
+        RuleStore store;
+        Rule manual;
+        manual.appPath = application.appPath;
+        manual.action = RuleAction::Block;
+        manual.SetProto(ProtoFromNumber(99));
+        store.Add(manual);
+        const uint64_t before = store.version();
+        CheckAuto((interactive ? RulePresets::Apply(store, application, orderedRules) :
+                                 RulePresets::ApplyGenerated(store, orderedRules)) == 3 && store.version() == before + 1,
+                  "ordered application rules were not saved as one batch");
+        const auto saved = store.ForApp(application.appPath);
+        CheckAuto(saved.size() == 4 && saved[0].id == manual.id && saved[1].action == RuleAction::Drop &&
+                  !saved[1].enabled && saved[2].proto == Proto::Icmp && saved[3].proto == Proto::Udp,
+                  "saving changed existing rule order, new priorities or enabled state");
+        CheckAuto((interactive ? RulePresets::Apply(store, application, orderedRules) :
+                                 RulePresets::ApplyGenerated(store, orderedRules)) == 0,
+                  "disabled template was enabled or duplicated on repeated application");
+        auto enable = orderedRules;
+        enable.front().enabled = true;
+        CheckAuto((interactive ? RulePresets::Apply(store, application, enable) :
+                                 RulePresets::ApplyGenerated(store, enable)) == (interactive ? 1u : 0u) &&
+                  store.ForApp(application.appPath)[1].enabled == interactive,
+                  "interactive enabling or generated preservation of existing rules regressed");
+    }
+    // Для служб сохраняется штатная привязка, а явный список не смешивается с ней.
+    auto serviceTemplate = replace(sample, L"Host=app", L"Host=app_service\nServices=ExampleService\n"
+        L"ServiceNameFormat=fmt\nServiceTitleFormat=titlefmt");
+    serviceTemplate += L"[Strings.0407]\ntitlefmt=%s (%s)\n";
+    const std::vector<ServiceEntry> hosted{{L"ExampleService", L"Example service"}};
+    write(file, serviceTemplate);
+    CheckAuto(RulePresets::Load(dir.path) == ERROR_SUCCESS, "service binding fixture was rejected");
+    const auto inheritedService = RulePresets::Generate(application.appPath, hosted);
+    CheckAuto(inheritedService.size() == 1 && (inheritedService[0].conds & CondService) &&
+              inheritedService[0].services.size() == 1 && inheritedService[0].services[0].name == L"ExampleService",
+              "default service binding was changed");
+    write(file, replace(serviceTemplate, L"Name=caption", L"Name=caption\nServices=SpecificService;UserService_*"));
+    CheckAuto(RulePresets::Load(dir.path) == ERROR_SUCCESS, "explicit per-rule services were rejected");
+    const auto explicitService = RulePresets::Generate(application.appPath, hosted);
+    CheckAuto(explicitService.size() == 1 && explicitService[0].services.size() == 2 &&
+              explicitService[0].services[0].name == L"SpecificService" &&
+              explicitService[0].services[1].name == L"UserService_*", "per-rule services were overwritten by owner services");
+    write(file, replace(sample, L"Name=caption", L"Name=caption\nServices="));
+    CheckAuto(RulePresets::Load(dir.path) == ERROR_SUCCESS, "any-service condition was rejected");
+    const auto anyService = RulePresets::Generate(application.appPath, {});
+    CheckAuto(anyService.size() == 1 && (anyService[0].conds & CondService) && anyService[0].services.empty(),
+              "explicit empty service condition became an unrestricted process rule");
+    for (const auto& invalid : {
+            replace(sample, L"Name=caption", L"Name=caption\nEnabled=2"),
+            replace(sample, L"Name=caption", L"Name=caption\nAutoName=yes"),
+            replace(sample, L"Name=caption", L"Name=caption\nPriority=-1"),
+            replace(sample, L"Name=caption", L"Name=caption\nPriority=2147483648"),
+            replace(sample, L"Name=caption", L"Name=caption\nConditions=2048"),
+            replace(sample, L"Name=caption", L"Name=caption\nConditions=256"),
+            replace(sample, L"Name=caption", L"Name=caption\nConditions=not-a-mask"),
+            replace(sample, L"Name=caption", L"Name=caption\nConditions="),
+            replace(sample, L"Name=caption", L"Name=caption\nServices=;"),
+            replace(sample, L"Name=caption", L"Name=caption\nServices=Dnscache;"),
+            replace(sample, L"Name=caption", L"Name=caption\nServices=Bad\\Service"),
+            replace(sample, L"Name=caption", L"Name=caption\nScope=global"),
+            replace(sample, L"Direction=out", L"Direction=any\nConditions=1"),
+            replace(sample, L"Protocol=17", L"Protocol=any\nConditions=64"),
+            replace(sample, L"Interface=Example interface", L"Interface=\nConditions=512")}) {
+        write(file, invalid);
+        const auto retained = PresetCatalogProbe::Inspect();
+        std::wstring errorFile;
+        CheckAuto(RulePresets::Load(dir.path, &errorFile) == ERROR_BAD_FORMAT && errorFile == file &&
+                  !retained.lifetime.expired(), "invalid application properties replaced the catalog or lost their filename");
+    }
     AppStorageTestAccess::TemplateLoadFailures(dir.path, file);
     // Системное автоправило управляется INI, а не номером IGMP в программе.
     const std::wstring system =

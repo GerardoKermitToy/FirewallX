@@ -371,9 +371,11 @@ public:
     std::wstring dbError() const;
 
     uint64_t Add(Rule& r);
-    // Пакетно добавляет отсутствующие правила приложений и группы PostApp.
-    // Равнозначность задаёт вызывающий; существующие правила не изменяются.
-    size_t AddMissingRules(std::vector<Rule> rules, bool (*same)(const Rule&, const Rule&));
+    // Пакетно добавляет отсутствующие правила приложений и PostApp, сохраняя enabled.
+    // Равнозначность задаёт вызывающий; enableExisting включает найденный
+    // выключенный дубликат только для включённого кандидата.
+    size_t AddMissingRules(std::vector<Rule> rules, bool (*same)(const Rule&, const Rule&),
+                           bool enableExisting = false);
     bool     Update(const Rule& r);
     bool     Remove(uint64_t id);
     // scope обязателен: у групп без пути (Global, PostApp) appPath пуст, и
