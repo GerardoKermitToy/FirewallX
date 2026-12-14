@@ -403,7 +403,8 @@ void Runtime::Configure(InterfaceHandler interfaceHandler, SourceHandler sourceH
 void Runtime::Sync(const std::vector<AppSocksSetting>& settings, bool active) {
     std::lock_guard lock(mutex_);
     if (stopping_) return;
-    if (settings_ == settings && active_ == active) return;
+    if (active_ == active && std::equal(settings_.begin(), settings_.end(), settings.begin(), settings.end(),
+        [](const auto& a, const auto& b) { return a.SameProxy(b); })) return;
     settings_ = settings;
     active_ = active;
     ++generation_;

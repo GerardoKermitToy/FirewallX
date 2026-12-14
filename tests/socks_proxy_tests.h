@@ -515,10 +515,27 @@ void TestStorageAndPolicies() {
     auto modified = setting;
     modified.endpoint = L"other.example:1080";
     Check(!store.SetSocksProxy(modified, &addresses, error), "enabled proxy fields were editable");
-    {
+    const auto beforeSources = sources.size();
+    const auto beforeInterfaces = interfaces.size();
+    modified = setting;
+    modified.blockOtherInterfaces = false;
+    database.Exec("CREATE TRIGGER reject_flag BEFORE INSERT ON app_socks BEGIN SELECT RAISE(ABORT, 'fixture'); END;");
+    Check(!store.SetSocksProxy(modified, nullptr, error) && store.GetSocksProxy(setting.appPath) == setting &&
+          store.preferredInterfaceConds() && database.Scalar("SELECT block_other_interfaces FROM app_socks;") == 1 &&
+          sources.size() == beforeSources && interfaces.size() == beforeInterfaces,
+          "failed block-flag save changed SOCKS restrictions or driver policies");
+    database.Exec("DROP TRIGGER reject_flag;");
+    for (bool block : {false, true}) {
+        setting.blockOtherInterfaces = block;
+        const auto version = store.version();
+        Check(store.SetSocksProxy(setting, nullptr, error) && store.GetSocksProxy(setting.appPath) == setting &&
+              store.version() != version && store.preferredInterfaceConds() == block &&
+              database.Scalar("SELECT block_other_interfaces FROM app_socks;") == static_cast<int>(block) &&
+              sources.size() == beforeSources && interfaces.size() == beforeInterfaces,
+              "changing the saved SOCKS block flag changed proxy policies or retained restrictions");
         RuleStore service;
         Check(service.LoadOnce(database.path, error) && service.GetSocksProxy(setting.appPath) == setting &&
-              service.Count() == ruleCount && service.preferredInterfaceConds(),
+              service.Count() == ruleCount && service.preferredInterfaceConds() == block,
               "service did not load complete SOCKS settings and interface restrictions");
     }
     HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, EventName(setting, true).c_str());
@@ -743,24 +760,45 @@ void TestReloadCancelsPendingSource() {
 }
 
 void TestMigration() {
-    RuleDbStorageTests::Database database;
-    std::wstring error;
-    Rule rule;
-    rule.id = 10;
-    rule.appPath = LR"(C:\SocksProxyTests\preserved.exe)";
-    rule.name = L"preserved rule";
-    rule.autoName = false;
-    {
-        RuleDb seed;
-        Check(seed.Open(database.path, error) && seed.SaveAll({rule}, error), "cannot prepare legacy database");
+    for (unsigned legacy = 0; legacy < 3; ++legacy) {
+        RuleDbStorageTests::Database database;
+        std::wstring error;
+        Rule rule;
+        rule.id = 10;
+        rule.appPath = LR"(C:\SocksProxyTests\preserved.exe)";
+        rule.name = L"preserved rule";
+        rule.autoName = false;
+        auto setting = Setting();
+        setting.username = L"имя";
+        setting.password = L"пароль";
+        setting.ipv6 = true;
+        setting.enabled = legacy == 2;
+        {
+            RuleDb seed;
+            Check(seed.Open(database.path, error) && seed.SaveAll({rule}, error, {}, {}, {setting}),
+                  "cannot prepare legacy database");
+        }
+        if (!legacy) database.Exec("DROP TABLE app_socks;");
+        else {
+            database.Exec("ALTER TABLE app_socks DROP COLUMN block_other_interfaces;");
+            RuleDb reader;
+            std::vector<AppSocksSetting> settings;
+            Check(reader.OpenReadOnly(database.path, error) && reader.LoadAppSocks(settings, error) &&
+                  settings.size() == 1 && settings.front() == setting,
+                  "read-only legacy SOCKS settings did not default to blocking other interfaces");
+        }
+        RuleStore store;
+        Check(store.LoadOnce(database.path, error) && store.Count() == 1,
+              "adding SOCKS schema removed existing rules");
+        Rule loaded;
+        Check(store.Get(rule.id, loaded) && loaded.appPath == rule.appPath && loaded.name == rule.name &&
+              database.Scalar("SELECT COUNT(*) FROM app_socks;") == (legacy ? 1 : 0) &&
+              (!legacy || (store.GetSocksProxy(setting.appPath) == setting &&
+                           database.Scalar("SELECT block_other_interfaces FROM app_socks;") == 1)),
+              "legacy migration changed preserved rules or SOCKS settings");
+        Check(store.GetSocksProxy(L"new application.exe").blockOtherInterfaces,
+              "new SOCKS settings did not default to blocking other interfaces");
     }
-    database.Exec("DROP TABLE app_socks;");
-    RuleStore store;
-    Check(store.LoadOnce(database.path, error) && store.Count() == 1,
-          "adding SOCKS schema removed existing rules");
-    Rule loaded;
-    Check(store.Get(rule.id, loaded) && loaded.appPath == rule.appPath && loaded.name == rule.name &&
-          database.Scalar("SELECT COUNT(*) FROM app_socks;") == 0, "legacy migration changed preserved rule");
 }
 
 void TestServiceRuntime() {
@@ -796,6 +834,13 @@ void TestServiceRuntime() {
             service.SetAppInterfacesActive(true);
             Check(WaitForSingleObject(applied, 5000) == WAIT_OBJECT_0 && calls == pass,
                   "service did not restore sources exactly once after driver ownership changed");
+        }
+        const auto readsBeforeToggle = reads;
+        for (bool block : {false, true}) {
+            setting.blockOtherInterfaces = block;
+            Check(service.SetSocksProxy(setting, nullptr, error) &&
+                  WaitForSingleObject(applied, 50) == WAIT_TIMEOUT && calls == 32 && reads == readsBeforeToggle,
+                  "changing the block flag woke the SOCKS worker or reapplied sources");
         }
         service.SetAppInterfacesActive(false);
     }

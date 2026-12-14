@@ -24,7 +24,7 @@ void RuleStore::SyncSocksLocked() {
     appSocksInterfaces_.clear();
     const auto snapshot = net::SharedNetworkInterfaces().GetSnapshot();
     for (const auto& setting : appSocks_) {
-        if (!setting.enabled || setting.appPath.empty()) continue;
+        if (!setting.enabled || !setting.blockOtherInterfaces || setting.appPath.empty()) continue;
         std::wstring name;
         SocksProxy::InterfaceName(setting, name);
         appSocksInterfaces_[HashTextNoCase(setting.appPath)].push_back(
@@ -91,13 +91,14 @@ bool RuleStore::SetSocksProxy(AppSocksSetting setting, const SocksProxy::Address
         return EqualNoCase(value.appPath, setting.appPath);
     });
     if (found == appSocks_.end() && setting.endpoint.empty() && setting.username.empty() &&
-        setting.password.empty() && !setting.ipv6 && !setting.enabled) return true;
+        setting.password.empty() && !setting.ipv6 && !setting.enabled && setting.blockOtherInterfaces) return true;
     const std::wstring path = setting.appPath;
     const auto previous = appSocks_;
     const auto interfaces = AppInterfaceSettingsLocked();
     const auto old = found == appSocks_.end() ? AppSocksSetting{} : *found;
-    if (old.enabled && setting.enabled && old != setting) return false;
+    if (old.enabled && setting.enabled && !old.SameProxy(setting)) return false;
     if (!ready && setting == old) return true;
+    if (setting.enabled && (!SocksProxy::Valid(setting) || (!old.enabled && !ready))) return false;
     uint64_t oldLuid = 0;
     for (const auto& preference : interfaces) {
         if (!EqualNoCase(preference.appPath, setting.appPath) || preference.interfaceName.empty()) continue;
@@ -105,8 +106,7 @@ bool RuleStore::SetSocksProxy(AppSocksSetting setting, const SocksProxy::Address
         const auto* entry = snapshot ? snapshot->FindActiveByName(preference.interfaceName) : nullptr;
         oldLuid = entry ? entry->luid : 0;
     }
-    if (setting.enabled) {
-        if (!ready || !SocksProxy::Valid(setting)) return false;
+    if (setting.enabled && ready) {
         const DWORD status = socksRuntime_.Apply(setting.appPath, *ready, oldLuid);
         if (status) {
             error = LoadStringResFmt(IDS_SOCKS_ERROR_FMT, status, FormatWinError(status).c_str());
@@ -118,7 +118,7 @@ bool RuleStore::SetSocksProxy(AppSocksSetting setting, const SocksProxy::Address
     }
     if (found == appSocks_.end()) appSocks_.push_back(std::move(setting));
     else *found = std::move(setting);
-    if (!ready && old.enabled) {
+    if (!ready && old.enabled && !setting.enabled) {
         SyncSocksLocked();
         socksRuntime_.Clear(path);
         if (stopUnused) StopUnusedSocksProxyLocked(old);
@@ -126,11 +126,12 @@ bool RuleStore::SetSocksProxy(AppSocksSetting setting, const SocksProxy::Address
     if (db_ && !db_->SaveAll(rules_, error, InheritanceSettingsLocked(), AppInterfaceSettingsLocked(), appSocks_)) {
         dbErr_ = error;
         // Отключение остаётся выполненным и при ошибке сохранения; окон не показываем.
-        if (!ready) { ++version_; SyncSocksLocked(); return false; }
-        socksRuntime_.Restore(path, oldLuid);
+        if (!ready && !setting.enabled) { ++version_; SyncSocksLocked(); return false; }
+        if (ready) socksRuntime_.Restore(path, oldLuid);
         appSocks_ = previous;
-        LoadAppInterfacesLocked(interfaces);
+        if (ready) LoadAppInterfacesLocked(interfaces);
         ++version_;
+        SyncSocksLocked();
         return false;
     }
     dbErr_.clear();
@@ -159,7 +160,7 @@ bool RuleStore::RestoreSocksProxy(const AppSocksSetting& setting, const std::wst
     const AppSocksSetting replaced = found == settings.end() ? AppSocksSetting{} : *found;
     // Пустая исходная настройка не оставляет новую запись после отмены редактора.
     if (setting.endpoint.empty() && setting.username.empty() && setting.password.empty() &&
-        !setting.ipv6 && !setting.enabled) {
+        !setting.ipv6 && !setting.enabled && setting.blockOtherInterfaces) {
         if (found != settings.end()) settings.erase(found);
     } else if (found == settings.end()) settings.push_back(setting);
     else *found = setting;

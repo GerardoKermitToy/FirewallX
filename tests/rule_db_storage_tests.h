@@ -353,12 +353,13 @@ void TestFutureSchemaFields() {
     Check(loaded.size() == 1 && maxId == 41 && loaded.front().name == L"preserved rule" &&
           inheritance.size() == 1 && inheritance.front().mode == RuleInheritance::Enabled &&
           interfaces.size() == 2 && socks.size() == 1 && socks.front().username == L"user" &&
-          socks.front().password == L"password" && socks.front().ipv6 && !socks.front().enabled,
+          socks.front().password == L"password" && socks.front().ipv6 && !socks.front().enabled &&
+          socks.front().blockOtherInterfaces,
           "discarding future schema fields lost compatible rules or application settings");
     Check(database.Scalar("PRAGMA user_version;") == 8 &&
           database.Scalar("SELECT COUNT(*) FROM pragma_table_info('rules');") == 20 &&
           database.Scalar("SELECT COUNT(*) FROM pragma_table_info('app_inheritance');") == 2 &&
-          database.Scalar("SELECT COUNT(*) FROM pragma_table_info('app_socks');") == 6,
+          database.Scalar("SELECT COUNT(*) FROM pragma_table_info('app_socks');") == 7,
           "newer schema retained unsupported fields");
     // Обязательные будущие поля больше не мешают обычному сохранению.
     Check(rules.SaveAll(loaded, error, inheritance, interfaces, socks),

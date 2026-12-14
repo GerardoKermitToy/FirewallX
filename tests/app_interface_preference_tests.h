@@ -484,6 +484,18 @@ void TestSocksOtherInterfaces() {
             check(false);
             query.remoteAddr = Ip4(198, 51, 100, 1);
             check(true);
+            const auto sourcesBeforeToggle = sourceCalls;
+            const auto commandsBeforeToggle = probe.Commands().size();
+            for (bool block : {false, true, false, true}) {
+                version = store.version();
+                setting.blockOtherInterfaces = block;
+                Check(store.SetSocksProxy(setting, nullptr, error) && store.version() != version &&
+                      store.preferredInterfaceConds() == block && store.GetSocksProxy(kInterfaceApp) == setting,
+                      "SOCKS block flag was not applied independently of proxy activation");
+                check(block);
+                Check(sourceCalls == sourcesBeforeToggle && probe.Commands().size() == commandsBeforeToggle,
+                      "changing the SOCKS block flag reapplied source or interface policies");
+            }
             setting.enabled = false;
             Check(store.SetSocksProxy(setting, nullptr, error) && !store.preferredInterfaceConds(),
                   "disabled SOCKS retained its interface restriction");

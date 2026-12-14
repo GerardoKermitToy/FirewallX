@@ -294,6 +294,11 @@ void TestSocksInterfaceIngest() {
         request.key.remote = remote;
         receive(nextId++, 0, pmkext::Verdict::Block, true,
                 policy == FirewallPolicy::BlockAll || policy == FirewallPolicy::AllowAll);
+        for (bool block : {false, true}) {
+            setting.blockOtherInterfaces = block;
+            Check(rules.SetSocksProxy(setting, nullptr, error), "cannot change SOCKS ingest block flag");
+            receive(nextId++, 0, block ? pmkext::Verdict::Block : baseline, block);
+        }
         setting.enabled = false;
         Check(rules.SetSocksProxy(setting, nullptr, error), "cannot disable SOCKS ingest fixture");
         receive(nextId++, 0, baseline, false);

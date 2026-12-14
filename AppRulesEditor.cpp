@@ -298,7 +298,16 @@ protected:
             if (code == BN_CLICKED) excludeTransit = Checked(id);
             return true;
         case IDC_BLOCK_OTHER_INTERFACES:
-            if (code == BN_CLICKED) blockOtherInterfaces = Checked(id);
+            if (code == BN_CLICKED) {
+                if (socks.enabled) {
+                    auto changed = socks;
+                    changed.blockOtherInterfaces = Checked(id);
+                    std::wstring error;
+                    if (!store->SetSocksProxy(changed, nullptr, error)) ShowSocksError(error);
+                    socks = store->GetSocksProxy(appPath);
+                    UpdateSocksControls();
+                } else blockOtherInterfaces = Checked(id);
+            }
             return true;
         case IDC_PREFERRED_INTERFACE:
             if (code == CBN_SELCHANGE) {
@@ -536,7 +545,8 @@ private:
         Enable(IDC_SOCKS_ENABLE, !busy);
         SetChecked(IDC_SOCKS_ENABLE, socks.enabled && !busy);
         Enable(IDC_PREFERRED_INTERFACE, !locked);
-        Enable(IDC_BLOCK_OTHER_INTERFACES, !locked && !preferredInterface.empty());
+        SetChecked(IDC_BLOCK_OTHER_INTERFACES, socks.enabled ? socks.blockOtherInterfaces : blockOtherInterfaces);
+        Enable(IDC_BLOCK_OTHER_INTERFACES, !busy && (socks.enabled || !preferredInterface.empty()));
         const int editorControls[] = {IDOK, IDCANCEL, IDC_NEW, IDC_LIST, IDC_EXPLAIN, IDC_INHERITANCE, IDC_INHERITANCE_NEVER};
         for (int id : editorControls) Enable(id, !busy);
         SyncSelection();
@@ -611,7 +621,6 @@ private:
             socks = startingSocks_;
             preferredInterface.clear();
             blockOtherInterfaces = false;
-            SetChecked(IDC_BLOCK_OTHER_INTERFACES, false);
             RefreshPreferredInterfaces();
         } else {
             // Подготовка уже могла запустить процесс. После отказа политики или БД

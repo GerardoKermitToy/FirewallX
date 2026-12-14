@@ -86,7 +86,8 @@ const char* kAppSocksSchema =
     "CREATE TABLE IF NOT EXISTS app_socks ("
     " app_path TEXT PRIMARY KEY NOT NULL,"
     " endpoint TEXT NOT NULL, username TEXT NOT NULL, password TEXT NOT NULL,"
-    " ipv6 INTEGER NOT NULL, enabled INTEGER NOT NULL"
+    " ipv6 INTEGER NOT NULL, enabled INTEGER NOT NULL,"
+    " block_other_interfaces INTEGER NOT NULL DEFAULT 1"
     ");";
 
 const char* kInsert =
@@ -152,6 +153,14 @@ bool EnsureTable(sqlite3* db, const TableSchema& schema, std::wstring& error) {
     const int kind = ScalarInt(db, kindSql.c_str(), -1);
     if (kind < 0) { error = SqlError(db); return false; }
     if (kind == 0) return RunSql(db, schema.create, error);
+    if (kind == 1 && name == "app_socks") {
+        const int hasBlock = ScalarInt(db,
+            "SELECT COUNT(*) FROM pragma_table_xinfo('app_socks') WHERE name='block_other_interfaces' COLLATE NOCASE;", -1);
+        if (hasBlock < 0) { error = SqlError(db); return false; }
+        // Старые SOCKS-настройки сохраняем с прежней включённой блокировкой.
+        if (!hasBlock && !RunSql(db,
+            "ALTER TABLE app_socks ADD COLUMN block_other_interfaces INTEGER NOT NULL DEFAULT 1;", error)) return false;
+    }
 
     std::string select = "SELECT " + std::string(schema.columns) + " FROM main." + name;
     if (name == "rules") select += " WHERE typeof(id)='integer'";
@@ -203,7 +212,7 @@ bool EnsureSchema(sqlite3* db, std::wstring& error) {
         {"app_inheritance", kInheritanceSchema, "app_path, mode"},
         {"app_interfaces", kAppInterfaceSchema, "app_path, interface_name"},
         {"app_interface_blocks", kAppInterfaceBlockSchema, "app_path"},
-        {"app_socks", kAppSocksSchema, "app_path, endpoint, username, password, ipv6, enabled"},
+        {"app_socks", kAppSocksSchema, "app_path, endpoint, username, password, ipv6, enabled, block_other_interfaces"},
     };
     for (const auto& table : tables)
         if (!EnsureTable(db, table, error)) return rollback();
@@ -558,8 +567,13 @@ bool RuleDb::LoadAppSocks(std::vector<AppSocksSetting>& out, std::wstring& error
     out.clear();
     if (!db_) { error = LoadStringRes(IDS_DBERR_RULES_CLOSED); return false; }
     sqlite3_stmt* st = nullptr;
-    if (sqlite3_prepare_v2(db_, "SELECT app_path, endpoint, username, password, ipv6, enabled FROM app_socks;",
-                           -1, &st, nullptr) != SQLITE_OK) {
+    const int hasBlock = ScalarInt(db_,
+        "SELECT COUNT(*) FROM pragma_table_xinfo('app_socks') WHERE name='block_other_interfaces' COLLATE NOCASE;", -1);
+    if (hasBlock < 0) { error = LastError(); return false; }
+    // Чтение без миграции нужно в том числе при завершении службы со старой БД.
+    const std::string select = "SELECT app_path, endpoint, username, password, ipv6, enabled, " +
+        std::string(hasBlock ? "block_other_interfaces" : "1") + " FROM app_socks;";
+    if (sqlite3_prepare_v2(db_, select.c_str(), -1, &st, nullptr) != SQLITE_OK) {
         error = LastError();
         return false;
     }
@@ -571,6 +585,7 @@ bool RuleDb::LoadAppSocks(std::vector<AppSocksSetting>& out, std::wstring& error
         setting.username = ColumnText(st, 2);
         setting.ipv6 = sqlite3_column_int(st, 4) != 0;
         setting.enabled = sqlite3_column_int(st, 5) != 0;
+        setting.blockOtherInterfaces = sqlite3_column_int(st, 6) != 0;
         setting.password = ColumnText(st, 3);
         if (!setting.appPath.empty()) out.push_back(std::move(setting));
     }
@@ -716,8 +731,8 @@ bool RuleDb::SaveAll(const std::vector<Rule>& rules, std::wstring& error,
         Exec("ROLLBACK;", ignored);
         return false;
     }
-    const char* insertSocks = "INSERT INTO app_socks(app_path, endpoint, username, password, ipv6, enabled)"
-                              " VALUES (?1, ?2, ?3, ?4, ?5, ?6);";
+    const char* insertSocks = "INSERT INTO app_socks(app_path, endpoint, username, password, ipv6, enabled, block_other_interfaces)"
+                              " VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);";
     if (sqlite3_prepare_v2(db_, insertSocks, -1, &st, nullptr) != SQLITE_OK) {
         error = LastError();
         std::wstring ignored;
@@ -731,7 +746,8 @@ bool RuleDb::SaveAll(const std::vector<Rule>& rules, std::wstring& error,
             BindText(st, 2, setting.endpoint) != SQLITE_OK ||
             BindText(st, 3, setting.username) != SQLITE_OK || BindText(st, 4, setting.password) != SQLITE_OK ||
             sqlite3_bind_int(st, 5, setting.ipv6) != SQLITE_OK ||
-            sqlite3_bind_int(st, 6, setting.enabled) != SQLITE_OK || sqlite3_step(st) != SQLITE_DONE) {
+            sqlite3_bind_int(st, 6, setting.enabled) != SQLITE_OK ||
+            sqlite3_bind_int(st, 7, setting.blockOtherInterfaces) != SQLITE_OK || sqlite3_step(st) != SQLITE_DONE) {
             error = LastError();
             ok = false;
             break;

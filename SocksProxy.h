@@ -12,6 +12,13 @@ struct AppSocksSetting {
     std::wstring password;
     bool ipv6 = false;
     bool enabled = false;
+    bool blockOtherInterfaces = true;
+    // Смена блокировки не меняет туннель и не требует повторного применения source.
+    bool SameProxy(const AppSocksSetting& other) const {
+        return appPath == other.appPath && endpoint == other.endpoint &&
+            username == other.username && password == other.password &&
+            ipv6 == other.ipv6 && enabled == other.enabled;
+    }
     bool operator==(const AppSocksSetting&) const = default;
 };
 

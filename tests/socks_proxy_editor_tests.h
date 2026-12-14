@@ -9,7 +9,8 @@ namespace {
 struct SocksEditorProbe {
     static inline SocksEditorProbe* active = nullptr;
     bool inspected = false, completed = false, correct = true;
-    bool restoreEnabled = false, failPreparation = false, dismissedError = false;
+    bool restoreEnabled = false, failPreparation = false, dismissedError = false, blockSocks = true;
+    RuleStore* store = nullptr;
     unsigned sourceCalls = 0, firstFailureLine = 0, completions = 0;
     HWND window = nullptr;
     HANDLE stop = nullptr, ready = nullptr;
@@ -91,8 +92,14 @@ struct SocksEditorProbe {
                 PostMessageW(window, WM_COMMAND, IDCANCEL, 0);
             } else {
                 probe.Expect(SendDlgItemMessageW(window, 416, BM_GETCHECK, 0, 0) == BST_CHECKED);
-                for (int id : {412, 414, 417, 418, 419, 420})
+                for (int id : {412, 417, 418, 419, 420})
                     probe.Expect(!IsWindowEnabled(GetDlgItem(window, id)));
+                probe.Expect(IsWindowEnabled(GetDlgItem(window, 414)) != FALSE &&
+                             (SendDlgItemMessageW(window, 414, BM_GETCHECK, 0, 0) == BST_CHECKED) == probe.blockSocks);
+                SendDlgItemMessageW(window, 414, BM_CLICK, 0, 0);
+                probe.Expect(probe.store->GetSocksProxy(LR"(C:\SocksProxyTests\editor.exe)").blockOtherInterfaces ==
+                             !probe.blockSocks && probe.sourceCalls == 1 &&
+                             WaitForSingleObject(probe.stop, 0) == WAIT_TIMEOUT);
                 probe.Expect(probe.sourceCalls == 1);
                 SendDlgItemMessageW(window, 416, BM_CLICK, 0, 0);
                 probe.Expect(SendDlgItemMessageW(window, 416, BM_GETCHECK, 0, 0) == BST_UNCHECKED);
@@ -755,8 +762,9 @@ void TestSocksProxyWintunSignature() {
 
 void TestSocksProxyEditor() {
     AppRulesEditor::SetWintunSignatureTestPath(TrustedSocksSignatureFixture());
-    for (unsigned scenario = 0; scenario < 3; ++scenario) {
+    for (bool blockSocks : {false, true}) for (unsigned scenario = 0; scenario < 3; ++scenario) {
         SocksEditorProbe probe;
+        probe.blockSocks = blockSocks;
         probe.restoreEnabled = scenario == 1;
         probe.failPreparation = scenario == 2;
         probe.endpoint = L"FX-Socks-UI-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
@@ -768,6 +776,7 @@ void TestSocksProxyEditor() {
         setting.username = L"test user";
         setting.password = L"test password";
         setting.ipv6 = true;
+        setting.blockOtherInterfaces = blockSocks;
         std::wstring name;
         Check(SocksProxy::InterfaceName(setting, name), "cannot build UI proxy alias");
         probe.ready = CreateEventW(nullptr, TRUE, FALSE, (L"Global\\WintunSocks.Completed." + name).c_str());
@@ -778,6 +787,7 @@ void TestSocksProxyEditor() {
         SocksEditorProbe::active = &probe;
         {
             RuleStore store;
+            probe.store = &store;
             store.SetAppInterfaceHandler([](const auto&, uint64_t) { return true; }, [] { return true; });
             store.SetAppSourceHandler([&](const auto&, const auto& addresses) {
                 ++probe.sourceCalls;
@@ -821,6 +831,7 @@ void TestSocksProxyEditor() {
                           << ", accepted=" << accepted << '\n';
             Check(accepted == (scenario == 0) && probe.inspected && probe.completed && probe.correct &&
                   saved.enabled == probe.restoreEnabled && saved.ipv6 && saved.endpoint == probe.endpoint &&
+                  saved.blockOtherInterfaces == (scenario == 0 ? !blockSocks : blockSocks) &&
                   saved.username == L"test user" && saved.password == L"test password" && store.Count() == 2,
                   "SOCKS editor busy locks, close guard, completion unlock or persistence failed");
         }
