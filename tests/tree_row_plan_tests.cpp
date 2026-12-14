@@ -193,6 +193,80 @@ void TestNumberFormatting() {
     for (int i = 0; i < 10000; ++i) verify(random());
 }
 
+void TestProcessHierarchy() {
+    const size_t none = TreeRowPlan::kNoParent;
+    // Исходный порядок: внук, ребёнок, корень, сосед, отдельный корень.
+    const std::vector<size_t> parents{1, 2, none, 2, none};
+    TreeRowPlan plan(false);
+    for (size_t i = 0; i < parents.size(); ++i)
+        plan.AddGroup({i, 1, true}, [](size_t) { return false; });
+    plan.ArrangeTree(parents);
+    const auto& groups = plan.groups();
+    Check(groups.size() == 5 && plan.rowCount() == 10, "tree lost groups or connections");
+    Check(groups[0].source == 2 && groups[1].source == 1 && groups[2].source == 0 &&
+          groups[3].source == 3 && groups[4].source == 4, "tree preorder is incorrect");
+    Check(groups[0].parent == none && groups[1].parent == 0 && groups[2].parent == 1 &&
+          groups[3].parent == 0 && groups[4].parent == none &&
+          groups[2].depth == 2 && groups[3].depth == 1, "tree parent indices or depth are incorrect");
+    Check(groups[0].hasProcessChildren && groups[1].hasProcessChildren &&
+          !groups[2].hasProcessChildren && !groups[1].lastChild && groups[3].lastChild,
+          "tree branches or sibling guides are incorrect");
+
+    TreeRowPlan collapsed(false);
+    for (size_t i = 0; i < parents.size(); ++i)
+        collapsed.AddGroup({i, 1, i != 1}, [](size_t) { return false; });
+    collapsed.ArrangeTree(parents);
+    Check(collapsed.groups().size() == 4 && collapsed.rowCount() == 7 &&
+          collapsed.groups()[1].source == 1 && !collapsed.groups()[1].expanded &&
+          collapsed.groups()[1].hasProcessChildren && collapsed.groups()[2].source == 3,
+          "collapsing a process did not hide its entire subtree");
+
+    TreeRowPlan filtered(true);
+    for (size_t i = 0; i < parents.size(); ++i)
+        filtered.AddGroup({i, 1, false, false, false}, [i](size_t) { return i == 0; });
+    filtered.ArrangeTree(parents);
+    Check(filtered.groups().size() == 3 && filtered.rowCount() == 4 &&
+          filtered.groups()[0].source == 2 && filtered.groups()[0].childCount == 0 &&
+          filtered.groups()[1].source == 1 && filtered.groups()[1].expanded &&
+          filtered.groups()[2].source == 0 && filtered.groups()[2].childCount == 1,
+          "filter did not retain ancestors or exposed their rejected connections");
+
+    TreeRowPlan empty(true);
+    empty.ArrangeTree(parents);
+    Check(empty.groups().empty() && empty.rowCount() == 0, "empty tree filter added ancestors");
+
+    const std::vector<size_t> cyclic{1, 2, 0, 3, 999};
+    TreeRowPlan damaged(false);
+    for (size_t i = 0; i < cyclic.size(); ++i)
+        damaged.AddGroup({i, 0, true}, [](size_t) { return false; });
+    damaged.ArrangeTree(cyclic);
+    Check(damaged.groups().size() == cyclic.size(), "cyclic tree lost processes");
+    for (size_t i = 0; i < damaged.groups().size(); ++i)
+        Check(damaged.groups()[i].parent == none || damaged.groups()[i].parent < i,
+              "cyclic or missing parent was not made safe");
+}
+
+void TestDeepProcessHierarchy() {
+    constexpr size_t count = 100000;
+    std::vector<size_t> parents(count);
+    parents[0] = TreeRowPlan::kNoParent;
+    TreeRowPlan plan(false);
+    for (size_t i = count; i-- > 0;) {
+        if (i) parents[i] = i - 1;
+        plan.AddGroup({i, 0, true}, [](size_t) { return false; });
+    }
+    plan.ArrangeTree(parents);
+    Check(plan.groups().size() == count && plan.rowCount() == count &&
+          plan.groups().front().source == 0 && plan.groups().back().depth == count - 1,
+          "deep process tree was recursive or lost ordering");
+    TreeRowPlan filtered(true);
+    filtered.AddGroup({count - 1, 1, false, false, true}, [](size_t) { return false; });
+    filtered.ArrangeTree(parents);
+    Check(filtered.groups().size() == count && filtered.rowCount() == count + 1 &&
+          filtered.groups().back().parent == count - 2,
+          "deep filtered ancestry was recursive or lost context");
+}
+
 void TestSharedMatchAndEarlyExit() {
     TreeRowPlan shared(true);
     shared.AddGroup({1, 100000, false, false, true}, [](size_t) -> bool {
@@ -220,6 +294,8 @@ int main() {
         TestExactStorageAndEmptyResult();
         TestNumberFormatting();
         TestSharedMatchAndEarlyExit();
+        TestProcessHierarchy();
+        TestDeepProcessHierarchy();
         std::cout << "tree row plan tests passed\n";
         return 0;
     } catch (const std::exception& error) {

@@ -174,6 +174,52 @@ struct StorageTestAccess {
                   "interface display resolved or cached a fictitious process");
     }
 
+    static POINT ProcessExpanderPoint(const TreeList& tree, int index) {
+        RECT cell{};
+        CheckTray(ListView_GetSubItemRect(tree.hwnd_, index, 0, LVIR_BOUNDS, &cell),
+                  "nested process has no first-column rectangle");
+        return {cell.left + tree.TreeIndent(tree.rows_[static_cast<size_t>(index)]) +
+                    tree.Scaled(2) + tree.GlyphCell() / 2,
+                (cell.top + cell.bottom) / 2};
+    }
+
+    static void TestProcessTreeMetrics(TreeList& tree, int index, UINT dpi) {
+        tree.dpi_ = dpi;
+        tree.ApplyStyle();
+        tree.RecomputeFirstColumnIdeal();
+        const auto& row = tree.rows_[static_cast<size_t>(index)];
+        CheckTray(row.depth == 2 && tree.TreeIndent(row) == 2 * tree.GlyphCell() &&
+                  tree.col0Ideal_ >= tree.TreeIndent(row) + tree.TextLeft(true) +
+                      tree.MeasureText(row.col[ColProcess], true),
+                  "tree indentation or first-column autosizing ignored DPI and depth");
+        RECT client{}, cell{};
+        GetClientRect(tree.hwnd_, &client);
+        CheckTray(ListView_GetSubItemRect(tree.hwnd_, index, 0, LVIR_BOUNDS, &cell),
+                  "nested process has no drawing rectangle");
+        HDC screen = GetDC(tree.hwnd_);
+        HDC dc = CreateCompatibleDC(screen);
+        HBITMAP bitmap = CreateCompatibleBitmap(screen, client.right, client.bottom);
+        ReleaseDC(tree.hwnd_, screen);
+        CheckTray(dc && bitmap, "cannot create process tree drawing surface");
+        const HGDIOBJ old = SelectObject(dc, bitmap);
+        FillRect(dc, &client, GetSysColorBrush(COLOR_WINDOW));
+        tree.paintCol0W_ = ListView_GetColumnWidth(tree.hwnd_, 0);
+        tree.paintThemed_ = IsAppThemed() != FALSE;
+        NMLVCUSTOMDRAW draw{};
+        draw.nmcd.hdc = dc;
+        draw.nmcd.dwItemSpec = static_cast<DWORD_PTR>(index);
+        tree.PaintFirstColumn(&draw);
+        const auto& parent = tree.rows_[static_cast<size_t>(row.parentRow)];
+        const int x = cell.left + tree.TreeIndent(parent) + tree.Scaled(2) + tree.GlyphCell() / 2;
+        const COLORREF guide = GetPixel(dc, x, cell.top + 1);
+        LOGBRUSH brush{};
+        GetObjectW(tree.brGuide_, sizeof(brush), &brush);
+        SelectObject(dc, old);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+        CheckTray(guide == brush.lbColor, "nested process guide was not painted in the existing palette");
+    }
+
     static void TestReasonTip(TreeList& tree, int index) {
         auto& reason = tree.rows_[static_cast<size_t>(index)].col[ColReason];
         const std::wstring saved = reason;
@@ -1212,6 +1258,157 @@ struct AppStorageTestAccess {
         std::cout << "GeoIP flags: countries, unknown country, cache, resources, missing families, tooltip, RTL, DPI and skins passed\n";
     }
 
+    static void TestProcessTree(App& app) {
+        auto& table = pmkext::ProcessTable::Instance();
+        table.clear();
+        const pmkext::ProcessCreated events[] = {
+            {61008, 61004}, {61004, 61000}, {61000, 0}, {61012, 61000}, {61016, 99999}};
+        table.applyCreated(events, static_cast<uint32_t>(std::size(events)));
+        Snapshot snapshot;
+        snapshot.displayReady = true;
+        snapshot.procs.reset(7);
+        snapshot.conns.reset(7);
+        snapshot.connCount = 7;
+        const DWORD pids[]{61008, 61004, 61000, 61012, 61016, 61000, 61004};
+        for (size_t i = 0; i < 7; ++i) {
+            ProcItem& p = snapshot.procs[i];
+            p.group = i == 5 ? TrafficGroupKey::Ndis(pids[i]) : TrafficGroupKey::Host(pids[i]);
+            p.ownerAmbiguous = i == 6;
+            p.name = i == 0 ? L"needle.exe" : L"process-" + std::to_wstring(i) + L".exe";
+            p.conns = {snapshot.conns.data() + i, 1};
+            p.order = i;
+            ConnItem& c = snapshot.conns[i];
+            c.flowGeneration = 100 + i;
+            c.pid = p.group.pid();
+            IpAddr local{}, remote{};
+            local.family = remote.family = AF_INET;
+            remote.b[0] = 192; remote.b[1] = 0; remote.b[2] = 2; remote.b[3] = 1;
+            c.key = MakeFlowKey(Proto::Tcp, local, remote, static_cast<uint16_t>(40000 + i), 443);
+        }
+        app.snap_ = std::move(snapshot);
+        app.filterText_.clear();
+        app.ResetSort();
+        Settings::SetBool(Settings::Key::kListProcessTreeExpanded, true);
+        app.BuildMenu();
+        app.list_.onColumnClick = [&](int col) { app.SortColumn(col); };
+        app.list_.onToggle = [&](int row) {
+            const auto& key = app.list_.rows()[static_cast<size_t>(row)].key;
+            const uint64_t identity = ProcIdentity(key.group, key.ownerAmbiguous);
+            if (!app.expansionOverrides_.erase(identity)) app.expansionOverrides_.insert(identity);
+            app.RebuildRows();
+        };
+        const auto clickHeader = [&](int column) {
+            NMLISTVIEW event{};
+            event.hdr = {app.list_.hwnd(), kListId, LVN_COLUMNCLICK};
+            event.iSubItem = column;
+            LRESULT result = 0;
+            CheckTray(app.list_.OnNotify(&event.hdr, result), "column click was not handled");
+        };
+        const auto indexOf = [&](DWORD pid) {
+            for (size_t i = 0; i < app.list_.rows().size(); ++i) {
+                const auto& row = app.list_.rows()[i];
+                if (row.isGroup && row.key.group == TrafficGroupKey::Host(pid) && !row.key.ownerAmbiguous)
+                    return static_cast<int>(i);
+            }
+            return -1;
+        };
+        clickHeader(ColProcess);
+        CheckTray(app.sortCol_ == kSortProcessTree && app.list_.rows().size() == 14 &&
+                  Settings::GetBool(Settings::Key::kListProcessTree, false) &&
+                  (GetMenuState(app.menu_, IDM_PROCESS_TREE, MF_BYCOMMAND) & MF_CHECKED),
+                  "first process header click did not enable and persist the tree or check its menu item");
+        const int root = indexOf(61000), child = indexOf(61004), grandchild = indexOf(61008);
+        CheckTray(root == 0 && child == 2 && grandchild == 4 &&
+                  app.list_.rows()[static_cast<size_t>(child)].parentRow == root &&
+                  app.list_.rows()[static_cast<size_t>(grandchild)].parentRow == child &&
+                  app.list_.rows()[static_cast<size_t>(grandchild + 1)].groupRow == grandchild,
+                  "nested processes or their connection owners are incorrect");
+        for (const auto& row : app.list_.rows())
+            if (row.isGroup && (row.key.group.isNdis() || row.key.ownerAmbiguous || row.key.group.pid() == 61016))
+                CheckTray(row.depth == 0 && row.parentRow == -1, "unknown owner or interface was nested as a process");
+        MoveWindow(app.list_.hwnd(), 0, 0, 1100, 350, TRUE);
+        for (ListSkin skin : {ListSkin::Classic, ListSkin::Modern}) {
+            app.list_.SetSkin(skin);
+            for (UINT dpi : {96u, 144u, 192u})
+                StorageTestAccess::TestProcessTreeMetrics(app.list_, grandchild, dpi);
+        }
+        app.list_.OnDpiChanged();
+
+        NMITEMACTIVATE toggle{};
+        toggle.hdr = {app.list_.hwnd(), kListId, NM_CLICK};
+        toggle.iItem = child;
+        toggle.ptAction = StorageTestAccess::ProcessExpanderPoint(app.list_, child);
+        LRESULT result = 0;
+        app.list_.OnNotify(&toggle.hdr, result);
+        CheckTray(indexOf(61008) == -1 && app.list_.rows().size() == 11 &&
+                  app.connectionText_.size() == 5,
+                  "nested collapse retained descendants, their connections or their text cache");
+        app.list_.Select(child);
+        NMLVKEYDOWN key{};
+        key.hdr = {app.list_.hwnd(), kListId, LVN_KEYDOWN};
+        key.wVKey = VK_SUBTRACT;
+        app.list_.OnNotify(&key.hdr, result);
+        CheckTray(app.list_.Selected() == root, "left navigation did not select the parent process");
+
+        app.filterText_ = L"needle.exe";
+        app.RebuildRows();
+        CheckTray(app.list_.rows().size() == 4 && indexOf(61008) == 2 &&
+                  app.list_.rows()[0].expanded && app.list_.rows()[1].expanded &&
+                  app.list_.rows()[2].isGroup && app.list_.rows()[3].groupRow == 2,
+                  "filter did not expose a matching process with its collapsed ancestors");
+        app.filterText_ = L"no-such-process-tree-row";
+        app.RebuildRows();
+        CheckTray(app.list_.rows().empty(), "empty tree filter retained process rows");
+        app.filterText_.clear();
+        app.expansionOverrides_.clear();
+        app.RebuildRows();
+        app.list_.Select(indexOf(61008));
+        app.selKey_ = app.list_.rows()[static_cast<size_t>(app.list_.Selected())].key;
+        app.selValid_ = true;
+        const auto selected = app.selKey_;
+        clickHeader(ColProcess);
+        CheckTray(app.sortCol_ == ColProcess && app.sortAsc_ &&
+                  !(GetMenuState(app.menu_, IDM_PROCESS_TREE, MF_BYCOMMAND) & MF_CHECKED),
+                  "tree did not advance to ascending process names");
+        clickHeader(ColProcess);
+        CheckTray(app.sortCol_ == ColProcess && !app.sortAsc_, "process names did not advance to descending");
+        clickHeader(ColProcess);
+        CheckTray(app.sortCol_ == kSortNatural, "process header did not restore arrival order");
+        app.WndProc(app.hwnd_, WM_COMMAND, IDM_PROCESS_TREE, 0);
+        CheckTray(app.sortCol_ == kSortProcessTree && app.selValid_ && app.selKey_ == selected &&
+                  app.list_.rows()[static_cast<size_t>(app.list_.Selected())].key == selected,
+                  "View menu did not restore the tree or changed the selected process");
+        app.WndProc(app.hwnd_, WM_COMMAND, IDM_COLLAPSE_ALL, 0);
+        CheckTray(app.list_.rows().size() == 4 &&
+                  !Settings::GetBool(Settings::Key::kListProcessTreeExpanded, true),
+                  "collapse all did not hide process branches or persist tree expansion");
+        app.WndProc(app.hwnd_, WM_COMMAND, IDM_EXPAND_ALL, 0);
+        CheckTray(app.list_.rows().size() == 14, "expand all did not restore process branches");
+        clickHeader(ColSent);
+        CheckTray(app.sortCol_ == ColSent && !Settings::GetBool(Settings::Key::kListProcessTree, true),
+                  "another sort column retained the hierarchy mode");
+        for (const auto& row : app.list_.rows()) CheckTray(row.depth == 0, "flat sorting retained tree indentation");
+
+        size_t languageCount = 0;
+        const UiLangInfo* languages = UiLangs(languageCount);
+        for (size_t i = 0; i < languageCount; ++i) {
+            SetUiLang(languages[i].lang);
+            CheckTray(!LoadStringRes(IDS_MENU_VIEW_PROCESS_TREE).empty(), "process tree menu translation is missing");
+        }
+        SetUiLang(UiLang::English);
+        app.ResetSort();
+        app.expansionOverrides_.clear();
+        app.list_.onColumnClick = nullptr;
+        app.list_.onToggle = nullptr;
+        SetMenu(app.hwnd_, nullptr);
+        Ui::CleanupMenuBitmaps(app.menu_);
+        DestroyMenu(app.menu_);
+        app.menu_ = app.policyMenu_ = nullptr;
+        app.menuSigValid_ = false;
+        table.clear();
+        std::cout << "process tree: header cycle, View menu, nesting, filter, selection, branches, DPI, skins and translations passed\n";
+    }
+
     static void Test() {
         App app;
         app.inst_ = GetModuleHandleW(nullptr);
@@ -1247,6 +1444,7 @@ struct AppStorageTestAccess {
         CheckTray(app.WindowShown(), "manual startup did not show the window");
         TestBlacklistReason(app);
         TestPreferredInterfaceReason(app);
+        TestProcessTree(app);
 
         // Фильтр, сортировка и ручное раскрытие должны пережить освобождение строк.
         app.filterText_ = L"192.0.2";

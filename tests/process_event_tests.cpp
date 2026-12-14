@@ -155,6 +155,36 @@ void TestMissingParentsAndFailedPaths() {
           "clear invalidated returned data or retained the table");
 }
 
+void TestParentSnapshot() {
+    pmkext::ProcessTable table(Resolve);
+    queries = 0;
+    Create(table, 30, 20);
+    Check(table.parentSnapshot().empty(), "unobserved parent was exposed to the UI");
+    Create(table, 20, 10);
+    Create(table, 10, 0);
+    Create(table, 0, 0);
+    const auto hasParent = [&](uint64_t child, uint64_t parent) {
+        const auto edges = table.parentSnapshot();
+        return std::find(edges.begin(), edges.end(), std::pair{child, parent}) != edges.end();
+    };
+    Check(hasParent(30, 20) && hasParent(20, 10) && !hasParent(10, 0),
+          "parent snapshot lost confirmed edges or nested a process under unknown traffic");
+    Exit(table, 20);
+    Check(hasParent(30, 20), "retained terminated parent lost its children");
+    Create(table, 20, 10);
+    Check(!hasParent(30, 20), "child attached to a new process reusing its parent's PID");
+    Create(table, 40, 20);
+    Check(hasParent(40, 20) && hasParent(20, 10), "new process instance lost its actual children");
+    constexpr uint64_t large = 0x12345678abcdef00ULL;
+    Create(table, large, 10);
+    Check(hasParent(large, 10), "parent snapshot truncated a process identifier");
+    const size_t before = queries;
+    for (int i = 0; i < 100; ++i) (void)table.parentSnapshot();
+    Check(queries == before, "parent snapshot queried process paths again");
+    table.clear();
+    Check(table.parentSnapshot().empty(), "parent snapshot retained a cleared transport session");
+}
+
 void TestDeepChain() {
     queries = 0;
     pmkext::ProcessTable table(Resolve);
@@ -412,6 +442,7 @@ int main() {
         TestProcessInheritanceSharedRetainedCache();
         TestTreeAndPaths();
         TestMissingParentsAndFailedPaths();
+        TestParentSnapshot();
         TestDeepChain();
         TestConcurrentReaders();
         TestCollectionDisable();

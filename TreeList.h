@@ -111,6 +111,9 @@ public:
         int          ruleAction = -1;     // 0 Allow, 1 Block, 2 Drop, -1 нет правила
         ProcessIconRef icon;
         int          groupRow  = -1;       // индекс строки процесса для дочерней
+        int          parentRow = -1;       // родитель процесса, не владелец соединения
+        int          depth = 0;            // уровень процесса; соединения наследуют его
+        bool         hasProcessChildren = false;
         RowKey       key;                 // ключ строки
         uint64_t     ruleId    = 0;       // 0 = правила нет
         std::wstring ruleName;            // имя из UI-снимка, не ключ поиска правила
@@ -201,6 +204,7 @@ private:
     void CacheCountryFlags(std::vector<Row>& rows);
     void PaintExpander(HDC hdc, const RECT& cell, bool expanded, bool selected);
     void PaintGuides(HDC hdc, const RECT& rc, const Row& row);  // Modern
+    void PaintProcessGuides(HDC hdc, const RECT& rc, const Row& row);
     void PaintHeaderRule();                                     // Classic
     void ApplyColumnPadding();
     void PaintPaddedHeader(const DRAWITEMSTRUCT& draw);
@@ -235,6 +239,7 @@ private:
     int  HitRowForTip(POINT client, int& subItem) const;
 
     // ---- метрики строки ----
+    int  TreeIndent(const Row& row) const { return row.depth * GlyphCell(); }
     int  ContentLeft() const;
     int  TextLeft(bool group) const;
     int  GuideX() const;

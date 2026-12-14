@@ -283,6 +283,25 @@ public:
         return result;
     }
 
+    // Только подтверждённое родство текущих экземпляров PID. Сырой parent_pid
+    // недостаточен: прежний родитель мог завершиться, а его номер — перейти
+    // другому процессу. Путь и ленивые ProcessLineage для отображения не нужны.
+    std::vector<std::pair<uint64_t, uint64_t>> parentSnapshot() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        std::vector<std::pair<uint64_t, uint64_t>> result;
+        result.reserve(entries_.size());
+        for (const auto& [pid, entry] : entries_) {
+            const Entry* parent = entry.parent;
+            if (!entry.info.observed || !parent || !parent->info.observed ||
+                !pid || !parent->info.pid || pid == parent->info.pid)
+                continue;
+            const auto current = entries_.find(parent->info.pid);
+            if (current != entries_.end() && &current->second == parent)
+                result.emplace_back(pid, parent->info.pid);
+        }
+        return result;
+    }
+
     size_t size() const {
         std::lock_guard<std::mutex> lock(mutex_);
         return entries_.size();

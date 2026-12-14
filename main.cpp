@@ -58,7 +58,7 @@
 // ранее выделенным где-то ещё.
 enum : UINT {
     IDM_REFRESH = 1000, IDM_FOCUS_FILTER, IDM_EXPAND_ALL, IDM_COLLAPSE_ALL,
-    IDM_SORT_DEFAULT, IDM_SHOW_PASSIVE,
+    IDM_SORT_DEFAULT, IDM_SHOW_PASSIVE, IDM_PROCESS_TREE,
     IDM_SKIN_MODERN = 1010, IDM_SKIN_CLASSIC, IDM_SKIN_TOGGLE,
     IDM_LANG_FIRST = 2000,   // отдельный диапазон команд по числу языков UiLangs
     IDM_TRAY_HIDE = 1030, IDM_TRAY_SHOW, IDM_EXIT,
@@ -87,6 +87,7 @@ constexpr UINT kAutoRulesTimerId = 2;
 constexpr UINT kInterval = 1000;
 constexpr ULONGLONG kAutoRulesTimeoutMs = 5000;
 constexpr int  kSortNatural = -1;
+constexpr int  kSortProcessTree = -2;
 constexpr int  kStatusParts = 5;
 
 void AcceptFileDrops(HWND window) {
@@ -557,6 +558,8 @@ private:
     void UpdateTitle(bool force = false);
     void ShowDriverInstruction();
     void ResetSort();
+    void SetProcessTree(bool enabled);
+    void SortColumn(int col);
     void ShowMenu(int row, POINT pt);
     void CopyRows(bool onlySelected);
     void KillSelected();
@@ -646,6 +649,7 @@ private:
         bool     passive = false;
         bool     noFilter = false;
         ListSkin skin = ListSkin::Classic;
+        int      sortCol = kSortNatural;
         FirewallPolicy policy = FirewallPolicy::Learning;
         bool     askReady = false;
         bool     askOpen = false;
@@ -767,6 +771,8 @@ private:
     bool  sortAsc_ = true;
     int   clicks_  = 0;
     bool  connOrderDirty_ = false;
+    uint64_t processParentsVersion_ = 0;
+    std::unordered_map<uint64_t, uint64_t, NumericIdHash> processParents_;
 
     TreeList::RowKey selKey_;
     bool             selValid_ = false;
@@ -935,6 +941,7 @@ void App::BuildMenu() {
     AppendMenuW(view, MF_STRING, IDM_EXPAND_ALL,   LoadStringRes(IDS_MENU_VIEW_EXPAND).c_str());
     AppendMenuW(view, MF_STRING, IDM_COLLAPSE_ALL, LoadStringRes(IDS_MENU_VIEW_COLLAPSE).c_str());
     AppendMenuW(view, MF_STRING, IDM_SORT_DEFAULT, LoadStringRes(IDS_MENU_VIEW_SORT_DEFAULT).c_str());
+    AppendMenuW(view, MF_STRING, IDM_PROCESS_TREE, LoadStringRes(IDS_MENU_VIEW_PROCESS_TREE).c_str());
     AppendMenuW(view, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(view, MF_STRING, IDM_SHOW_PASSIVE,
                 LoadStringRes(IDS_MENU_VIEW_SHOW_PASSIVE).c_str());
@@ -1058,6 +1065,7 @@ void App::SyncMenu(bool force) {
     sig.passive      = monitor_.showPassive();
     sig.noFilter     = filterText_.empty();
     sig.skin         = list_.skin();
+    sig.sortCol      = sortCol_;
     sig.policy       = policy_;
     sig.askReady     = queue_.ready() != 0;
     sig.askOpen      = ask_.visible();
@@ -1082,6 +1090,10 @@ void App::SyncMenu(bool force) {
     menuSig_ = sig;
     menuSigValid_ = true;
 
+    CheckMenuItem(menu_, IDM_PROCESS_TREE,
+                  MF_BYCOMMAND | (sortCol_ == kSortProcessTree ? MF_CHECKED : MF_UNCHECKED));
+    CheckMenuItem(menu_, IDM_SORT_DEFAULT,
+                  MF_BYCOMMAND | (sortCol_ == kSortNatural ? MF_CHECKED : MF_UNCHECKED));
     CheckMenuItem(menu_, IDM_SHOW_PASSIVE,
                   MF_BYCOMMAND | (monitor_.showPassive() ? MF_CHECKED : MF_UNCHECKED));
     EnableMenuItem(menu_, IDM_ASK_NOW, MF_BYCOMMAND |
@@ -1293,7 +1305,10 @@ LRESULT App::WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         // Оформление выбирается ДО создания контрола: тогда первая же
         // раскладка выполняется в нужном виде, без промежуточной перерисовки.
         list_.SetSkin(ListSkinSetting::Load());
-        expandedByDefault_ = Settings::GetBool(Settings::Key::kListExpanded, false);
+        const bool processTree = Settings::GetBool(Settings::Key::kListProcessTree, false);
+        sortCol_ = processTree ? kSortProcessTree : kSortNatural;
+        expandedByDefault_ = Settings::GetBool(processTree
+            ? Settings::Key::kListProcessTreeExpanded : Settings::Key::kListExpanded, processTree);
         list_.Create(h, inst_, kListId);
         list_.SetIconSize(Sc(16));
         list_.onToggle = [this](int row) {
@@ -1304,14 +1319,7 @@ LRESULT App::WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (!expansionOverrides_.erase(proc)) expansionOverrides_.insert(proc);
             RebuildRows();
         };
-        list_.onColumnClick = [this](int col) {
-            if (col != sortCol_) { sortCol_ = col; sortAsc_ = DefaultAscForColumn(col); clicks_ = 1; }
-            else if (clicks_ == 1) { sortAsc_ = !sortAsc_; clicks_ = 2; }
-            else { ResetSort(); RebuildRows(); UpdateStatus(); return; }
-            list_.SetSortIndicator(sortCol_, sortAsc_);
-            RebuildRows();
-            UpdateStatus();
-        };
+        list_.onColumnClick = [this](int col) { SortColumn(col); };
         list_.onSelectionChanged = [this](int row) {
             const auto& rows = list_.rows();
             if (row >= 0 && row < static_cast<int>(rows.size())) {
@@ -1397,7 +1405,7 @@ LRESULT App::WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         RefreshServiceState();
         SyncMenu();
 
-        ResetSort();
+        list_.SetSortIndicator(sortCol_, sortAsc_);
         Layout();
         Tick();
         SetTimer(h, kTimerId, kInterval, nullptr);
@@ -1632,10 +1640,18 @@ LRESULT App::WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             expandedByDefault_ = id == IDM_EXPAND_ALL;
             expansionOverrides_.clear();
             TrimHashTable(expansionOverrides_);
-            Settings::SetBool(Settings::Key::kListExpanded, expandedByDefault_);
+            Settings::SetBool(sortCol_ == kSortProcessTree
+                ? Settings::Key::kListProcessTreeExpanded : Settings::Key::kListExpanded,
+                expandedByDefault_);
             RebuildRows();
             return 0;
-        case IDM_SORT_DEFAULT: ResetSort(); RebuildRows(); UpdateStatus(); return 0;
+        case IDM_PROCESS_TREE:
+            SetProcessTree(sortCol_ != kSortProcessTree);
+            RebuildRows();
+            UpdateStatus();
+            SyncMenu();
+            return 0;
+        case IDM_SORT_DEFAULT: ResetSort(); RebuildRows(); UpdateStatus(); SyncMenu(); return 0;
         case IDM_COPY_ROW: CopyRows(true);  return 0;
         case IDM_COPY_ALL: CopyRows(false); return 0;
         case IDM_KILL_CONN:
@@ -2904,11 +2920,46 @@ void App::OpenSettings() {
     }
 }
 
+void App::SetProcessTree(bool enabled) {
+    if ((sortCol_ == kSortProcessTree) == enabled) return;
+    sortCol_ = enabled ? kSortProcessTree : kSortNatural;
+    sortAsc_ = true;
+    clicks_ = 0;
+    expansionOverrides_.clear();
+    TrimHashTable(expansionOverrides_);
+    expandedByDefault_ = Settings::GetBool(enabled
+        ? Settings::Key::kListProcessTreeExpanded : Settings::Key::kListExpanded, enabled);
+    Settings::SetBool(Settings::Key::kListProcessTree, enabled);
+    if (!enabled) {
+        decltype(processParents_){}.swap(processParents_);
+        processParentsVersion_ = 0;
+    }
+    list_.SetSortIndicator(-1, true);
+}
+
 void App::ResetSort() {
+    SetProcessTree(false);
     sortCol_ = kSortNatural;
     sortAsc_ = true;
     clicks_  = 0;
     list_.SetSortIndicator(-1, true);
+}
+
+void App::SortColumn(int col) {
+    // Первый щелчок по «Процесс» включает дерево, следующие — два направления
+    // сортировки по имени и исходный порядок. Остальные колонки не меняют цикл.
+    if (col == ColProcess && sortCol_ != ColProcess && sortCol_ != kSortProcessTree) {
+        SetProcessTree(true);
+    } else {
+        SetProcessTree(false);
+        if (col != sortCol_) { sortCol_ = col; sortAsc_ = DefaultAscForColumn(col); clicks_ = 1; }
+        else if (clicks_ == 1) { sortAsc_ = !sortAsc_; clicks_ = 2; }
+        else ResetSort();
+    }
+    list_.SetSortIndicator(sortCol_, sortAsc_);
+    RebuildRows();
+    UpdateStatus();
+    SyncMenu();
 }
 
 void App::SetStatusParts(int width) {
@@ -3126,19 +3177,63 @@ void App::RebuildRows() {
     // ради карты «id -> действие» — по десятку выделений памяти на правило,
     // и всё это на каждом такте.
     const bool filtering = !filterText_.empty();
-    const auto needsText = [&](const ProcItem& process) {
-        return filtering || IsProcessExpanded(
-            ProcIdentity(process.group, process.ownerAmbiguous));
+    const bool processTree = sortCol_ == kSortProcessTree;
+    TreeRowPlan plan(filtering);
+    std::vector<size_t> parents;
+    if (processTree) {
+        const auto& processes = pmkext::ProcessTable::Instance();
+        const uint64_t version = processes.version();
+        if (processParentsVersion_ != version) {
+            processParents_.clear();
+            for (const auto& [pid, parent] : processes.parentSnapshot())
+                processParents_.emplace(pid, parent);
+            TrimHashTable(processParents_);
+            processParentsVersion_ = version;
+        }
+        std::unordered_map<uint64_t, size_t, NumericIdHash> byPid;
+        byPid.reserve(snap_.procs.size());
+        for (size_t i = 0; i < snap_.procs.size(); ++i) {
+            const ProcItem& p = snap_.procs[i];
+            if (p.group.isHost() && p.group.pid() && !p.ownerAmbiguous)
+                byPid.emplace(p.group.pid(), i);
+        }
+        parents.assign(snap_.procs.size(), TreeRowPlan::kNoParent);
+        for (const auto& [pid, index] : byPid) {
+            const auto relation = processParents_.find(pid);
+            if (relation == processParents_.end()) continue;
+            const auto parent = byPid.find(relation->second);
+            if (parent != byPid.end()) parents[index] = parent->second;
+        }
+        if (!filtering) {
+            for (size_t i = 0; i < snap_.procs.size(); ++i) {
+                const ProcItem& p = snap_.procs[i];
+                plan.AddGroup({i, p.conns.size(),
+                    IsProcessExpanded(ProcIdentity(p.group, p.ownerAmbiguous))},
+                    [](size_t) { return false; });
+            }
+            plan.ArrangeTree(parents);
+        }
+    }
+
+    // Свёрнутая ветвь не создаёт даже кеш текста для скрытых потомков.
+    // При фильтрации строки всех процессов нужны для поиска совпадений.
+    const auto visitTextProcesses = [&](auto visit) {
+        if (processTree && !filtering) {
+            for (const auto& group : plan.groups())
+                if (group.childCount) visit(snap_.procs[group.source]);
+        } else {
+            for (ProcItem& process : snap_.procs)
+                if (filtering || IsProcessExpanded(ProcIdentity(process.group, process.ownerAmbiguous)))
+                    visit(process);
+        }
     };
     size_t textCount = 0;
-    for (const ProcItem& process : snap_.procs)
-        if (needsText(process)) textCount += process.conns.size();
+    visitTextProcesses([&](const ProcItem& process) { textCount += process.conns.size(); });
     connectionText_.Update(textCount, [&](auto indexOf) {
-        for (ProcItem& process : snap_.procs) {
-            if (!needsText(process)) continue;
+        visitTextProcesses([&](ProcItem& process) {
             for (ConnItem& connection : process.conns)
                 connection.textIndex = indexOf(connection.flowGeneration);
-        }
+        });
     });
 
     const auto hit = [&](const std::wstring& s) {
@@ -3226,7 +3321,7 @@ void App::RebuildRows() {
     std::iota(order.begin(), order.end(), size_t{ 0 });
     // Адреса, протокол и направление сортируют только соединения. Группы
     // остаются в естественном порядке, который уже обеспечил Monitor.
-    const bool naturalProcOrder = sortCol_ == kSortNatural ||
+    const bool naturalProcOrder = sortCol_ == kSortNatural || processTree ||
                                   sortCol_ == ColLocal || sortCol_ == ColRemote ||
                                   sortCol_ == ColProto || sortCol_ == ColDir;
     if (!naturalProcOrder) {
@@ -3238,7 +3333,7 @@ void App::RebuildRows() {
     // Имя процесса и PID сортируют только группы; внутри группы сохраняется
     // естественный порядок при любом направлении сортировки. После другой
     // колонки восстанавливаем его один раз, включая свёрнутые группы.
-    const bool naturalConnOrder = sortCol_ == kSortNatural ||
+    const bool naturalConnOrder = sortCol_ == kSortNatural || processTree ||
                                   sortCol_ == ColProcess || sortCol_ == ColPid;
     if (naturalConnOrder && connOrderDirty_) {
         for (ProcItem& process : snap_.procs) {
@@ -3309,8 +3404,7 @@ void App::RebuildRows() {
     };
 
     // Фильтр выбирает индексы, не создавая Row для отброшенных соединений.
-    // Без фильтра число строк уже известно, отдельный план вообще не нужен.
-    TreeRowPlan plan(true);
+    // Без фильтра дерево уже спланировано, а плоский список плана не требует.
     if (filtering) {
         for (size_t oi : order) {
             ProcItem& p = snap_.procs[oi];
@@ -3318,15 +3412,17 @@ void App::RebuildRows() {
             source.index = oi;
             source.childCount = p.conns.size();
             source.expanded = IsProcessExpanded(ProcIdentity(p.group, p.ownerAmbiguous));
-            const std::wstring pidText = p.group.pid() ? std::to_wstring(p.group.pid()) : zeroSpeed;
-            const bool childSharedHit = hit(p.name) || hit(pidText);
-            source.matches = childSharedHit || hit(p.path) || hit(groupReason(p)) ||
-                bytesHit(p.sent, p.bytesKnown) ||
-                bytesHit(p.recv, p.bytesKnown) || hit(SpeedText(p.speed, zeroSpeed));
-            // Имя службы входит только в строки соединений, а не в заголовок группы.
-            source.sharedChildMatch = childSharedHit ||
-                (!p.serviceName().empty() && hit(p.hostedServices->front().name));
-            sortChildren(p);
+            if (filtering) {
+                const std::wstring pidText = p.group.pid() ? std::to_wstring(p.group.pid()) : zeroSpeed;
+                const bool childSharedHit = hit(p.name) || hit(pidText);
+                source.matches = childSharedHit || hit(p.path) || hit(groupReason(p)) ||
+                    bytesHit(p.sent, p.bytesKnown) ||
+                    bytesHit(p.recv, p.bytesKnown) || hit(SpeedText(p.speed, zeroSpeed));
+                // Имя службы входит только в строки соединений, а не в заголовок группы.
+                source.sharedChildMatch = childSharedHit ||
+                    (!p.serviceName().empty() && hit(p.hostedServices->front().name));
+            }
+            if (filtering || source.expanded) sortChildren(p);
             plan.AddGroup(source, [&](size_t index) {
                 const ConnItem& c = p.conns[index];
                 if (c.tlsDomainLabel && hit(*c.tlsDomainLabel)) return true;
@@ -3341,20 +3437,34 @@ void App::RebuildRows() {
         }
     }
 
+    if (processTree && filtering) plan.ArrangeTree(parents);
+
     // Резервируем только известный результат, а не все исходные соединения.
     // Создание и заполнение каждой строки идут подряд, без переноса и уплотнения.
     std::vector<TreeList::Row> rows;
-    rows.reserve(filtering ? plan.rowCount() : snap_.procs.size() + textCount);
+    rows.reserve((filtering || processTree) ? plan.rowCount() : snap_.procs.size() + textCount);
+    std::vector<int> groupRows;
+    if (processTree) groupRows.reserve(plan.groups().size());
     int restore = -1;
     shownProcs_ = shownConns_ = 0;
     const auto appendProcess = [&](const ProcItem& p, bool expanded,
-                                   size_t childCount, auto childIndex) {
+                                   size_t childCount, auto childIndex,
+                                   const TreeRowPlan::Group* hierarchy) {
         const int groupRow = static_cast<int>(rows.size());
+        const int depth = hierarchy ? static_cast<int>(hierarchy->depth) : 0;
         rows.emplace_back();
         TreeList::Row& g = rows.back();
         g.isGroup = true;
         g.expanded = expanded;
         g.bold = expanded;
+        g.depth = depth;
+        if (hierarchy) {
+            g.parentRow = hierarchy->parent == TreeRowPlan::kNoParent
+                ? -1 : groupRows[hierarchy->parent];
+            g.lastChild = hierarchy->lastChild;
+            g.hasProcessChildren = hierarchy->hasProcessChildren;
+            groupRows.push_back(groupRow);
+        }
         g.icon = p.icon;
         g.key = MakeRowKey(p, nullptr);
         g.path = p.path;               // всплывающая подсказка колонки «Процесс»
@@ -3379,6 +3489,7 @@ void App::RebuildRows() {
             TreeList::Row& r = rows.back();
             // Приглушается только завершённое соединение в пределах окна показа.
             r.finished = c.finished;
+            r.depth = depth;
             r.key = MakeRowKey(p, &c);
             // Полный путь принадлежит только соседней строке-группе.
             r.pathKnown = p.pathKnown;
@@ -3406,14 +3517,14 @@ void App::RebuildRows() {
         }
     };
     const auto directIndex = [](size_t index) { return index; };
-    if (filtering) {
+    if (filtering || processTree) {
         for (const TreeRowPlan::Group& group : plan.groups()) {
             const ProcItem& p = snap_.procs[group.source];
             if (group.allChildren) {
-                appendProcess(p, group.expanded, group.childCount, directIndex);
+                appendProcess(p, group.expanded, group.childCount, directIndex, processTree ? &group : nullptr);
             } else {
                 appendProcess(p, group.expanded, group.childCount,
-                    [&](size_t index) { return plan.ChildIndex(group, index); });
+                    [&](size_t index) { return plan.ChildIndex(group, index); }, processTree ? &group : nullptr);
             }
         }
     } else {
@@ -3421,7 +3532,7 @@ void App::RebuildRows() {
             ProcItem& p = snap_.procs[oi];
             const bool expanded = IsProcessExpanded(ProcIdentity(p.group, p.ownerAmbiguous));
             if (expanded) sortChildren(p);
-            appendProcess(p, expanded, expanded ? p.conns.size() : 0, directIndex);
+            appendProcess(p, expanded, expanded ? p.conns.size() : 0, directIndex, nullptr);
         }
     }
 

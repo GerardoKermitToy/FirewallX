@@ -1160,7 +1160,7 @@ void TreeList::RecomputeFirstColumnIdeal() {
         int textWidth = MeasureText(r.processName(process), true);
         if (!r.isGroup && r.tlsDomainLabel && !r.tlsDomainLabel->empty())
             textWidth += Scaled(5) + MeasureText(*r.tlsDomainLabel, false);
-        const int w = left + textWidth + Scaled(9);
+        const int w = TreeIndent(r) + left + textWidth + Scaled(9);
         if (w > ideal) ideal = w;
     }
     if (ideal != col0Ideal_) {
@@ -1508,7 +1508,9 @@ bool SameVisibleRow(const std::vector<TreeList::Row>& before,
     if (!(a.key == b.key) || a.isGroup != b.isGroup || a.expanded != b.expanded ||
         a.bold != b.bold || a.finished != b.finished || a.lastChild != b.lastChild ||
         a.speedActive != b.speedActive || a.ruleAction != b.ruleAction ||
-        a.groupRow != b.groupRow || a.icon != b.icon || a.countryFlag != b.countryFlag ||
+        a.groupRow != b.groupRow || a.parentRow != b.parentRow || a.depth != b.depth ||
+        a.hasProcessChildren != b.hasProcessChildren ||
+        a.icon != b.icon || a.countryFlag != b.countryFlag ||
         !SameLabel(a.tlsDomainLabel, b.tlsDomainLabel))
         return false;
     for (int col = 0; col < ColumnCount; ++col)
@@ -1540,26 +1542,33 @@ void TreeList::SetRows(std::vector<Row>&& rows) {
     // Пересчитываем идеал при смене строк, имён, доменных подписей или начертания.
     const bool countChanged = rows.size() != rows_.size();
     bool metricsDirty = countChanged;
-    if (!metricsDirty) [[likely]] {
+    bool hierarchyChanged = false;
+    if (!countChanged) [[likely]] {
         for (size_t i = 0; i < rows.size(); ++i) {
             const Row& oldRow = rows_[i];
             const Row& newRow = rows[i];
-            if (newRow.bold != oldRow.bold || newRow.isGroup != oldRow.isGroup ||
+            // Перемена ветви влияет и на направляющие её потомков: сама строка
+            // предка может быть выше видимой области. Проверяем в том же проходе.
+            if (newRow.depth != oldRow.depth || newRow.parentRow != oldRow.parentRow ||
+                newRow.hasProcessChildren != oldRow.hasProcessChildren ||
+                ((newRow.isGroup || oldRow.isGroup) && newRow.lastChild != oldRow.lastChild))
+                hierarchyChanged = true;
+            if (!metricsDirty && (newRow.bold != oldRow.bold || newRow.isGroup != oldRow.isGroup ||
+                newRow.depth != oldRow.depth ||
                 !SameLabel(newRow.tlsDomainLabel, oldRow.tlsDomainLabel) ||
                 newRow.processName(ProcessRowFor(rows, newRow)) !=
-                    oldRow.processName(ProcessRowFor(rows_, oldRow))) [[unlikely]] {
+                    oldRow.processName(ProcessRowFor(rows_, oldRow)))) [[unlikely]] {
                 metricsDirty = true;
-                break;
             }
         }
     }
 
     // При одинаковом числе строк перерисовываем только изменившиеся видимые
     // диапазоны. Имя и PID соединения могут принадлежать невидимой группе.
-    bool redrawAll = countChanged;
+    bool redrawAll = countChanged || hierarchyChanged;
     size_t visibleCount = 0, changedVisible = 0;
     std::vector<std::pair<int, int>> changedRanges;
-    if (!countChanged && !rows.empty()) {
+    if (!redrawAll && !rows.empty()) {
         const int top = ListView_GetTopIndex(hwnd_);
         const int page = ListView_GetCountPerPage(hwnd_);
         if (top < 0 || page <= 0 || static_cast<size_t>(top) >= rows.size()) {
@@ -1939,6 +1948,42 @@ void TreeList::PaintGuides(HDC hdc, const RECT& rc, const Row& row) {
     FillRect(hdc, &h, brGuide_);
 }
 
+// Родство процессов использует те же направляющие и раскрыватели, что и
+// соединения. Линии продолжаются через строки соединений, не меняя их владельца.
+void TreeList::PaintProcessGuides(HDC hdc, const RECT& rc, const Row& row) {
+    const Row& process = ProcessRow(row);
+    if (!process.isGroup) return;
+    EnsureBrushes();
+    if (!brushesValid_) return;
+    const int mid = rc.top + (rc.bottom - rc.top) / 2;
+    const int th = std::max(1, Scaled(1));
+    const auto axis = [&](const Row& r) {
+        return rc.left + TreeIndent(r) + Scaled(2) + GlyphCell() / 2;
+    };
+    const auto vertical = [&](int x, int top, int bottom) {
+        RECT line{ x, top, x + th, bottom };
+        FillRect(hdc, &line, brGuide_);
+    };
+    if (row.isGroup && row.parentRow >= 0) {
+        const Row& parent = rows_[static_cast<size_t>(row.parentRow)];
+        const int x = axis(parent);
+        vertical(x, rc.top, row.lastChild ? mid + th : rc.bottom);
+        RECT branch{ x, mid, axis(row) - BoxSize() / 2, mid + th };
+        FillRect(hdc, &branch, brGuide_);
+    }
+    if (process.expanded && process.hasProcessChildren)
+        vertical(axis(process), row.isGroup ? mid + BoxSize() / 2 : rc.top, rc.bottom);
+
+    const Row* ancestor = row.isGroup
+        ? (row.parentRow >= 0 ? &rows_[static_cast<size_t>(row.parentRow)] : nullptr)
+        : &process;
+    while (ancestor && ancestor->parentRow >= 0) {
+        const Row& parent = rows_[static_cast<size_t>(ancestor->parentRow)];
+        if (!ancestor->lastChild) vertical(axis(parent), rc.top, rc.bottom);
+        ancestor = &parent;
+    }
+}
+
 // Правые границы колонок в координатах СПИСКА. Берутся у заголовка: он
 // сдвигается вместе с горизонтальной прокруткой, поэтому его левый край,
 // переведённый в координаты списка, уже содержит нужное смещение.
@@ -2089,6 +2134,8 @@ void TreeList::PaintFirstColumn(LPNMLVCUSTOMDRAW cd) {
     const int rowH = rc.bottom - rc.top;
     const bool selected = RowSelected(idx);
 
+    PaintProcessGuides(hdc, rc, row);
+    rc.left += TreeIndent(row);
     if (row.isGroup) {
         RECT cell{ rc.left + Scaled(2), rc.top,
                    rc.left + Scaled(2) + GlyphCell(), rc.bottom };
@@ -2482,6 +2529,7 @@ bool TreeList::OnNotify(LPNMHDR hdr, LRESULT& result) {
             rows_[static_cast<size_t>(i)].isGroup) {
             RECT rc{};
             ListView_GetSubItemRect(hwnd_, i, 0, LVIR_BOUNDS, &rc);
+            rc.left += TreeIndent(rows_[static_cast<size_t>(i)]);
             rc.right = rc.left + Scaled(2) + GlyphCell() + Scaled(St(skin_).preIconPx);
             if (PtInRect(&rc, ia->ptAction) && onToggle) onToggle(i);
         }
@@ -2520,6 +2568,11 @@ bool TreeList::OnNotify(LPNMHDR hdr, LRESULT& result) {
             if (expand && !r.expanded)        onToggle(i);
             else if (collapse && r.expanded)  onToggle(i);
             else if (kd->wVKey == VK_SPACE)   onToggle(i);
+            else if (collapse && r.parentRow >= 0) Select(r.parentRow);
+            else if (expand && r.expanded && i + 1 < static_cast<int>(rows_.size())) {
+                const Row& next = rows_[static_cast<size_t>(i + 1)];
+                if (next.groupRow == i || next.parentRow == i) Select(i + 1);
+            }
             return true;
         }
 
