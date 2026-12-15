@@ -3380,7 +3380,34 @@ void App::RebuildRows() {
     const bool naturalProcOrder = sortCol_ == kSortNatural || processTree ||
                                   sortCol_ == ColLocal || sortCol_ == ColRemote ||
                                   sortCol_ == ColProto || sortCol_ == ColDir;
-    if (!naturalProcOrder) {
+    if (sortCol_ == kSortNatural && order.size() > 1) {
+        // Копии одного EXE идут после его последнего экземпляра. Цепочка
+        // индексов сохраняет порядок появления остальных программ за O(n).
+        // Путь уже свёрнут без учёта регистра в системном кеше.
+        std::unordered_map<std::wstring_view, size_t> lastByPath;
+        lastByPath.reserve(order.size());
+        std::vector<size_t> next(order.size(), order.size());
+        size_t tail = order.size();
+        for (size_t i : order) {
+            const ProcItem& p = snap_.procs[i];
+            size_t after = tail;
+            if (p.group.isHost() && !p.ownerAmbiguous && p.pathInfo &&
+                !p.pathInfo->folded.empty()) {
+                auto [previous, first] = lastByPath.try_emplace(p.pathInfo->folded, i);
+                if (!first) {
+                    after = previous->second;
+                    previous->second = i;
+                }
+            }
+            if (after < next.size()) {
+                next[i] = next[after];
+                next[after] = i;
+            }
+            if (after == tail) tail = i;
+        }
+        size_t position = 0;
+        for (size_t i = 0; i < next.size(); i = next[i]) order[position++] = i;
+    } else if (!naturalProcOrder) {
         std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
             return CompareProc(snap_.procs[a], snap_.procs[b], sortCol_, sortAsc_);
         });

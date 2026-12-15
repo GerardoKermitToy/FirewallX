@@ -1605,6 +1605,94 @@ struct AppStorageTestAccess {
         std::cout << "process tree: header cycle, View menu, nesting, filter, selection, branches, DPI, skins and translations passed\n";
     }
 
+    static void TestNaturalProcessOrder(App& app) {
+        const bool expanded = app.expandedByDefault_;
+        app.ResetSort();
+        app.filterText_.clear();
+        app.expansionOverrides_.clear();
+        app.expandedByDefault_ = true;
+        const auto snapshot = [](size_t count) {
+            const wchar_t* paths[]{
+                LR"(C:\First\repeat.exe)", LR"(C:\Second\other.exe)",
+                LR"(c:\FIRST\REPEAT.EXE)", LR"(C:\Third\repeat.exe)",
+                L"", L"", LR"(C:\First\repeat.exe)",
+                LR"(C:\Second\other.exe)", LR"(C:\First\repeat.exe)",
+                LR"(C:\First\repeat.exe)"};
+            Snapshot value;
+            value.displayReady = true;
+            value.procs.reset(count);
+            value.conns.reset(count);
+            value.connCount = count;
+            for (size_t i = 0; i < count; ++i) {
+                ProcItem& p = value.procs[i];
+                p.group = i == 8 ? TrafficGroupKey::Ndis(63008)
+                                 : TrafficGroupKey::Host(static_cast<DWORD>(63000 + i));
+                p.ownerAmbiguous = i == 9;
+                p.name = L"repeat.exe";
+                p.path = paths[i];
+                p.pathKnown = !p.path.empty();
+                if (p.pathKnown) p.pathInfo = std::make_shared<const ProcessPathInfo>(p.path);
+                p.order = i;
+                p.conns = {value.conns.data() + i, 1};
+                ConnItem& c = value.conns[i];
+                c.pid = p.group.pid();
+                c.flowGeneration = 1000 + i;
+                IpAddr local{}, remote{};
+                local.family = remote.family = AF_INET;
+                remote.b[0] = 192; remote.b[1] = 0; remote.b[2] = 2; remote.b[3] = 1;
+                c.key = MakeFlowKey(Proto::Tcp, local, remote, static_cast<uint16_t>(40000 + i), 443);
+            }
+            return value;
+        };
+        const auto expect = [&](std::initializer_list<size_t> indices) {
+            app.RebuildRows();
+            const auto& rows = app.list_.rows();
+            CheckTray(rows.size() == indices.size() * 2, "arrival order lost process or connection rows");
+            size_t row = 0;
+            for (size_t i : indices) {
+                const ProcItem& p = app.snap_.procs[i];
+                CheckTray(rows[row].isGroup && rows[row].key == MakeRowKey(p, nullptr) &&
+                          !rows[row + 1].isGroup && rows[row + 1].groupRow == static_cast<int>(row) &&
+                          rows[row + 1].key == MakeRowKey(p, &p.conns[0]),
+                          "arrival order misplaced an EXE instance or detached its connection");
+                row += 2;
+            }
+        };
+        app.snap_ = snapshot(0);
+        expect({});
+        app.snap_ = snapshot(1);
+        expect({0});
+        app.snap_ = snapshot(2);
+        expect({0, 1});
+        app.snap_ = snapshot(4);
+        app.snap_.procs[1].path = app.snap_.procs[0].path;
+        app.snap_.procs[1].pathInfo = app.snap_.procs[0].pathInfo;
+        expect({0, 1, 2, 3});
+        app.snap_ = snapshot(10);
+        expect({0, 2, 6, 1, 7, 3, 4, 5, 8, 9});
+        expect({0, 2, 6, 1, 7, 3, 4, 5, 8, 9});
+        app.list_.Select(8);
+        app.selKey_ = app.list_.rows()[8].key;
+        app.selValid_ = true;
+        app.sortCol_ = ColPid;
+        app.sortAsc_ = true;
+        expect({8, 0, 1, 2, 3, 4, 5, 6, 7, 9});
+        CheckTray(app.list_.Selected() == 16, "PID sorting lost the selected grouped instance");
+        app.ResetSort();
+        expect({0, 2, 6, 1, 7, 3, 4, 5, 8, 9});
+        CheckTray(app.list_.Selected() == 8, "arrival sorting lost the selected EXE instance");
+        app.filterText_ = L"First";
+        expect({0, 2, 6, 8, 9});
+        app.filterText_.clear();
+        app.sortCol_ = ColRemote;
+        expect({0, 1, 2, 3, 4, 5, 6, 7, 8, 9});
+        app.sortCol_ = kSortProcessTree;
+        expect({0, 1, 2, 3, 4, 5, 6, 7, 8, 9});
+        app.ResetSort();
+        app.expandedByDefault_ = expanded;
+        std::cout << "arrival order: EXE paths, case, new PIDs, unknown owners, connections, filter and other sort modes passed\n";
+    }
+
     static void Test() {
         App app;
         app.inst_ = GetModuleHandleW(nullptr);
@@ -1641,6 +1729,7 @@ struct AppStorageTestAccess {
         TestBlacklistReason(app);
         TestPreferredInterfaceReason(app);
         TestProcessTree(app);
+        TestNaturalProcessOrder(app);
 
         // Фильтр, сортировка и ручное раскрытие должны пережить освобождение строк.
         app.filterText_ = L"192.0.2";
