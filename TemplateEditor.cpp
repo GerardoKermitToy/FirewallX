@@ -229,6 +229,7 @@ constexpr const wchar_t* advancedKeys[] = {L"order", L"services", L"excludefromg
 class AdvancedEditor : public Ui::Modal {
 public:
     RulePresets::TemplateFields fields;
+    bool hasServiceBindings = false;
 protected:
     bool ModernStyle() const override { return true; }
     bool StyledFooter() const override { return true; }
@@ -259,7 +260,15 @@ protected:
     bool OnOk() override {
         const LRESULT selected = SendMessageW(Item(640), CB_GETCURSEL, 0, 0);
         if (selected < 0 || static_cast<size_t>(selected) >= std::size(hostKeys)) return false;
-        fields[L"host"] = hostKeys[selected];
+        const std::wstring_view host = hostKeys[selected];
+        // Нельзя молча превращать привязку к службе в условие «любой сервис».
+        if (hasServiceBindings && host != L"service" && host != L"app_service" && host != L"system_service_group") {
+            Ui::ShowMessage(hwnd(), LoadStringRes(IDS_TEMPLATE_UNBIND_SERVICES).c_str(),
+                LoadStringRes(IDS_TEMPLATE_ADVANCED).c_str(), MB_ICONWARNING);
+            SetFocus(Item(640));
+            return false;
+        }
+        fields[L"host"] = host;
         for (size_t i = 0; i < std::size(advancedKeys); ++i) {
             auto value = Strip(Text(641 + static_cast<int>(i)));
             if (value.empty()) fields.erase(advancedKeys[i]);
@@ -417,6 +426,8 @@ protected:
         }
         if (id == Advanced) {
             AdvancedEditor dialog; dialog.fields = document.settings;
+            dialog.hasServiceBindings = std::any_of(document.rules.begin(), document.rules.end(),
+                [](const auto& item) { return item.bindServices; });
             if (dialog.Run(hwnd(), inst(), LoadStringRes(IDS_TEMPLATE_ADVANCED), 660, 610)) {
                 document.settings = std::move(dialog.fields);
                 const bool postapp = Value(document.settings, L"host") == L"postapp_pid_zero";

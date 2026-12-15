@@ -1885,6 +1885,11 @@ bool ParseServiceList(const std::wstring& text, std::vector<ServiceItem>& out,
         if (comma == std::wstring::npos) break;
         pos = comma + 1;
     }
+    // Только пустое поле означает «любой сервис», но не список из разделителей.
+    if (out.empty()) {
+        err = LoadStringRes(IDS_RDS_ERR_EMPTY_LIST);
+        return false;
+    }
     return true;
 }
 

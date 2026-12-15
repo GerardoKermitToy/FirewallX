@@ -114,6 +114,9 @@
 #define IDS_IP_BLACKLIST_READ_ERROR            2373
 #define IDS_IP_BLACKLIST_SAVE_ERROR            2374
 
+/* Разбор списка служб; все переводы в RulePresets.rc. */
+#define IDS_RDS_ERR_EMPTY_LIST                      2440
+
 /* Встроенный редактор шаблонов; переводы в RulePresets.rc. */
 #define IDS_TEMPLATE_MANAGER                        2450
 #define IDS_TEMPLATE_FROM_RULES                     2451
@@ -153,6 +156,7 @@
 #define IDS_TEMPLATE_RULE_FORMAT                    2485
 #define IDS_TEMPLATE_SERVICE_RULE_FORMAT            2486
 #define IDS_TEMPLATE_DELETE_CONFIRM_FMT             2487
+#define IDS_TEMPLATE_UNBIND_SERVICES                2488
 
 /* Название страны: база + (первая буква - 'A') * 26 + вторая буква - 'A'. */
 #define IDS_GEOIP_COUNTRY_BASE                 3000

@@ -502,6 +502,7 @@ struct WindowScript {
     static constexpr UINT message = WM_APP + 720;
     HHOOK hook = nullptr;
     std::function<void(HWND)> action, messageBox;
+    bool messageBoxOnActivate = false;
     unsigned calls = 0;
     explicit WindowScript(std::function<void(HWND)> callback, std::function<void(HWND)> onMessage = {})
         : action(std::move(callback)), messageBox(std::move(onMessage)) {
@@ -516,7 +517,10 @@ struct WindowScript {
             wchar_t name[64]{}; GetClassNameW(window, name, static_cast<int>(std::size(name)));
             const bool messageBox = wcscmp(name, L"#32770") == 0;
             RequireTemplate(!messageBox || active->messageBox, "unexpected template editor message box");
-            if (messageBox || wcscmp(name, L"FirewallXUiModal") == 0) {
+            if (messageBox && active->messageBoxOnActivate) {
+                ++active->calls;
+                active->messageBox(window);
+            } else if (messageBox || wcscmp(name, L"FirewallXUiModal") == 0) {
                 SetWindowSubclass(window, Process, 720, messageBox);
                 PostMessageW(window, message, 0, 0);
             }
@@ -526,6 +530,8 @@ struct WindowScript {
     static LRESULT CALLBACK Process(HWND window, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR messageBox) {
         if (msg == WM_NCDESTROY) RemoveWindowSubclass(window, Process, id);
         if (msg == message && active) {
+            // Запоздалое событие владельца не должно управлять открытым вложенным диалогом.
+            if (!IsWindowEnabled(window)) return 0;
             ++active->calls;
             if (messageBox) active->messageBox(window);
             else active->action(window);
@@ -574,7 +580,7 @@ void Resources() {
         RequireTemplate(LoadStringResFmt(IDS_TEMPLATE_DELETE_CONFIRM_FMT, L"sample.ini").find(L"sample.ini") != std::wstring::npos,
             "delete confirmation lost its filename placeholder");
         RequireTemplate(LoadStringRes(IDS_TEMPLATE_ROOTS) == roots, "discovery INI keys were translated");
-        for (UINT id = IDS_TEMPLATE_MANAGER; id <= IDS_TEMPLATE_DELETE_CONFIRM_FMT; ++id) {
+        for (UINT id = IDS_TEMPLATE_MANAGER; id <= IDS_TEMPLATE_UNBIND_SERVICES; ++id) {
             RequireTemplate(FindResourceExW(GetModuleHandleW(nullptr), RT_STRING,
                 MAKEINTRESOURCEW((id >> 4) + 1), languages[i].winLangId) != nullptr,
                 "missing template editor resource language");
@@ -972,6 +978,7 @@ void EditorRegressions() {
         GetFileAttributesW(dir.File(L"unbound.ini").c_str()) == INVALID_FILE_ATTRIBUTES,
         "bound service rule was silently saved with an unrestricted application owner");
     step = 0;
+    unsigned bindingWarnings = 0;
     {
         WindowScript script([&](HWND window) {
             switch (step++) {
@@ -980,17 +987,32 @@ void EditorRegressions() {
                 Command(window, 704); break;
             case 1: SetDlgItemTextW(window, 682, L"switched.ini"); Command(window, 687); break;
             case 2: SendDlgItemMessageW(window, 640, CB_SETCURSEL, 0, 0); Command(window, IDOK); break;
-            case 3: Command(window, 684); break;
-            case 4: Command(window, IDOK); break;
-            case 5: Command(window, 687); break;
-            case 6: SendDlgItemMessageW(window, 640, CB_SETCURSEL, 2, 0); Command(window, IDOK); break;
-            case 7: Command(window, IDOK); break;
+            case 3:
+            case 4:
+            case 5:
+                RequireTemplate(GetDlgItem(window, 640) != nullptr, "invalid owner type closed the advanced editor");
+                SendDlgItemMessageW(window, 640, CB_SETCURSEL, step, 0); Command(window, IDOK); break;
+            case 6:
+                RequireTemplate(GetDlgItem(window, 640) != nullptr, "service binding validation did not keep the editor open");
+                SendDlgItemMessageW(window, 640, CB_SETCURSEL, 2, 0); Command(window, IDOK); break;
+            case 7: Command(window, 684); break;
             case 8: Command(window, IDOK); break;
+            case 9: Command(window, IDOK); break;
+            case 10: Command(window, IDOK); break;
             default: RequireTemplate(false, "unexpected owner-switch activation");
             }
+        }, [&](HWND message) {
+            ++bindingWarnings;
+            const auto text = LoadStringRes(IDS_TEMPLATE_UNBIND_SERVICES);
+            RequireTemplate(FindWindowExW(message, nullptr, L"Static", text.c_str()) != nullptr,
+                "invalid owner type did not explain how to resolve service bindings");
+            PostMessageW(message, WM_CLOSE, 0, 0);
+            // Не полагаемся на повторную активацию владельца после закрытия сообщения.
+            PostMessageW(GetWindow(message, GW_OWNER), WindowScript::message, 0, 0);
         });
+        script.messageBoxOnActivate = true;
         TemplateEditor::Run(nullptr, instance);
-        RequireTemplate(step == 9, "owner-switch UI script was incomplete");
+        RequireTemplate(step == 11 && bindingWarnings == 4, "owner-switch validation UI script was incomplete");
     }
     RulePresets::TemplateDocument switched;
     RequireTemplate(RulePresets::ReadTemplate(RulePresets::UserTemplateDirectory() + L"\\switched.ini", switched) == ERROR_SUCCESS &&
@@ -999,6 +1021,85 @@ void EditorRegressions() {
         }), "switching owner type lost a template service binding");
     RequireTemplate(RulePresets::Generate(rule.appPath, {{L"OtherService", L""}}).empty(),
         "owner switching broadened a service template to other services");
+    step = 0;
+    bindingWarnings = 0;
+    {
+        WindowScript script([&](HWND window) {
+            switch (step++) {
+            case 0:
+                SetDlgItemTextW(window, 700, L"templates\\service.ini");
+                ListView_SetItemState(GetDlgItem(window, 701), 0, LVIS_SELECTED, LVIS_SELECTED);
+                Command(window, 703); break;
+            case 1: Command(window, 687); break;
+            case 2:
+                SendDlgItemMessageW(window, 640, CB_SETCURSEL, 0, 0);
+                SetDlgItemTextW(window, 642, L""); Command(window, IDOK); break;
+            case 3:
+                RequireTemplate(GetDlgItem(window, 640) != nullptr, "rejected owner change left the advanced editor");
+                Command(window, IDCANCEL); break;
+            case 4: Command(window, 687); break;
+            case 5: {
+                wchar_t services[64]{};
+                GetDlgItemTextW(window, 642, services, static_cast<int>(std::size(services)));
+                RequireTemplate(SendDlgItemMessageW(window, 640, CB_GETCURSEL, 0, 0) == 2 &&
+                    wcscmp(services, L"ExampleService") == 0, "cancelled owner change modified template settings");
+                Command(window, IDOK); break;
+            }
+            case 6: Command(window, IDOK); break;
+            case 7: Command(window, IDOK); break;
+            default: RequireTemplate(false, "unexpected cancelled owner-change activation");
+            }
+        }, [&](HWND message) {
+            ++bindingWarnings;
+            PostMessageW(message, WM_CLOSE, 0, 0);
+            // Не полагаемся на повторную активацию владельца после закрытия сообщения.
+            PostMessageW(GetWindow(message, GW_OWNER), WindowScript::message, 0, 0);
+        });
+        script.messageBoxOnActivate = true;
+        TemplateEditor::Run(nullptr, instance);
+        RequireTemplate(step == 8 && bindingWarnings == 1, "cancelled owner-change UI script was incomplete");
+    }
+    step = 0;
+    {
+        WindowScript script([&](HWND window) {
+            switch (step++) {
+            case 0:
+                SetDlgItemTextW(window, 700, L"templates\\service.ini");
+                ListView_SetItemState(GetDlgItem(window, 701), 0, LVIS_SELECTED, LVIS_SELECTED);
+                Command(window, 703); break;
+            case 1: Command(window, 684); break;
+            case 2:
+            case 4:
+                ListView_SetItemState(GetDlgItem(window, 400), step == 3 ? 0 : 1, LVIS_SELECTED, LVIS_SELECTED);
+                Command(window, 402); break;
+            case 3:
+            case 5:
+                RequireTemplate(SendDlgItemMessageW(window, 312, BM_GETCHECK, 0, 0) == BST_CHECKED,
+                    "service binding disappeared before explicit editing");
+                SendDlgItemMessageW(window, 312, BM_CLICK, 0, 0);
+                ListView_SetCheckState(GetDlgItem(window, 300), 2, FALSE);
+                Command(window, IDOK); break;
+            case 6: Command(window, IDOK); break;
+            case 7: Command(window, 687); break;
+            case 8:
+                SendDlgItemMessageW(window, 640, CB_SETCURSEL, 0, 0);
+                SetDlgItemTextW(window, 642, L"");
+                SendDlgItemMessageW(window, 648, BM_SETCHECK, BST_UNCHECKED, 0);
+                Command(window, IDOK); break;
+            case 9: Command(window, IDOK); break;
+            case 10: Command(window, IDOK); break;
+            default: RequireTemplate(false, "unexpected explicit owner-change activation");
+            }
+        });
+        TemplateEditor::Run(nullptr, instance);
+        RequireTemplate(step == 11, "explicit owner-change UI script was incomplete");
+    }
+    RulePresets::TemplateDocument application;
+    RequireTemplate(RulePresets::ReadTemplate(dir.File(L"service.ini"), application) == ERROR_SUCCESS &&
+        application.settings.at(L"host") == L"app" && !application.settings.contains(L"services") &&
+        std::all_of(application.rules.begin(), application.rules.end(), [](const auto& item) {
+            return !item.bindServices && !(item.rule.conds & CondService) && item.rule.scope == RuleScope::App;
+        }), "explicit owner change did not preserve the user's service condition choices");
     RequireTemplate(DeleteFileW(dir.File(L"service.ini").c_str()) && DeleteFileW((RulePresets::UserTemplateDirectory() + L"\\switched.ini").c_str()),
         "cannot remove service editor fixtures");
 

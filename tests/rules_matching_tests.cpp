@@ -322,6 +322,41 @@ void TestUnicodeServiceNames() {
     }
 }
 
+void TestServiceListParsing() {
+    const struct { const wchar_t* text; size_t count; } valid[] = {
+        {L"", 0}, {L" \t\r\n", 0}, {L"Dnscache", 1},
+        {L" Dnscache, dnscache, WpnUserService_* ", 2},
+        {L", Dnscache, ,", 1}, {L"*", 1},
+    };
+    for (const auto& test : valid) {
+        std::vector<ServiceItem> parsed = {{L"PreviousService", L""}};
+        std::wstring error;
+        Check(RuleDialogs::ParseServiceList(test.text, parsed, error) && parsed.size() == test.count,
+              "valid service list was rejected or retained old entries");
+        if (test.count) Check(parsed.front().name == (std::wstring_view(test.text) == L"*" ? L"*" : L"Dnscache"),
+                              "service list changed a service name");
+    }
+    const UiLang original = CurrentUiLang();
+    size_t count = 0;
+    const UiLangInfo* languages = UiLangs(count);
+    for (size_t i = 0; i < count; ++i) {
+        constexpr UINT id = IDS_RDS_ERR_EMPTY_LIST;
+        Check(FindResourceExW(GetModuleHandleW(nullptr), RT_STRING, MAKEINTRESOURCEW((id >> 4) + 1),
+                              languages[i].winLangId) != nullptr,
+              "missing service list error resource language");
+        SetUiLang(languages[i].lang);
+        const std::wstring expected = LoadStringRes(id);
+        Check(!expected.empty(), "empty service list error translation");
+        for (const wchar_t* text : {L",", L", ,", L" \t, ,\r\n, "}) {
+            std::vector<ServiceItem> parsed = {{L"PreviousService", L""}};
+            std::wstring error;
+            Check(!RuleDialogs::ParseServiceList(text, parsed, error) && parsed.empty() && error == expected,
+                  "separator-only service list was accepted or lost its localized error");
+        }
+    }
+    SetUiLang(original);
+}
+
 void TestServiceWildcards() {
     const struct { const wchar_t* pattern; const wchar_t* name; bool match; } cases[] = {
         {L"WpnUserService_*", L"WpnUserService_4f11e", true},
@@ -2994,6 +3029,14 @@ int main(int argc, char** argv) {
         std::cout << "Rule database storage tests passed\n";
         return 0;
     }
+    if (argc == 2 && std::strcmp(argv[1], "--rule-dialogs-only") == 0) {
+        TestServiceListParsing();
+        TestPortListParsing();
+        TestPortListErrorResources();
+        TestIcmpTypeListParsing();
+        std::cout << "Rule dialog parsing tests passed\n";
+        return 0;
+    }
     if (argc == 2 && std::strcmp(argv[1], "--app-regex-only") == 0) {
         TestAppRegexRules();
         TestAppRegexResources();
@@ -3026,6 +3069,7 @@ int main(int argc, char** argv) {
     TestNdisRulePersistence();
     TestNoCaseTextHelpers();
     TestUnicodeServiceNames();
+    TestServiceListParsing();
     TestServiceWildcards();
     TestUnicodeAppPaths();
     TestProtocolTokenParsing();
