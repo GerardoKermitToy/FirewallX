@@ -1350,26 +1350,27 @@ void RuleStore::Fire(const Changes& list) {
 
 bool RuleStore::SameGroup(const Rule& a, const Rule& b) {
     if (a.scope != b.scope) return false;
-    if (a.isInterface()) return a.appPath == b.appPath;
+    if (a.isInterface() || a.isAppRegex()) return a.appPath == b.appPath;
     if (a.scope != RuleScope::App) return true;
     return EqualNoCase(a.appPath, b.appPath);
 }
 
 void RuleStore::NormalizeLocked() {
     std::stable_sort(rules_.begin(), rules_.end(), [](const Rule& a, const Rule& b) {
-        // Интерфейс проверяется раньше цепочки Global → App → PostApp.
+        // Интерфейс проверяется раньше цепочки Global → App → AppRegex → PostApp.
         if (a.scope != b.scope) {
             const auto order = [](RuleScope scope) {
                 if (scope == RuleScope::Interface) return -1;
                 if (scope == RuleScope::Global) return 0;
                 if (scope == RuleScope::App) return 1;
-                if (scope == RuleScope::PostApp) return 2;
-                return 3;
+                if (scope == RuleScope::AppRegex) return 2;
+                if (scope == RuleScope::PostApp) return 3;
+                return 4;
             };
             return order(a.scope) < order(b.scope);
         }
-        if (a.scope == RuleScope::App || a.isInterface()) {
-            const int c = a.isInterface() ? a.appPath.compare(b.appPath)
+        if (a.scope == RuleScope::App || a.isAppRegex() || a.isInterface()) {
+            const int c = (a.isInterface() || a.isAppRegex()) ? a.appPath.compare(b.appPath)
                                           : CompareNoCase(a.appPath, b.appPath);
             if (c != 0) return c < 0;
         }
@@ -1388,6 +1389,8 @@ void RuleStore::NormalizeLocked() {
             rules_[i].appPath.clear();
             rules_[i].appName = LoadStringRes(IDS_RULE_POSTAPP_APP);
         } else if (rules_[i].isInterface()) {
+            rules_[i].appName = rules_[i].appPath;
+        } else if (rules_[i].isAppRegex()) {
             rules_[i].appName = rules_[i].appPath;
         } else if (rules_[i].appName.empty()) {
             rules_[i].appName = PathBaseUpper(rules_[i].appPath);
@@ -1447,6 +1450,7 @@ void RuleStore::RebuildIndexLocked() {
     idxId_.clear();
     idxGlobal_ = {};
     idxApp_.clear();
+    idxRegexApp_.clear();
     idxPostApp_ = {};
     interfaceFilters_.clear();
     const auto interfaceSnapshot = net::SharedNetworkInterfaces().GetSnapshot();
@@ -1533,7 +1537,10 @@ void RuleStore::RebuildIndexLocked() {
             if (group.isGlobal()) idxGlobal_ = items;
             else if (group.isPostApp()) idxPostApp_ = items;
             else if (interface) { interface->items = items; interface->enabled = candidate - begin; }
-            else {
+            else if (group.isAppRegex()) {
+                if (auto pattern = CompileAppRegex(group.appPath))
+                    idxRegexApp_.push_back({ std::move(pattern), items });
+            } else {
                 // rules_ уже отсортирован по группам. Свёртка пути нужна один
                 // раз на приложение, а не для каждого правила этой группы.
                 std::wstring foldedPath = FoldCaseCopy(group.appPath);
@@ -1548,6 +1555,7 @@ void RuleStore::RebuildIndexLocked() {
     if (macrosUsed) macroVersion_ = AddrMacros::CachedVersion();
     TrimHashTable(idxId_);
     TrimHashTable(idxApp_);
+    TrimCapacity(idxRegexApp_);
     TrimCapacity(interfaceFilters_);
     std::erase_if(interfaces_, [](const auto& group) { return !group.index && !group.rules; });
     RebuildInterfaceIndexLocked();
@@ -1732,6 +1740,7 @@ bool RuleStore::macroConds() const {
 
 uint64_t RuleStore::Add(Rule& r) {
     if (r.isInterface() && r.appPath.empty()) return 0;
+    if (r.isAppRegex() && !CompileAppRegex(r.appPath)) return 0;
     Changes changes;
     uint64_t id = 0;
     {
@@ -1824,6 +1833,7 @@ size_t RuleStore::AddMissingRules(std::vector<Rule> candidates,
 
 bool RuleStore::Update(const Rule& r) {
     if (r.isInterface() && r.appPath.empty()) return false;
+    if (r.isAppRegex() && !CompileAppRegex(r.appPath)) return false;
     Changes changes;
     {
         std::lock_guard<std::mutex> lk(mtx_);
@@ -1877,7 +1887,8 @@ bool RuleStore::RemoveByName(RuleScope scope, const std::wstring& appPath,
             if (x.scope != scope) return false;
             // Путь сверяется только у правил приложения: у Global и PostApp
             // он пуст, и группу задаёт один scope.
-            if (scope == RuleScope::Interface && x.appPath != appPath) return false;
+            if ((scope == RuleScope::Interface || scope == RuleScope::AppRegex) &&
+                x.appPath != appPath) return false;
             if (scope == RuleScope::App && !EqualNoCase(x.appPath, appPath))
                 return false;
             return x.name == name;
@@ -1930,7 +1941,7 @@ size_t RuleStore::RemoveMissingApps() {
     // Файловый ввод-вывод выполняется без мьютекса, по одному разу на приложение.
     std::unordered_set<std::wstring> missing;
     for (const AppEntry& app : Apps()) {
-        if (!app.global && !app.postapp && !app.interfaceGroup && AppFileMissing(app.path))
+        if (!app.global && !app.postapp && !app.interfaceGroup && !app.regexPath && AppFileMissing(app.path))
             missing.insert(FoldCaseCopy(app.path));
     }
     if (missing.empty()) return 0;
@@ -2119,6 +2130,7 @@ bool RuleStore::FindGlobalByName(const std::wstring& name, Rule& out) const {
 void RuleStore::Replace(RuleScope scope, const std::wstring& appPath,
                         const std::wstring& appName, std::vector<Rule> list) {
     if (scope == RuleScope::Interface && appPath.empty()) return;
+    if (scope == RuleScope::AppRegex && !list.empty() && !CompileAppRegex(appPath)) return;
     Changes changes;
     {
         std::lock_guard<std::mutex> lk(mtx_);
@@ -2128,12 +2140,13 @@ void RuleStore::Replace(RuleScope scope, const std::wstring& appPath,
         const bool global  = scope == RuleScope::Global;
         const bool postApp = scope == RuleScope::PostApp;
         const bool interfaceGroup = scope == RuleScope::Interface;
-        const bool byPath  = scope == RuleScope::App || interfaceGroup;
+        const bool regexPath = scope == RuleScope::AppRegex;
+        const bool byPath  = scope == RuleScope::App || regexPath || interfaceGroup;
 
         std::wstring name;
         if (global)       name = LoadStringRes(IDS_RULE_GLOBAL_APP);
         else if (postApp) name = LoadStringRes(IDS_RULE_POSTAPP_APP);
-        else if (interfaceGroup) name = appPath;
+        else if (interfaceGroup || regexPath) name = appPath;
         else              name = appName.empty() ? PathBaseUpper(appPath) : appName;
 
         int pr = 0;
@@ -2150,7 +2163,7 @@ void RuleStore::Replace(RuleScope scope, const std::wstring& appPath,
         const auto inGroup = [&](const Rule& x) {
             if (global)  return x.isGlobal();
             if (postApp) return x.isPostApp();
-            if (interfaceGroup) return x.isInterface() && x.appPath == appPath;
+            if (interfaceGroup || regexPath) return x.scope == scope && x.appPath == appPath;
             return x.scope == RuleScope::App && EqualNoCase(x.appPath, appPath);
         };
         const auto keptId = [&](uint64_t id) {
@@ -2187,11 +2200,12 @@ std::vector<Rule> RuleStore::All() const {
     return rules_;
 }
 
-std::vector<Rule> RuleStore::ForApp(const std::wstring& appPath) const {
+std::vector<Rule> RuleStore::ForApp(const std::wstring& appPath, bool regexPath) const {
     std::lock_guard<std::mutex> lk(mtx_);
     std::vector<Rule> out;
     for (const Rule& x : rules_)
-        if (x.scope == RuleScope::App && EqualNoCase(x.appPath, appPath))
+        if (regexPath ? x.isAppRegex() && x.appPath == appPath
+                      : x.scope == RuleScope::App && EqualNoCase(x.appPath, appPath))
             out.push_back(x);
     return out;
 }
@@ -2242,12 +2256,15 @@ std::vector<AppEntry> RuleStore::Apps() const {
     for (const Rule& r : rules_) {
         if (r.isGlobal() || r.isPostApp() || r.isInterface() || r.appPath.empty()) continue;
         auto it = std::find_if(apps.begin(), apps.end(), [&](const AppEntry& a) {
-            return EqualNoCase(a.path, r.appPath);
+            return a.regexPath == r.isAppRegex() &&
+                (a.regexPath ? a.path == r.appPath : EqualNoCase(a.path, r.appPath));
         });
         if (it == apps.end()) {
             AppEntry e;
             e.path = r.appPath;
-            e.name = r.appName.empty() ? PathBaseUpper(r.appPath) : r.appName;
+            e.regexPath = r.isAppRegex();
+            e.name = r.isAppRegex() ? LoadStringResFmt(IDS_APP_REGEX_NAME_FMT, r.appPath.c_str())
+                                  : r.appName.empty() ? PathBaseUpper(r.appPath) : r.appName;
             e.rules = 1;
             e.enabled = r.enabled ? 1u : 0u;
             apps.push_back(std::move(e));
@@ -2262,7 +2279,7 @@ std::vector<AppEntry> RuleStore::Apps() const {
         (void)hash;
         for (const auto& setting : bucket) {
             const bool listed = std::any_of(apps.begin(), apps.end(), [&](const auto& app) {
-                return EqualNoCase(app.path, setting.appPath);
+                return !app.regexPath && EqualNoCase(app.path, setting.appPath);
             });
             if (!listed) {
                 AppEntry app;
@@ -2277,7 +2294,7 @@ std::vector<AppEntry> RuleStore::Apps() const {
         for (const auto& value : bucket) {
             const auto& setting = value.setting;
             if (std::none_of(apps.begin(), apps.end(), [&](const auto& app) {
-                    return EqualNoCase(app.path, setting.appPath);
+                    return !app.regexPath && EqualNoCase(app.path, setting.appPath);
                 })) {
                 AppEntry app;
                 app.path = setting.appPath;
@@ -2288,7 +2305,7 @@ std::vector<AppEntry> RuleStore::Apps() const {
     }
     for (const auto& setting : appSocks_) {
         if (std::none_of(apps.begin(), apps.end(), [&](const auto& app) {
-                return EqualNoCase(app.path, setting.appPath);
+                return !app.regexPath && EqualNoCase(app.path, setting.appPath);
             })) {
             AppEntry app;
             app.path = setting.appPath;
@@ -2297,6 +2314,7 @@ std::vector<AppEntry> RuleStore::Apps() const {
         }
     }
     std::sort(apps.begin(), apps.end(), [](const AppEntry& a, const AppEntry& b) {
+        if (a.regexPath != b.regexPath) return !a.regexPath;
         return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
     });
 
@@ -2335,7 +2353,7 @@ void RuleStore::ReadDebugCounters(DebugCounters::Snapshot& out) const {
     v[DebugCounters::Rules] = rules_.size();
     v[DebugCounters::RuleIds] = idxId_.size();
     v[DebugCounters::RuleCandidates] = idxCandidates_.size();
-    v[DebugCounters::RuleApps] = idxApp_.size();
+    v[DebugCounters::RuleApps] = idxApp_.size() + idxRegexApp_.size();
     v[DebugCounters::RuleInheritanceBuckets] = inheritance_.size();
     size_t inheritanceSettings = 0;
     for (const auto& [hash, bucket] : inheritance_) {
@@ -2518,6 +2536,38 @@ bool RuleStore::MatchRemainingConds(const Rule& r, const MatchQuery& q, Hosted& 
     return true;
 }
 
+std::shared_ptr<const std::wregex> RuleStore::CompileAppRegex(std::wstring_view pattern) {
+    if (pattern.empty()) return {};
+    // ECMAScript принимает неизвестное \P как букву P. В пути это обычно
+    // неэкранированный разделитель, поэтому разрешаем только известные escape.
+    for (size_t i = 0; i < pattern.size(); ++i) {
+        if (pattern[i] != L'\\') continue;
+        if (++i == pattern.size()) return {};
+        const wchar_t c = pattern[i];
+        const bool letter = (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z');
+        if (letter && std::wstring_view(L"bBcdDfnrsStuvwWx").find(c) == std::wstring_view::npos)
+            return {};
+    }
+    // std::wregex сообщает об ошибке синтаксиса только исключением.
+    try {
+        return std::make_shared<const std::wregex>(pattern.begin(), pattern.end(),
+            std::regex_constants::ECMAScript | std::regex_constants::icase |
+            std::regex_constants::optimize);
+    } catch (const std::regex_error&) {
+        return {};
+    }
+}
+
+bool RuleStore::MatchAppRegex(const std::wregex& pattern, std::wstring_view path) {
+    if (path.empty()) return false;
+    try {
+        return std::regex_match(path.begin(), path.end(), pattern);
+    } catch (const std::regex_error&) {
+        // Слишком сложное выражение не должно прерывать обработку соединений.
+        return false;
+    }
+}
+
 bool RuleStore::MatchesRule(const Rule& rule, const MatchQuery& q) {
     if (!rule.enabled) return false;
     if (rule.isInterface()) {
@@ -2537,6 +2587,10 @@ bool RuleStore::MatchesRule(const Rule& rule, const MatchQuery& q) {
     } else if (q.source == TrafficSource::Ndis) return false;
     if (rule.scope == RuleScope::App && !EqualNoCase(rule.appPath, q.appPath))
         return false;
+    if (rule.isAppRegex()) {
+        const auto pattern = CompileAppRegex(rule.appPath);
+        if (!pattern || !MatchAppRegex(*pattern, q.appPath)) return false;
+    }
 
     return MatchesRuleConditions(rule, q);
 }
@@ -2582,7 +2636,7 @@ RuleStore::FindAppLocked(const MatchQuery& q) const {
 // ---------------------------------------------------------------------------
 // Единственная точка поиска.
 //
-// Сначала проверяется интерфейс, затем для событий хоста Global, App и PostApp.
+// Сначала интерфейс, затем для событий хоста Global, App, AppRegex и PostApp.
 // У событий NDIS после группы интерфейса остаётся выбранная политика.
 // Индексы сохраняют приоритет внутри группы: они строятся обходом
 // уже упорядоченного rules_.
@@ -2634,7 +2688,7 @@ const Rule* RuleStore::FindLocked(const MatchQuery& q, Hosted& hosted, bool useR
     }
     if (q.source == TrafficSource::Ndis) return nullptr;
 
-    // Порядок: Interface → Global → App → PostApp
+    // Порядок: Interface → Global → App → AppRegex → PostApp
     if (const Rule* r = scan(idxGlobal_, q, hosted)) return r;
     const auto knownPath = q.appPath.empty() && inheritanceUsed_.load(std::memory_order_relaxed)
         ? processes_.rulePath(q.pid, q.lineage) : nullptr;
@@ -2646,6 +2700,14 @@ const Rule* RuleStore::FindLocked(const MatchQuery& q, Hosted& hosted, bool useR
     }
     const MatchQuery& own = resolved ? *resolved : q;
     const auto inherited = InheritedSourceLocked(own);
+    const auto scanRegex = [&](const MatchQuery& query, Hosted& services) -> const Rule* {
+        if (query.appPath.empty()) return nullptr;
+        for (const auto& group : idxRegexApp_) {
+            if (!MatchAppRegex(*group.pattern, query.appPath)) continue;
+            if (const Rule* r = scan(group.items, query, services)) return r;
+        }
+        return nullptr;
+    };
     if (inherited) {
         MatchQuery parent = q;
         parent.appPath = *inherited.path->text;
@@ -2656,9 +2718,11 @@ const Rule* RuleStore::FindLocked(const MatchQuery& q, Hosted& hosted, bool useR
         services.pid = parent.pid;
         services.inheritedPath = parent.appPath;
         if (const Rule* r = scan(FindAppLocked(parent), parent, services)) return r;
+        if (const Rule* r = scanRegex(parent, services)) return r;
         // Собственные правила потомка не являются запасным вариантом.
     } else if (!own.appPath.empty()) {
         if (const Rule* r = scan(FindAppLocked(own), own, hosted)) return r;
+        if (const Rule* r = scanRegex(own, hosted)) return r;
     }
     // Global и PostApp сохраняют исходного владельца и обычный приоритет.
     return scan(idxPostApp_, q, hosted);

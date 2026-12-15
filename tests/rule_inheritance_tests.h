@@ -329,7 +329,29 @@ void TestRuleInheritanceReusedPid() {
     reuseInheritancePath = false;
 }
 
+void TestRuleInheritanceRegexPaths() {
+    InheritanceFixture f;
+    f.Tree();
+    Rule regex;
+    regex.scope = RuleScope::AppRegex;
+    regex.appPath = LR"(C:\\Inheritance\\oldest\.exe)";
+    regex.conds = CondNone;
+    regex.action = RuleAction::Allow;
+    f.rules.Add(regex);
+    const Rule child = f.Add(30, RuleAction::Drop);
+    const Rule exact = f.Add(10, RuleAction::Block);
+    f.rules.SetInheritance(f.Path(10), RuleInheritance::Enabled);
+    CheckInheritanceResult(f.rules, f.QueryFor(30), exact.id, RuleAction::Block);
+    f.rules.SetEnabled(exact.id, false);
+    CheckInheritanceResult(f.rules, f.QueryFor(30), regex.id, RuleAction::Allow, RuleScope::AppRegex);
+    f.rules.SetEnabled(regex.id, false);
+    Check(!Matches(f.rules, f.QueryFor(30)), "disabled inherited regex fell back to child rules");
+    f.rules.SetInheritance(f.Path(30), RuleInheritance::Never);
+    CheckInheritanceResult(f.rules, f.QueryFor(30), child.id, RuleAction::Drop);
+}
+
 void TestRuleInheritance() {
+    TestRuleInheritanceRegexPaths();
     TestRuleInheritanceMissingPath();
     TestRuleInheritanceReusedPid();
     TestRuleInheritanceRetainedPending();

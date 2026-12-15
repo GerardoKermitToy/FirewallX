@@ -28,6 +28,9 @@ bool ChooseIcmpTypes(HWND owner, HINSTANCE inst, bool v6,
 // Выбор сервисов Windows: список установленных с фильтром и отметками.
 // Пустой результат допустим и означает «любой сервис».
 bool ChooseServices(HWND owner, HINSTANCE inst, std::vector<ServiceItem>& items);
+// Регулярное выражение полного пути приложения; ошибка оставляет диалог открытым.
+bool ChooseAppRegex(HWND owner, HINSTANCE inst, std::wstring& pattern);
+
 // Точное имя подключения; можно указать отсутствующий сейчас интерфейс.
 bool ChooseInterface(HWND owner, HINSTANCE inst, std::wstring& name);
 // Все отмеченные биты должны присутствовать в исходной маске WFP события.

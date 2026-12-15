@@ -30,6 +30,7 @@ public:
     bool global = false;
     bool postapp = false;
     bool interfaceGroup = false;
+    bool regexPath = false;
     uint64_t selectedRuleId = 0;
     std::vector<Rule> rules;
     bool inheritanceAvailable = false;
@@ -86,10 +87,11 @@ protected:
             descStrId = IDS_APPED_POSTAPP_DESC;
         } else {
             headerStrId = 0;
-            descStrId = IDS_APPED_APP_DESC;
+            descStrId = regexPath ? IDS_APP_REGEX_NOTE : IDS_APPED_APP_DESC;
         }
 
-        SetHeaderApp(interfaceGroup ? std::wstring() : appPath,
+        SetHeaderApp((interfaceGroup || regexPath) ? std::wstring() : appPath,
+                     regexPath ? LoadStringResFmt(IDS_APP_REGEX_NAME_FMT, appPath.c_str()) :
                      (global || postapp) ? LoadStringRes(headerStrId) : appName,
                      LoadStringRes(templateMode ? IDS_TEMPLATE_RULE_NOTE : descStrId));
 
@@ -225,7 +227,7 @@ protected:
 
         Link(x, y, w, explainH, IDC_EXPLAIN);
         FitFooter(y + explainH + m.gap());
-        if (!templateMode && !global && !postapp && !interfaceGroup) {
+        if (!templateMode && !global && !postapp && !interfaceGroup && !regexPath) {
             const int linkMaxW = w - 2 * (m.btnW() + m.gap());
             const std::wstring caption = L"<a>" + LoadStringRes(IDS_TEMPLATE_FROM_RULES) + L"</a>";
             const HWND link = Add(WC_LINK, caption.c_str(), WS_TABSTOP | LWS_NOPREFIX, 0,
@@ -350,7 +352,7 @@ protected:
             else if (postapp)
                 r.scope = RuleScope::PostApp;
             else
-                r.scope = RuleScope::App;
+                r.scope = regexPath ? RuleScope::AppRegex : RuleScope::App;
             r.appPath = (global || postapp) ? std::wstring() : appPath;
             r.appName = appName;
             r.proto   = Proto::Tcp;
@@ -880,10 +882,16 @@ bool AppRulesEditor::EditTemplate(HWND owner, HINSTANCE inst, RulePresets::Templ
 bool AppRulesEditor::Run(HWND owner, HINSTANCE inst, RuleStore& store,
                          const std::wstring& appPath, const std::wstring& appName,
                          bool global, bool postapp, bool interfaceGroup, DWORD pid,
-                         uint64_t selectedRuleId) {
+                         uint64_t selectedRuleId, bool regexPath) {
     if (!global && !postapp && !interfaceGroup && appPath.empty()) {
         Ui::ShowMessage(owner, LoadStringRes(IDS_APPED_NO_PATH).c_str(),
                     LoadStringRes(IDS_RULE_EDITOR_TITLE).c_str(), MB_ICONWARNING);
+        return false;
+    }
+
+    if (regexPath && !RuleStore::CompileAppRegex(appPath)) {
+        Ui::ShowMessage(owner, LoadStringRes(IDS_APP_REGEX_ERROR).c_str(),
+                        LoadStringRes(IDS_ERROR_TITLE).c_str(), MB_ICONERROR);
         return false;
     }
 
@@ -892,12 +900,13 @@ bool AppRulesEditor::Run(HWND owner, HINSTANCE inst, RuleStore& store,
     d.global  = global;
     d.postapp = postapp;
     d.interfaceGroup = interfaceGroup;
+    d.regexPath = regexPath;
     d.selectedRuleId = selectedRuleId;
     d.appPath = (global || postapp) ? std::wstring() : appPath;
-    d.inheritanceAvailable = !global && !postapp && !interfaceGroup &&
+    d.inheritanceAvailable = !global && !postapp && !interfaceGroup && !regexPath &&
                              RuleStore::CanSetInheritance(appPath, pid);
     if (d.inheritanceAvailable) d.inheritance = store.GetInheritance(appPath);
-    d.preferredInterfaceAvailable = !global && !postapp && !interfaceGroup;
+    d.preferredInterfaceAvailable = !global && !postapp && !interfaceGroup && !regexPath;
     if (d.preferredInterfaceAvailable) {
         d.socks = store.GetSocksProxy(appPath);
         d.preferredInterface = store.GetPreferredInterface(appPath);
@@ -919,7 +928,7 @@ bool AppRulesEditor::Run(HWND owner, HINSTANCE inst, RuleStore& store,
     else if (postapp)
         d.appName = LoadStringRes(IDS_RULE_POSTAPP_APP);
     else
-        d.appName = appName.empty() ? PathBaseUpper(appPath) : appName;
+        d.appName = regexPath ? appPath : appName.empty() ? PathBaseUpper(appPath) : appName;
 
     if (interfaceGroup)
         d.rules = store.InterfaceRules(appPath);
@@ -928,7 +937,7 @@ bool AppRulesEditor::Run(HWND owner, HINSTANCE inst, RuleStore& store,
     else if (postapp)
         d.rules = store.PostApps();
     else
-        d.rules = store.ForApp(appPath);
+        d.rules = store.ForApp(appPath, regexPath);
 
     UINT titleStrId = global ? IDS_APPED_GLOBAL_RULES :
                       postapp ? IDS_APPED_POSTAPP_RULES :
@@ -942,7 +951,7 @@ bool AppRulesEditor::Run(HWND owner, HINSTANCE inst, RuleStore& store,
     RuleScope scope = interfaceGroup ? RuleScope::Interface :
                       global ? RuleScope::Global :
                       postapp ? RuleScope::PostApp :
-                      RuleScope::App;
+                      regexPath ? RuleScope::AppRegex : RuleScope::App;
     store.Replace(scope, d.appPath, d.appName, std::move(d.rules));
     if (d.inheritanceAvailable) store.SetInheritance(d.appPath, d.inheritance);
     if (d.preferredInterfaceAvailable && !d.socks.enabled)

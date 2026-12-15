@@ -10,7 +10,7 @@ public:
     static bool Run(HWND owner, HINSTANCE inst, RuleStore& store,
                     const std::wstring& appPath, const std::wstring& appName,
                     bool global = false, bool postapp = false, bool interfaceGroup = false,
-                    DWORD pid = MAXDWORD, uint64_t selectedRuleId = 0);
+                    DWORD pid = MAXDWORD, uint64_t selectedRuleId = 0, bool regexPath = false);
 #ifdef FIREWALLX_TEST_SOCKS
     static void SetWintunSignatureTestPath(const std::wstring& path);
 #endif

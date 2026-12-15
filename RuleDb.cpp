@@ -457,6 +457,8 @@ bool RuleDb::Load(std::vector<Rule>& out, uint64_t& maxId, std::wstring& error) 
             r.scope = RuleScope::Global;
         } else if (scope == 3) {
             r.scope = RuleScope::Interface;
+        } else if (scope == 4) {
+            r.scope = RuleScope::AppRegex;
         } else if (scope == 2) {
             r.scope = RuleScope::PostApp;
         } else {

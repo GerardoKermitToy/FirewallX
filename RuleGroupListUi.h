@@ -18,12 +18,13 @@ inline void Fill(HWND list, Ui::IconCache& icons, const std::vector<AppEntry>& e
         LVITEMW item{};
         item.mask = LVIF_TEXT | LVIF_IMAGE;
         item.iItem = row;
-        item.iImage = icons.Get(entry.interfaceGroup ? std::wstring() : entry.path);
+        item.iImage = icons.Get((entry.interfaceGroup || entry.regexPath) ? std::wstring() : entry.path);
         item.pszText = const_cast<LPWSTR>(entry.name.c_str());
         if (row < existing) ListView_SetItem(list, &item);
         else ListView_InsertItem(list, &item);
         if (selected && selected->path == entry.path && selected->global == entry.global &&
-            selected->postapp == entry.postapp && selected->interfaceGroup == entry.interfaceGroup)
+            selected->postapp == entry.postapp && selected->interfaceGroup == entry.interfaceGroup &&
+            selected->regexPath == entry.regexPath)
             ListView_SetItemState(list, row, LVIS_SELECTED | LVIS_FOCUSED,
                                   LVIS_SELECTED | LVIS_FOCUSED);
         std::wstring count = std::to_wstring(entry.rules);

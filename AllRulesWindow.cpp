@@ -1,5 +1,6 @@
 #include "AllRulesWindow.h"
 #include "AppRulesEditor.h"
+#include "RuleDialogs.h"
 #include "RuleGroupListUi.h"
 #include "StringRes.h"
 #include "UiKit.h"
@@ -19,7 +20,7 @@ public:
 protected:
     bool ModernStyle() const override { return true; }
 
-    enum { IDC_FILTER = 500, IDC_LIST, IDC_RULES, IDC_ADD, IDC_DEL, IDC_CLEANUP, IDC_COUNT };
+    enum { IDC_FILTER = 500, IDC_LIST, IDC_RULES, IDC_ADD, IDC_DEL, IDC_CLEANUP, IDC_COUNT, IDC_ADD_REGEX };
 
     void OnInit() override {
         const auto& m = M();
@@ -75,6 +76,9 @@ protected:
         by += m.btnH() + m.gapS();
         Button(LoadStringRes(IDS_BTN_CLEANUP), x + listW + m.gap(), by,
                btnW, m.btnH(), IDC_CLEANUP);
+        by += m.btnH() + m.gapS();
+        Button(LoadStringRes(IDS_APP_REGEX_ADD), x + listW + m.gap(), by,
+               btnW, m.btnH(), IDC_ADD_REGEX);
 
         y += listH + m.gap();
         Note(L"", x, y, w, m.labelH(), IDC_COUNT, SS_CENTERIMAGE);
@@ -92,7 +96,7 @@ protected:
             if (sel < 0) return true;
             const AppEntry e = shown_[static_cast<size_t>(sel)];
             if (AppRulesEditor::Run(hwnd(), inst(), *store, e.path, e.name,
-                                    e.global, e.postapp, e.interfaceGroup)) {
+                                    e.global, e.postapp, e.interfaceGroup, MAXDWORD, 0, e.regexPath)) {
                 StoreChanged();
                 Fill();
             }
@@ -103,6 +107,16 @@ protected:
             if (path.empty()) return true;
             if (AppRulesEditor::Run(hwnd(), inst(), *store, path,
                                     PathBaseUpper(path), false)) {
+                StoreChanged();
+                Fill();
+            }
+            return true;
+        }
+        case IDC_ADD_REGEX: {
+            std::wstring pattern;
+            if (!RuleDialogs::ChooseAppRegex(hwnd(), inst(), pattern)) return true;
+            if (AppRulesEditor::Run(hwnd(), inst(), *store, pattern, pattern,
+                                    false, false, false, MAXDWORD, 0, true)) {
                 StoreChanged();
                 Fill();
             }
@@ -135,6 +149,7 @@ protected:
             if (e.global)       store->RemoveGlobals();
             else if (e.postapp) store->RemovePostApps();
             else if (e.interfaceGroup)  store->Replace(RuleScope::Interface, e.path, e.name, {});
+            else if (e.regexPath) store->Replace(RuleScope::AppRegex, e.path, e.path, {});
             else                store->RemoveApp(e.path);
             StoreChanged();
             Fill();

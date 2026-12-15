@@ -58,6 +58,42 @@ int ListColumnWidth(HWND lv, int fallbackW, UINT dpi) {
     return std::max(w - (sb > 0 ? sb : 16) - 2, 40);
 }
 
+// --------------------------------------------------- регулярное выражение пути
+
+class AppRegexDlg : public Ui::Modal {
+public:
+    std::wstring pattern;
+
+protected:
+    enum { IDC_PATTERN = 200 };
+    bool ModernStyle() const override { return true; }
+    int InitialFocusId() const override { return IDC_PATTERN; }
+
+    void OnInit() override {
+        const auto& m = M();
+        SetHeader(LoadStringRes(IDS_APP_REGEX_TITLE), LoadStringRes(IDS_APP_REGEX_NOTE));
+        const int x = m.margin();
+        const int w = clientW() - 2 * m.margin();
+        const int y = headerH() + m.margin();
+        LtrEdit(pattern.c_str(), x, y, w, m.editH(), IDC_PATTERN);
+        SendMessageW(Item(IDC_PATTERN), EM_SETLIMITTEXT, 0, 0);
+        FitFooter(y + m.editH() + m.section());
+        OkCancel();
+    }
+
+    bool OnOk() override {
+        const auto text = Text(IDC_PATTERN);
+        if (!RuleStore::CompileAppRegex(text)) {
+            Ui::ShowMessage(hwnd(), LoadStringRes(IDS_APP_REGEX_ERROR).c_str(),
+                            LoadStringRes(IDS_ERROR_TITLE).c_str(), MB_ICONERROR);
+            SetFocus(Item(IDC_PATTERN));
+            return false;
+        }
+        pattern = text;
+        return true;
+    }
+};
+
 // --------------------------------------------------- выбор интерфейса
 
 class InterfaceDlg : public Ui::Modal {
@@ -1897,6 +1933,14 @@ bool ChooseServices(HWND owner, HINSTANCE inst, std::vector<ServiceItem>& items)
     d.items = items;
     if (!d.Run(owner, inst, LoadStringRes(IDS_SERVICE_DIALOG_TITLE), 660, 560)) return false;
     items = d.items;
+    return true;
+}
+
+bool ChooseAppRegex(HWND owner, HINSTANCE inst, std::wstring& pattern) {
+    AppRegexDlg d;
+    d.pattern = pattern;
+    if (!d.Run(owner, inst, LoadStringRes(IDS_APP_REGEX_TITLE), 640, 260)) return false;
+    pattern = std::move(d.pattern);
     return true;
 }
 

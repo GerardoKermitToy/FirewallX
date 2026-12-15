@@ -47,8 +47,15 @@ WSL, and Windows Sandbox adapters.
   to open its matching rule; drag an `.exe` onto the main window to open its rules.
 
 For host traffic, the order is: IP blacklist → interface rules → global rules →
-application rules → post-application rules. If nothing matches, the selected
-firewall mode applies.
+application rules with exact paths → application rules with regex paths →
+post-application rules. If nothing matches, the selected firewall mode applies.
+
+In the rule list, click **std::wregex...** to enter an application path as a regular
+expression. Matching covers the full path and is case-insensitive (ECMAScript),
+for example `C:\\Apps\\.*\.exe`. Write directory separators as `\\` and a filename
+wildcard as `.*`. Unknown letter escapes (such as `\P`) are rejected even if the
+library treats them as ordinary letters. Invalid or empty expressions display an
+error; no rules are created.
 
 Application rules can select a preferred interface for new TCP/UDP connections
 and restrict other interfaces. If the selected interface is unavailable or cannot

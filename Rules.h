@@ -13,6 +13,7 @@
 #include <memory>
 #include <optional>
 #include <mutex>
+#include <regex>
 #include <string_view>
 #include <unordered_map>
 
@@ -106,7 +107,7 @@ struct ServiceItem {
     std::wstring FullText() const;      // «Dnscache — DNS-клиент»
 };
 
-enum class RuleScope : uint8_t { App = 0, Global = 1, PostApp = 2, Interface = 3 };
+enum class RuleScope : uint8_t { App = 0, Global = 1, PostApp = 2, Interface = 3, AppRegex = 4 };
 
 // Настройка приложения, не условие отдельного правила. Default не создаёт
 // исключения; Never запрещает наследование только самому этому приложению.
@@ -129,7 +130,7 @@ struct Rule {
     std::wstring name;
     bool         autoName = true;
     RuleScope    scope = RuleScope::App;
-    std::wstring appPath; // Путь приложения либо точное имя интерфейса для scope Interface.
+    std::wstring appPath; // Путь приложения, std::wregex для AppRegex либо имя интерфейса.
     std::wstring appName;
     bool         enabled = true;
     int          priority = 0;          // 0 — самый важный внутри своей группы
@@ -151,6 +152,7 @@ struct Rule {
     bool isGlobal() const    { return scope == RuleScope::Global; }
     bool isPostApp() const   { return scope == RuleScope::PostApp; }
     bool isInterface() const    { return scope == RuleScope::Interface; }
+    bool isAppRegex() const  { return scope == RuleScope::AppRegex; }
     bool blocks() const      { return action != RuleAction::Allow; }
     bool protoFixed() const  { return (conds & CondProto) != 0; }
 
@@ -327,6 +329,7 @@ struct AppEntry {
     bool   global = false;
     bool   postapp = false;
     bool   interfaceGroup = false;
+    bool   regexPath = false;
     bool   active = true;
 };
 
@@ -410,7 +413,7 @@ public:
     }
 
     std::vector<Rule>     All() const;
-    std::vector<Rule>     ForApp(const std::wstring& appPath) const;
+    std::vector<Rule>     ForApp(const std::wstring& appPath, bool regexPath = false) const;
     std::vector<Rule>     Globals() const;
     std::vector<Rule>     PostApps() const;
     std::vector<Rule>     InterfaceRules(const std::wstring& name) const;
@@ -432,6 +435,9 @@ public:
     // Проверка заготовки без добавления в хранилище: предустановки используют
     // те же условия и семантику служб, что и обычные правила.
     static bool MatchesRule(const Rule& rule, const MatchQuery& q);
+    // ECMAScript, без учёта регистра, совпадение всего пути. Неизвестные буквенные
+    // escape запрещены; nullptr — ошибка выражения пути.
+    static std::shared_ptr<const std::wregex> CompileAppRegex(std::wstring_view pattern);
     // Для однократного решения без сохраняемой группы проверяются все условия,
     // но не привязка к приложению/интерфейсу.
     static bool MatchesRuleConditions(const Rule& rule, const MatchQuery& q);
@@ -572,6 +578,13 @@ private:
         std::span<const Cand> items;
     };
 
+    // Выражение компилируется один раз на группу при перестройке индекса.
+    struct RegexAppBucket {
+        std::shared_ptr<const std::wregex> pattern;
+        std::span<const Cand> items;
+    };
+    static bool MatchAppRegex(const std::wregex& pattern, std::wstring_view path);
+
     // В хранилище обычные IP/CIDR упорядочены и не пересекаются, макросы
     // и GeoIP идут в конце того же вектора. Заготовки проверяются перебором.
     static void PrepareAddrs(std::vector<AddrItem>& v);
@@ -695,6 +708,7 @@ private:
     SnapshotArray<Cand>                                  idxCandidates_;
     std::span<const Cand>                                idxGlobal_;
     std::unordered_map<uint64_t, std::vector<AppBucket>, PreparedHash64> idxApp_;
+    std::vector<RegexAppBucket>                          idxRegexApp_;
     std::span<const Cand>                                idxPostApp_;
     std::atomic<bool>                                     servicesUsed_{false};
     std::atomic<bool>                                     macrosUsed_{false};

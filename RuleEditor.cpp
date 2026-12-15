@@ -169,13 +169,15 @@ protected:
         if (app.empty()) app = LoadStringRes(IDS_RED_APP_NOT_SET);
         std::wstring desc = editing ? LoadStringRes(IDS_RED_EDIT_HINT)
                                     : LoadStringRes(IDS_RED_CREATE_HINT);
+        if (work.isAppRegex()) desc += L' ';
         desc += LoadStringRes(work.isInterface() ? IDS_INTERFACE_DESC
             : work.isGlobal() ? IDS_RED_GLOBAL_NOTE
-            : work.isPostApp() ? IDS_RED_POSTAPP_NOTE : IDS_RED_APP_NOTE);
+            : work.isPostApp() ? IDS_RED_POSTAPP_NOTE
+            : work.isAppRegex() ? IDS_APP_REGEX_NOTE : IDS_RED_APP_NOTE);
         // Значок берётся из самого файла: одноимённые программы в разных
         // каталогах иначе не различить, а правило привязано именно к пути.
         if (templateRule) { app = work.appName; desc = LoadStringRes(IDS_TEMPLATE_RULE_NOTE); }
-        SetHeaderApp(work.isInterface() ? std::wstring() : work.appPath, app, desc);
+        SetHeaderApp((work.isInterface() || work.isAppRegex()) ? std::wstring() : work.appPath, app, desc);
 
         const int x = m.margin();
         const int w = clientW() - 2 * m.margin();
@@ -401,6 +403,11 @@ protected:
     }
 
     bool OnOk() override {
+        if (work.isAppRegex() && !RuleStore::CompileAppRegex(work.appPath)) {
+            Ui::ShowMessage(hwnd(), LoadStringRes(IDS_APP_REGEX_ERROR).c_str(),
+                            LoadStringRes(IDS_ERROR_TITLE).c_str(), MB_ICONERROR);
+            return false;
+        }
         if (inheritanceAvailable)
             inheritance = RuleInheritanceUi::Selected(Item(IDC_INHERITANCE), Item(IDC_INHERITANCE_NEVER));
         if (!work.autoName) {

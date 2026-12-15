@@ -3,6 +3,7 @@
 #include "RuleDialogs.h"
 #include "ServiceInfo.h"
 #include "StringRes.h"
+#include "UiKit.h"
 #include <winsqlite/winsqlite3.h>
 
 #include <algorithm>
@@ -2717,6 +2718,252 @@ void TestServiceRefreshNotifications() {
     ServiceInfo::Shutdown();
 }
 
+void TestAppRegexRules() {
+    RuleStore store;
+    Rule regex = OutboundRule(Proto::Tcp, CondRemotePort);
+    regex.scope = RuleScope::AppRegex;
+    regex.appPath = LR"(C:\\Apps\\.*\.exe)";
+    regex.action = RuleAction::Allow;
+    Check(store.Add(regex) != 0, "корректное regex-правило не добавлено");
+
+    Rule post;
+    post.scope = RuleScope::PostApp;
+    post.conds = CondNone;
+    post.action = RuleAction::Block;
+    store.Add(post);
+    Rule exact = OutboundRule(Proto::Tcp, CondRemotePort);
+    exact.remotePorts = {{80, 80}};
+    exact.action = RuleAction::Drop;
+    store.Add(exact);
+
+    auto q = Query(Proto::Tcp, Dir::Out);
+    CheckRuleResult(store, q, regex.id, RuleAction::Allow, RuleScope::AppRegex);
+    exact.remotePorts = {{443, 443}};
+    Check(store.Update(exact), "не удалось изменить точное правило для проверки приоритета");
+    CheckRuleResult(store, q, exact.id, RuleAction::Drop, RuleScope::App);
+    exact.remotePorts = {{80, 80}};
+    Check(store.Update(exact), "не удалось восстановить условие точного правила");
+    q.remotePort = 80;
+    CheckRuleResult(store, q, exact.id, RuleAction::Drop, RuleScope::App);
+    q.remotePort = 444;
+    CheckRuleResult(store, q, post.id, RuleAction::Block, RuleScope::PostApp);
+    q.remotePort = 443;
+    q.appPath = L"c:\\aPpS\\Other.EXE";
+    CheckRuleResult(store, q, regex.id, RuleAction::Allow, RuleScope::AppRegex);
+    const auto folded = FoldCaseCopy(q.appPath);
+    PrepareMatchAppPath(q, folded, HashFoldedText(folded));
+    CheckRuleResult(store, q, regex.id, RuleAction::Allow, RuleScope::AppRegex);
+    for (const wchar_t* path : {L"D:\\Apps\\Example.exe", L"C:\\Apps\\Example.exe.bak", L""}) {
+        q.appPath = path;
+        q.preparedAppPath = false;
+        CheckRuleResult(store, q, post.id, RuleAction::Block, RuleScope::PostApp);
+    }
+    q = Query(Proto::Tcp, Dir::Out);
+    Check(RuleStore::MatchesRule(regex, q), "отдельное regex-правило не совпало");
+    q.source = TrafficSource::Ndis;
+    Check(!Matches(store, q) && !RuleStore::MatchesRule(regex, q),
+          "regex-правило приложения применилось к NDIS");
+    q.source = TrafficSource::Host;
+
+    Rule global;
+    global.scope = RuleScope::Global;
+    global.conds = CondNone;
+    global.action = RuleAction::Drop;
+    store.Add(global);
+    CheckRuleResult(store, q, global.id, RuleAction::Drop, RuleScope::Global);
+    store.Remove(global.id);
+    store.SetEnabled(regex.id, false);
+    CheckRuleResult(store, q, post.id, RuleAction::Block, RuleScope::PostApp);
+    store.SetEnabled(regex.id, true);
+    CheckRuleResult(store, q, regex.id, RuleAction::Allow, RuleScope::AppRegex);
+
+    Rule second = regex;
+    second.id = 0;
+    second.action = RuleAction::Drop;
+    store.Add(second);
+    CheckRuleResult(store, q, regex.id, RuleAction::Allow, RuleScope::AppRegex);
+    Check(store.MovePriority(second.id, -1), "приоритет внутри regex-группы не изменён");
+    CheckRuleResult(store, q, second.id, RuleAction::Drop, RuleScope::AppRegex);
+    Check(store.ForApp(regex.appPath).empty() && store.ForApp(regex.appPath, true).size() == 2,
+          "regex-группа смешалась с точным путём");
+    const auto apps = store.Apps();
+    Check(std::count_if(apps.begin(), apps.end(), [](const AppEntry& app) { return app.regexPath; }) == 1,
+          "regex-правила одной группы показаны разными приложениями");
+    store.RemoveMissingApps();
+    Check(store.Exists(regex.id) && store.Exists(second.id),
+          "очистка отсутствующих приложений удалила regex-группу");
+    store.Replace(RuleScope::AppRegex, regex.appPath, L"", {regex});
+    CheckRuleResult(store, q, regex.id, RuleAction::Allow, RuleScope::AppRegex);
+    Check(store.RemoveByName(RuleScope::AppRegex, regex.appPath, regex.name),
+          "удаление regex-правила по имени не сработало");
+    CheckRuleResult(store, q, post.id, RuleAction::Block, RuleScope::PostApp);
+    store.Clear();
+    Check(!Matches(store, q), "очистка оставила старый regex-индекс");
+
+    // Регистр в синтаксисе значим: \d и \D — разные группы, несмотря на icase.
+    Rule digits = regex;
+    digits.appPath = LR"(C:\\Apps\\\d+\.exe)";
+    digits.action = RuleAction::Allow;
+    Rule letters = regex;
+    letters.appPath = LR"(C:\\Apps\\\D+\.exe)";
+    letters.action = RuleAction::Drop;
+    store.Add(digits);
+    store.Add(letters);
+    q.appPath = L"C:\\Apps\\123.exe";
+    CheckRuleResult(store, q, digits.id, RuleAction::Allow, RuleScope::AppRegex);
+    q.appPath = L"C:\\Apps\\Example.exe";
+    CheckRuleResult(store, q, letters.id, RuleAction::Drop, RuleScope::AppRegex);
+    store.Replace(RuleScope::AppRegex, digits.appPath, L"", {});
+    Check(store.Exists(letters.id) && !store.Exists(digits.id),
+          "удаление regex-группы затронуло другой синтаксис");
+
+    const auto ping = RuleStore::CompileAppRegex(LR"(C:\\Windows\\.*\\PING\.EXE)");
+    Check(ping && std::regex_match(L"C:\\Windows\\System32\\PING.EXE", *ping),
+          "корректное выражение для PING.EXE отклонено или не совпало");
+    for (const wchar_t* pattern : {LR"(C:\\Apps\\\w+\.exe)", LR"(C:\\Apps\\[\w\d.-]+\.exe)",
+                                  LR"(C:\\Apps\\(test)\1\.exe)", LR"(C:\\Apps\\\x50ING\.EXE)",
+                                  LR"(C:\\Apps\\\u0050ING\.EXE)", LR"(C:\\Apps\\P\.exe)",
+                                  LR"(\b\B\cA\d\D\f\n\r\s\S\t\u0050\v\w\W\x50)"})
+        Check(RuleStore::CompileAppRegex(pattern) != nullptr,
+              "поддерживаемая escape-последовательность отклонена строгой проверкой");
+
+    const auto count = store.Count();
+    const auto version = store.version();
+    for (const wchar_t* pattern : {L"", L"[", L"(", L"[z-a]", L"*abc", L"\\",
+                                  LR"(C:\Windows\*\PING.EXE)",
+                                  LR"(C:\\Windows\\.*\PING\.EXE)",
+                                  LR"(C:\Apps\Example.exe)", LR"(.*\q.*)", LR"([\P])"}) {
+        Check(!RuleStore::CompileAppRegex(pattern), "ошибочное выражение принято std::wregex");
+        Rule invalid = regex;
+        invalid.id = 0;
+        invalid.appPath = pattern;
+        Check(store.Add(invalid) == 0 && invalid.id == 0, "создано правило с ошибочным regex");
+        invalid.id = letters.id;
+        Check(!store.Update(invalid), "ошибочный regex заменил действующее правило");
+        store.Replace(RuleScope::AppRegex, pattern, L"", {invalid});
+        Check(store.Count() == count && store.version() == version,
+              "отклонённый regex изменил правила или версию");
+        Check(!RuleStore::MatchesRule(invalid, q), "ошибочный regex совпал в отдельной проверке");
+    }
+}
+
+void TestAppRegexDatabase() {
+    wchar_t directory[MAX_PATH]{}, filename[MAX_PATH]{};
+    Check(GetTempPathW(MAX_PATH, directory) && GetTempFileNameW(directory, L"fxr", 0, filename),
+          "не удалось создать временную базу regex-правил");
+    std::wstring error;
+    uint64_t exactId = 0, regexId = 0;
+    {
+        // Сначала сохраняем обычное правило в прежней схеме без новых полей.
+        RuleStore store;
+        Check(store.AttachDatabase(filename, error), "не удалось открыть базу regex-правил");
+        Rule exact = OutboundRule(Proto::Tcp, CondRemotePort);
+        exact.remotePorts = {{80, 80}};
+        exactId = store.Add(exact);
+    }
+    {
+        RuleStore store;
+        Check(store.AttachDatabase(filename, error) && store.Exists(exactId),
+              "добавление regex потеряло существующие правила старой БД");
+        Rule regex = OutboundRule(Proto::Tcp, CondNone);
+        regex.scope = RuleScope::AppRegex;
+        regex.appPath = LR"(C:\\Apps\\.*\.exe)";
+        regexId = store.Add(regex);
+        Check(regexId && store.dbError().empty(), "regex не сохранился в БД");
+    }
+    {
+        RuleStore store;
+        Check(store.LoadOnce(filename, error), "служба не прочитала regex-правила");
+        Rule loaded;
+        Check(store.Get(regexId, loaded) && loaded.scope == RuleScope::AppRegex &&
+                  loaded.appPath == LR"(C:\\Apps\\.*\.exe)" && store.Exists(exactId),
+              "загрузка БД изменила тип или синтаксис regex");
+        auto q = Query(Proto::Tcp, Dir::Out);
+        CheckRuleResult(store, q, regexId, RuleAction::Block, RuleScope::AppRegex);
+        q.remotePort = 80;
+        CheckRuleResult(store, q, exactId, RuleAction::Block, RuleScope::App);
+    }
+    Check(DeleteFileW(filename) != FALSE, "не удалось удалить базу regex-правил");
+}
+
+struct AppRegexDialogProbe {
+    inline static AppRegexDialogProbe* active = nullptr;
+    HWND dialog = nullptr;
+    const wchar_t* invalidPattern = nullptr;
+    unsigned stage = 0, ticks = 0;
+    bool sawError = false;
+    static BOOL CALLBACK CloseError(HWND window, LPARAM value) {
+        auto& p = *reinterpret_cast<AppRegexDialogProbe*>(value);
+        wchar_t type[32]{};
+        GetClassNameW(window, type, static_cast<int>(std::size(type)));
+        if (wcscmp(type, L"#32770") != 0) return TRUE;
+        p.sawError = true;
+        p.stage = 2;
+        PostMessageW(window, WM_CLOSE, 0, 0);
+        return FALSE;
+    }
+    static void CALLBACK Inspect(HWND, UINT, UINT_PTR, DWORD) {
+        auto& p = *active;
+        if (++p.ticks >= 500) {
+            std::cerr << "regex dialog stage: " << p.stage << '\n';
+            Check(false, "тайм-аут проверки диалога regex");
+        }
+        if (p.stage == 0) {
+            p.dialog = Ui::ModalWindow();
+            if (!p.dialog) return;
+            SetDlgItemTextW(p.dialog, 200, p.invalidPattern);
+            p.stage = 1;
+            PostMessageW(p.dialog, WM_COMMAND, IDOK, 0);
+        } else if (p.stage == 1) {
+            // Перебираем только окна своего потока, не затрагивая окна пользователя.
+            EnumThreadWindows(GetCurrentThreadId(), CloseError, reinterpret_cast<LPARAM>(&p));
+        } else if (p.stage == 2 && IsWindowEnabled(p.dialog)) {
+            Check(IsWindow(p.dialog), "ошибочный regex закрыл диалог ввода");
+            SetDlgItemTextW(p.dialog, 200, LR"(C:\\Apps\\.*\.exe)");
+            p.stage = 3;
+            PostMessageW(p.dialog, WM_COMMAND, IDOK, 0);
+        }
+    }
+};
+
+void TestAppRegexResources() {
+    size_t count = 0;
+    const auto* languages = UiLangs(count);
+    for (size_t i = 0; i < count; ++i) {
+        for (UINT id : {IDS_APP_REGEX_ADD, IDS_APP_REGEX_TITLE, IDS_APP_REGEX_NOTE,
+                        IDS_APP_REGEX_ERROR, IDS_APP_REGEX_NAME_FMT}) {
+            const HRSRC resource = FindResourceExW(nullptr, RT_STRING, MAKEINTRESOURCEW(id / 16 + 1),
+                                                   languages[i].winLangId);
+            Check(resource != nullptr, "нет блока ресурсов regex для одного из языков");
+            const auto* text = static_cast<const WORD*>(LockResource(LoadResource(nullptr, resource)));
+            Check(text != nullptr, "не удалось прочитать ресурсы regex");
+            for (UINT slot = 0; slot < id % 16; ++slot) text += *text + 1;
+            Check(*text != 0, "нет перевода regex для одного из языков");
+            if (id == IDS_APP_REGEX_ERROR) {
+                const std::wstring_view value(reinterpret_cast<const wchar_t*>(text + 1), *text);
+                Check(value.find(LR"(C:\\Windows\\.*\\PING\.EXE)") != std::wstring_view::npos,
+                      "пример в ошибке regex потерял экранирование пути");
+            }
+        }
+    }
+}
+
+void TestAppRegexDialog() {
+    for (const wchar_t* invalid : {L"[", LR"(C:\Windows\*\PING.EXE)"}) {
+        AppRegexDialogProbe probe;
+        probe.invalidPattern = invalid;
+        AppRegexDialogProbe::active = &probe;
+        const UINT_PTR timer = SetTimer(nullptr, 0, 20, AppRegexDialogProbe::Inspect);
+        Check(timer != 0, "не удалось создать проверку диалога regex");
+        std::wstring pattern;
+        const bool saved = RuleDialogs::ChooseAppRegex(nullptr, GetModuleHandleW(nullptr), pattern);
+        KillTimer(nullptr, timer);
+        AppRegexDialogProbe::active = nullptr;
+        Check(saved && probe.sawError && probe.stage == 3 && pattern == LR"(C:\\Apps\\.*\.exe)",
+              "диалог не показал ошибку regex или не принял исправление");
+    }
+}
+
 } // анонимное пространство имён
 
 #include "firewallxndisfilter_rule_tests.h"
@@ -2747,6 +2994,19 @@ int main(int argc, char** argv) {
         std::cout << "Rule database storage tests passed\n";
         return 0;
     }
+    if (argc == 2 && std::strcmp(argv[1], "--app-regex-only") == 0) {
+        TestAppRegexRules();
+        TestAppRegexResources();
+        TestAppRegexDatabase();
+        TestRuleInheritance();
+        TestAppRegexDialog();
+        std::cout << "Application regex tests passed\n";
+        return 0;
+    }
+    TestAppRegexRules();
+    TestAppRegexResources();
+    TestAppRegexDatabase();
+    TestAppRegexDialog();
     SocksProxyTests::Run();
     ServiceShutdownTests::Run();
     if (argc == 2 && std::strcmp(argv[1], "--socks-only") == 0) {

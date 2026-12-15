@@ -2458,7 +2458,7 @@ void App::AddRuleFirst(Rule r) {
     else if (scope == RuleScope::Interface)
         list = rules_.InterfaceRules(path);
     else
-        list = rules_.ForApp(path);
+        list = rules_.ForApp(path, scope == RuleScope::AppRegex);
     list.insert(list.begin(), std::move(r));
 
     rules_.Replace(scope, path, name, std::move(list));
@@ -2920,7 +2920,7 @@ void App::OpenAppRules(bool selectMatchedRule) {
     if (AppRulesEditor::Run(hwnd_, inst_, rules_, *path,
                             hasMatchedRule ? matched.appName : sel.appName,
                             global, postapp, interfaceGroup, sel.group.pid(),
-                            hasMatchedRule ? matched.id : 0)) {
+                            hasMatchedRule ? matched.id : 0, hasMatchedRule && matched.isAppRegex())) {
         RulesChanged();
         Tick();
     }
