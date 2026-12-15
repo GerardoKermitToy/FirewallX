@@ -1002,8 +1002,9 @@ DWORD EncodeDocument(const Ini& ini, TemplateEncoding encoding, std::string& byt
 
 TemplateFields ApplicationDiscovery(const std::wstring& path) {
     if (path.size() <= 3 || path[1] != L':' || path[2] != L'\\') return {};
-    const auto drive = FoldCaseCopy(path.substr(0, 2));
+    auto drive = FoldCaseCopy(path.substr(0, 2));
     if (drive[0] < L'A' || drive[0] > L'Z') return {};
+    if (EqualNoCase(drive, std::wstring_view(SystemDirectory()).substr(0, 2))) drive = L"system";
     const struct { const KNOWNFOLDERID* id; const wchar_t* key; bool mirror = false; } roots[] = {
         {&FOLDERID_ProgramFiles, L"programfiles", true}, {&FOLDERID_ProgramFilesX86, L"programfiles", true},
         {&FOLDERID_ProgramFilesCommon, L"commonprogramfiles", true},

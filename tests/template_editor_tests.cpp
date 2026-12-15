@@ -122,11 +122,14 @@ void ApplicationDiscoveryPaths() {
             "cannot create discovery path fixture");
         return document;
     };
+    const auto windows = KnownFolder(FOLDERID_Windows);
+    const auto systemDrive = FoldCaseCopy(windows.substr(0, 2));
     const auto check = [&](const std::wstring& path, const wchar_t* key, const std::wstring& relative) {
         const auto document = from(path);
         const size_t offset = path.starts_with(L"\\\\?\\") ? 4 : 0;
         const auto drive = FoldCaseCopy(path.substr(offset, 2));
-        RequireTemplate(document.discovery == RulePresets::TemplateFields{{L"drives", drive}, {key, relative}} &&
+        const auto selectedDrive = drive == systemDrive ? L"system" : drive;
+        RequireTemplate(document.discovery == RulePresets::TemplateFields{{L"drives", selectedDrive}, {key, relative}} &&
             document.settings.at(L"executables") == L"sample.exe",
             "template discovery did not select the most specific folder and relative path");
     };
@@ -160,10 +163,10 @@ void ApplicationDiscoveryPaths() {
     }
     check(alternate + L"/Template path test/cache/../sample.exe", L"localappdata", relative);
     check(L"\\\\?\\" + local + L"\\" + relative, L"localappdata", relative);
-    const auto windows = KnownFolder(FOLDERID_Windows);
     const auto outside = windows + L"-Other\\" + relative;
     check(outside, L"driveroot", outside.substr(3));
-    check(L"Z:\\Portable\\sample.exe", L"driveroot", L"Portable\\sample.exe");
+    const std::wstring otherDrive = systemDrive == L"Z:" ? L"Y:" : L"Z:";
+    check(otherDrive + L"\\Portable\\sample.exe", L"driveroot", L"Portable\\sample.exe");
     RequireTemplate(from(L"\\\\server\\share\\sample.exe").discovery.empty(),
         "network application invented a local discovery path");
     Directory dir;
@@ -710,6 +713,7 @@ void Windows() {
         SetUiLang(language);
         Rule linkRule = rule;
         linkRule.appPath = KnownFolder(FOLDERID_ProgramFilesCommon) + L"\\Template path test\\example.exe";
+        const bool onSystemDrive = EqualNoCase(linkRule.appPath.substr(0, 2), KnownFolder(FOLDERID_Windows).substr(0, 2));
         RuleStore store;
         store.Add(linkRule);
         bool opened = false, discoveryChecked = false;
@@ -721,8 +725,8 @@ void Windows() {
                 ListView_GetItemText(GetDlgItem(window, 620), 0, 1, program, MAX_PATH);
                 GetDlgItemTextW(window, 624, drive, static_cast<int>(std::size(drive)));
                 RequireTemplate(wcscmp(common, L"Template path test\\example.exe") == 0 && !*program &&
-                    drive == FoldCaseCopy(linkRule.appPath.substr(0, 2)) &&
-                    SendDlgItemMessageW(window, 622, BM_GETCHECK, 0, 0) == BST_UNCHECKED &&
+                    drive == (onSystemDrive ? std::wstring() : FoldCaseCopy(linkRule.appPath.substr(0, 2))) &&
+                    SendDlgItemMessageW(window, 622, BM_GETCHECK, 0, 0) == (onSystemDrive ? BST_CHECKED : BST_UNCHECKED) &&
                     SendDlgItemMessageW(window, 623, BM_GETCHECK, 0, 0) == BST_UNCHECKED,
                     "create-template link did not prefill the exact discovery folder, path and drive");
                 discoveryChecked = true;
