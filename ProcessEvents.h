@@ -203,6 +203,16 @@ public:
         return true;
     }
 
+    // Берём исходного родителя по связи экземпляров, а не по сырому parent_pid:
+    // после переиспользования его PID имя должно остаться прежним.
+    bool findParent(uint64_t pid, ProcessInfo& result) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto found = entries_.find(pid);
+        if (found == entries_.end() || !found->second.parent) return false;
+        result = found->second.parent->info;
+        return true;
+    }
+
     ProcessLineageRef retain(uint64_t pid) const {
         std::lock_guard<std::mutex> lock(mutex_);
         const auto found = entries_.find(pid);

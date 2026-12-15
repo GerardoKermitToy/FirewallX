@@ -174,6 +174,73 @@ struct StorageTestAccess {
                   "interface display resolved or cached a fictitious process");
     }
 
+    static void TestParentTooltip() {
+        auto& table = pmkext::ProcessTable::Instance();
+        table.clear();
+        const DWORD pid = GetCurrentProcessId();
+        constexpr DWORD child = MAXDWORD;
+        const pmkext::ProcessCreated events[]{{child, pid}, {pid, pid}};
+        table.applyCreated(events, static_cast<uint32_t>(std::size(events)));
+        pmkext::ProcessInfo parent;
+        CheckTray(table.find(pid, parent) && parent.path && !parent.path->empty(),
+                  "could not resolve the test parent's path");
+        const std::wstring name = parent.path->substr(parent.path->find_last_of(L"\\/") + 1);
+        const std::wstring suffix = name + L" (" + std::to_wstring(pid) + L")";
+        TreeList tree;
+        tree.rows_.resize(2);
+        auto& process = tree.rows_[0];
+        process.isGroup = true;
+        process.key.group = TrafficGroupKey::Host(child);
+        process.col[ColProcess] = L"CHILD.EXE";
+        process.path = LR"(C:\apps\child.exe)";
+        process.col[ColReason] = L"reason";
+        auto& connection = tree.rows_[1];
+        connection.key.group = process.key.group;
+        connection.groupRow = 0;
+        connection.col[ColProcess] = L"Test service";
+        connection.tlsDomainLabel = std::make_shared<const std::wstring>(L"[example.test]");
+        const std::wstring common = L"\n" + process.path + L"\nPID: " + std::to_wstring(child);
+        CheckTray(tree.BuildTip(0) == L"CHILD.EXE" + common + L"\nParent: " + suffix + L"\nreason" &&
+                  tree.BuildTip(1) == L"Test service [example.test]" + common + L"\nParent: " + suffix,
+                  "process or connection tooltip lost the name (PID) parent format");
+        size_t languageCount = 0;
+        const UiLangInfo* languages = UiLangs(languageCount);
+        for (size_t i = 0; i < languageCount; ++i) {
+            SetUiLang(languages[i].lang);
+            const std::wstring line = LoadStringResFmt(IDS_TIP_PARENT_FMT, name.c_str(), uint64_t{pid});
+            CheckTray(line.ends_with(suffix) && tree.BuildTip(1).ends_with(L"\n" + line) &&
+                      !LoadStringResFmt(IDS_TIP_PARENT_PID_FMT, uint64_t{pid}).empty(),
+                      "localized parent tooltip lost its name or PID");
+        }
+        SetUiLang(UiLang::Russian);
+        CheckTray(tree.BuildTip(1).ends_with(L"\nРодитель: " + suffix),
+                  "Russian parent tooltip translation is incorrect");
+        SetUiLang(UiLang::English);
+        const pmkext::ProcessTerminated exited{pid};
+        table.applyTerminated(&exited, 1);
+        CheckTray(tree.BuildTip(1).ends_with(L"\nParent: " + suffix),
+                  "tooltip lost the name of a terminated parent");
+        process.key.ownerAmbiguous = connection.key.ownerAmbiguous = true;
+        CheckTray(tree.BuildTip(0).find(L"Parent:") == std::wstring::npos &&
+                  tree.BuildTip(1).find(L"Parent:") == std::wstring::npos,
+                  "ambiguous owner displayed a parent process");
+        process.key.ownerAmbiguous = connection.key.ownerAmbiguous = false;
+        table.clear();
+        const pmkext::ProcessCreated missing{child, 1234};
+        table.applyCreated(&missing, 1);
+        CheckTray(tree.BuildTip(1).ends_with(L"\nParent: unknown (1234)"),
+                  "unknown parent name lost its known PID");
+        table.clear();
+        CheckTray(tree.BuildTip(1).find(L"Parent:") == std::wstring::npos,
+                  "missing process displayed a fabricated parent");
+        const pmkext::ProcessCreated noParent{child, 0};
+        table.applyCreated(&noParent, 1);
+        CheckTray(tree.BuildTip(1).find(L"Parent:") == std::wstring::npos,
+                  "PID zero was displayed as a parent process");
+        table.clear();
+        std::cout << "parent tooltip: process, connection, format, translations, exit and missing paths passed\n";
+    }
+
     static POINT ProcessExpanderPoint(const TreeList& tree, int index) {
         RECT cell{};
         CheckTray(ListView_GetSubItemRect(tree.hwnd_, index, 0, LVIR_BOUNDS, &cell),
@@ -1907,6 +1974,7 @@ int wmain(int argc, wchar_t** argv) {
         AppStorageTestAccess::TestRuleTemplates();
         AppStorageTestAccess::Test();
         StorageTestAccess::TestTrafficGroupRows();
+        StorageTestAccess::TestParentTooltip();
     StorageTestAccess::TestDebugCounters();
         TestDebugWindow();
         TestSettingsNdis();

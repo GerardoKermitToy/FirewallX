@@ -155,6 +155,47 @@ void TestMissingParentsAndFailedPaths() {
           "clear invalidated returned data or retained the table");
 }
 
+void TestParentLookup() {
+    queries = 0;
+    pmkext::ProcessTable table(Resolve);
+    pmkext::ProcessInfo parent;
+    Check(!table.findParent(30, parent) && table.size() == 0 && queries == 0,
+          "unknown parent lookup allocated or queried a process");
+    Create(table, 30, 20);
+    Check(table.findParent(30, parent) && parent.pid == 20 &&
+          !parent.observed && !parent.path && queries == 1,
+          "parent placeholder lost its PID or queried its path");
+    Create(table, 20, 10);
+    const auto original = Get(table, 20);
+    Check(table.findParent(30, parent) && parent.pid == 20 && parent.observed &&
+          !parent.terminated && parent.path == original.path && queries == 2,
+          "parent lookup lost the observed parent's path");
+    Exit(table, 20);
+    Check(table.findParent(30, parent) && parent.terminated && parent.path == original.path,
+          "terminated parent lost its retained path");
+    Create(table, 20, 99);
+    Check(table.findParent(30, parent) && parent.terminated && parent.parent_pid == 10 &&
+          parent.path == original.path,
+          "parent lookup returned the new owner of a reused PID");
+    Create(table, 40, 20);
+    Check(table.findParent(40, parent) && !parent.terminated && parent.parent_pid == 99,
+          "new child did not resolve its own parent instance");
+    Create(table, 50, 50);
+    Check(!table.findParent(50, parent), "self-parent was exposed as a real parent");
+    Create(table, 60, 0);
+    Check(table.findParent(60, parent) && parent.pid == 0,
+          "parent lookup confused PID zero with another process");
+    constexpr uint64_t large = 0x12345678abcdef00ULL;
+    Create(table, 70, large);
+    Check(table.findParent(70, parent) && parent.pid == large,
+          "parent lookup truncated a 64-bit PID");
+    const size_t before = queries;
+    for (int i = 0; i < 100; ++i) (void)table.findParent(30, parent);
+    Check(queries == before, "parent lookup queried process paths again");
+    table.clear();
+    Check(!table.findParent(30, parent), "parent lookup retained a cleared session");
+}
+
 void TestParentSnapshot() {
     pmkext::ProcessTable table(Resolve);
     queries = 0;
@@ -442,6 +483,7 @@ int main() {
         TestProcessInheritanceSharedRetainedCache();
         TestTreeAndPaths();
         TestMissingParentsAndFailedPaths();
+        TestParentLookup();
         TestParentSnapshot();
         TestDeepChain();
         TestConcurrentReaders();

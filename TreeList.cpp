@@ -1,6 +1,7 @@
 #include "TreeList.h"
 #include "Settings.h"
 #include "StringRes.h"
+#include "ProcessEvents.h"
 #include "UiKit.h"
 #include <windowsx.h>
 #include <vssym32.h>
@@ -1769,7 +1770,23 @@ std::wstring TreeList::BuildTip(int rowIndex, int subItem) const {
     } else if (row.key.group.pid() > 4) {
         s += LoadStringRes(IDS_TIP_PATH_UNAVAILABLE);
     }
-    if (row.key.group.pid()) s += L"\nPID: " + std::to_wstring(row.key.group.pid());
+    const DWORD pid = row.key.group.pid();
+    if (pid) {
+        s += L"\nPID: " + std::to_wstring(pid);
+        pmkext::ProcessInfo parent;
+        if (!row.key.ownerAmbiguous &&
+            pmkext::ProcessTable::Instance().findParent(pid, parent) && parent.pid) {
+            s += L"\n";
+            if (parent.path && !parent.path->empty()) {
+                const size_t base = parent.path->find_last_of(L"\\/");
+                const wchar_t* name = parent.path->c_str() +
+                    (base == std::wstring::npos ? 0 : base + 1);
+                s += LoadStringResFmt(IDS_TIP_PARENT_FMT, name, parent.pid);
+            } else {
+                s += LoadStringResFmt(IDS_TIP_PARENT_PID_FMT, parent.pid);
+            }
+        }
+    }
     if (row.isGroup && !row.col[ColReason].empty()) {
         s += L"\n";
         s += row.col[ColReason];
