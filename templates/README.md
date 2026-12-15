@@ -50,10 +50,14 @@ full path, inheritance, preferred-interface settings and SOCKS proxy settings ar
 not individual rule properties and are not copied. An interface condition inside
 a rule is preserved.
 
-EXE names are taken from the application. Discovery is prefilled with a relative
-path under a Windows known folder or the drive root, with the source drive letter
-explicitly selected. These settings can be edited. Signature verification is on by
-default; **Advanced → Allow automatic creation without an EXE signature** disables
+EXE names are taken from the application. Discovery uses the most specific matching
+Windows known folder, including `CommonProgramFiles`, `Windows`, and `Public`, and
+respects the actual locations of redirected user folders. `ProgramFiles`,
+`CommonProgramFiles`, and `ProgramData` are also recognized on another drive.
+Otherwise, the exact path relative to the drive root is used. Short 8.3 names are
+expanded, separators and `.`/`..` components are normalized, and the source drive
+letter is explicitly selected. These settings can be edited. Signature verification
+is on by default; **Advanced → Allow automatic creation without an EXE signature** disables
 that requirement for this template in generation and automatic connection rules.
 The editor neither starts generation nor applies the template to existing rules.
 User-entered names in a new template are saved in the current language; additional

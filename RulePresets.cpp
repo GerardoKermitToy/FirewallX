@@ -4,6 +4,7 @@
 #include "RuleDialogs.h"
 #include "StringRes.h"
 #include "SystemInfo.h"
+#include "pipe_support.h"
 
 #include <algorithm>
 #include <atomic>
@@ -960,6 +961,47 @@ DWORD EncodeDocument(const Ini& ini, TemplateEncoding encoding, std::string& byt
     return bytes.size() > 16 * 1024 * 1024 ? ERROR_FILE_TOO_LARGE : ERROR_SUCCESS;
 }
 
+TemplateFields ApplicationDiscovery(const std::wstring& path) {
+    if (path.size() <= 3 || path[1] != L':' || path[2] != L'\\') return {};
+    const auto drive = FoldCaseCopy(path.substr(0, 2));
+    if (drive[0] < L'A' || drive[0] > L'Z') return {};
+    const struct { const KNOWNFOLDERID* id; const wchar_t* key; bool mirror = false; } roots[] = {
+        {&FOLDERID_ProgramFiles, L"programfiles", true}, {&FOLDERID_ProgramFilesX86, L"programfiles", true},
+        {&FOLDERID_ProgramFilesCommon, L"commonprogramfiles", true},
+        {&FOLDERID_ProgramFilesCommonX86, L"commonprogramfiles", true},
+        {&FOLDERID_LocalAppData, L"localappdata"}, {&FOLDERID_RoamingAppData, L"roamingappdata"},
+        {&FOLDERID_ProgramData, L"programdata", true}, {&FOLDERID_Windows, L"windows"},
+        {&FOLDERID_Profile, L"userprofile"}, {&FOLDERID_Public, L"public"},
+        {&FOLDERID_Desktop, L"desktop"}, {&FOLDERID_Documents, L"documents"},
+        {&FOLDERID_Downloads, L"downloads"}
+    };
+    const wchar_t* key = L"driveroot";
+    size_t length = 3;
+    bool exact = false;
+    for (const auto& root : roots) {
+        PWSTR folder = nullptr;
+        if (FAILED(SHGetKnownFolderPath(*root.id, KF_FLAG_DONT_VERIFY, nullptr, &folder))) continue;
+        std::wstring prefix(folder);
+        CoTaskMemFree(folder);
+        std::replace(prefix.begin(), prefix.end(), L'/', L'\\');
+        if (prefix.size() < 3 || prefix[1] != L':' || prefix[2] != L'\\') continue;
+        if (!prefix.ends_with(L'\\')) prefix += L'\\';
+        if (path.size() <= prefix.size()) continue;
+        const auto start = std::wstring_view(path).substr(0, prefix.size());
+        const bool same = EqualNoCase(start, prefix);
+        // На другой диск переносим только установочные корни, как и генератор.
+        if (!same && root.mirror) prefix[0] = path[0];
+        if (!EqualNoCase(start, prefix)) continue;
+        // Настоящий корень важнее перенесённого; среди равных выбираем самый вложенный.
+        if ((same && !exact) || (same == exact && prefix.size() > length)) {
+            key = root.key;
+            length = prefix.size();
+            exact = same;
+        }
+    }
+    return {{L"drives", drive}, {key, path.substr(length)}};
+}
+
 } // анонимное пространство имён
 
 DWORD SaveTemplate(const std::wstring& path, TemplateDocument& document, std::wstring* errorFile) {
@@ -1029,9 +1071,21 @@ DWORD TemplateFromRules(const std::wstring& appPath, const std::wstring& title,
                        std::span<const Rule> rules, TemplateDocument& document) {
     if (appPath.empty() || title.empty() || rules.empty() || rules.size() > 4096 ||
         !IniValue(title)) return ERROR_INVALID_PARAMETER;
+    std::wstring path;
+    if (!pipe_support::NormalizePath(appPath, path)) return ERROR_INVALID_PARAMETER;
+    const DWORD longSize = path.size() > 3 && path[1] == L':' && path[2] == L'\\'
+        ? GetLongPathNameW(path.c_str(), nullptr, 0) : 0;
+    if (longSize && longSize <= 32768) {
+        std::wstring longPath(longSize, L'\0');
+        const DWORD length = GetLongPathNameW(path.c_str(), longPath.data(), longSize);
+        if (length && length < longSize) {
+            longPath.resize(length);
+            path = std::move(longPath);
+        }
+    }
     TemplateDocument result;
     result.settings = {{L"id", L"application"}, {L"host", L"app"},
-        {L"executables", std::wstring(FileName(appPath))}, {L"nameformat", L"rule_name"},
+        {L"executables", std::wstring(FileName(path))}, {L"nameformat", L"rule_name"},
         {L"generate", L"1"}, {L"rules", std::to_wstring(rules.size())}};
     auto& strings = result.translations[TemplateLanguage()];
     strings[L"application"] = title;
@@ -1049,29 +1103,7 @@ DWORD TemplateFromRules(const std::wstring& appPath, const std::wstring& title,
         if (!rule.autoName) strings[item.nameKey] = rule.name;
         result.rules.push_back(std::move(item));
     }
-    // Для генератора запоминаем относительный путь и явно нужный диск, не полный путь приложения.
-    const struct { const KNOWNFOLDERID* id; const wchar_t* key; } roots[] = {
-        {&FOLDERID_ProgramFiles, L"programfiles"}, {&FOLDERID_ProgramFilesX86, L"programfiles"},
-        {&FOLDERID_ProgramFilesCommon, L"commonprogramfiles"}, {&FOLDERID_ProgramFilesCommonX86, L"commonprogramfiles"},
-        {&FOLDERID_LocalAppData, L"localappdata"}, {&FOLDERID_RoamingAppData, L"roamingappdata"},
-        {&FOLDERID_ProgramData, L"programdata"}, {&FOLDERID_Downloads, L"downloads"},
-        {&FOLDERID_Desktop, L"desktop"}, {&FOLDERID_Documents, L"documents"}, {&FOLDERID_Profile, L"userprofile"}
-    };
-    for (const auto& root : roots) {
-        PWSTR folder = nullptr;
-        if (FAILED(SHGetKnownFolderPath(*root.id, KF_FLAG_DONT_VERIFY, nullptr, &folder))) continue;
-        std::wstring prefix(folder);
-        CoTaskMemFree(folder);
-        if (!prefix.ends_with(L'\\')) prefix += L'\\';
-        if (appPath.size() > prefix.size() && EqualNoCase(std::wstring_view(appPath).substr(0, prefix.size()), prefix)) {
-            result.discovery[root.key] = appPath.substr(prefix.size());
-            break;
-        }
-    }
-    if (appPath.size() > 3 && appPath[1] == L':' && appPath[2] == L'\\') {
-        result.discovery[L"drives"] = appPath.substr(0, 2);
-        if (result.discovery.size() == 1) result.discovery[L"driveroot"] = appPath.substr(3);
-    }
+    result.discovery = ApplicationDiscovery(path);
     document = std::move(result);
     return ERROR_SUCCESS;
 }

@@ -8,6 +8,7 @@
 #include "../RuleDialogs.h"
 #include <functional>
 #include <commctrl.h>
+#include <shlobj.h>
 #include "preset_catalog_probe.h"
 #include <algorithm>
 #include <cstdlib>
@@ -104,6 +105,89 @@ void ShippedRoundTrips() {
     FindClose(find);
     RequireTemplate(count > 20, "too few templates exercised by editor");
     std::cout << "Template editor round-tripped " << count << " shipped templates\n";
+}
+
+std::wstring KnownFolder(REFKNOWNFOLDERID id) {
+    PWSTR value = nullptr;
+    RequireTemplate(SUCCEEDED(SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY, nullptr, &value)),
+        "cannot resolve a discovery test folder");
+    std::wstring path(value);
+    CoTaskMemFree(value);
+    while (path.size() > 3 && path.back() == L'\\') path.pop_back();
+    return path;
+}
+
+void ApplicationDiscoveryPaths() {
+    Rule rule;
+    rule.appName = L"Discovery test"; rule.autoName = true;
+    const auto from = [&](const std::wstring& path) {
+        rule.appPath = path;
+        RulePresets::TemplateDocument document;
+        RequireTemplate(RulePresets::TemplateFromRules(path, rule.appName, std::span(&rule, 1), document) == ERROR_SUCCESS,
+            "cannot create discovery path fixture");
+        return document;
+    };
+    const auto check = [&](const std::wstring& path, const wchar_t* key, const std::wstring& relative) {
+        const auto document = from(path);
+        const size_t offset = path.starts_with(L"\\\\?\\") ? 4 : 0;
+        const auto drive = FoldCaseCopy(path.substr(offset, 2));
+        RequireTemplate(document.discovery == RulePresets::TemplateFields{{L"drives", drive}, {key, relative}} &&
+            document.settings.at(L"executables") == L"sample.exe",
+            "template discovery did not select the most specific folder and relative path");
+    };
+    const struct { const KNOWNFOLDERID* id; const wchar_t* key; bool mirror = false; } roots[] = {
+        {&FOLDERID_ProgramFiles, L"programfiles", true}, {&FOLDERID_ProgramFilesX86, L"programfiles", true},
+        {&FOLDERID_ProgramFilesCommon, L"commonprogramfiles", true},
+        {&FOLDERID_ProgramFilesCommonX86, L"commonprogramfiles", true},
+        {&FOLDERID_LocalAppData, L"localappdata"}, {&FOLDERID_RoamingAppData, L"roamingappdata"},
+        {&FOLDERID_ProgramData, L"programdata", true}, {&FOLDERID_Windows, L"windows"},
+        {&FOLDERID_Profile, L"userprofile"}, {&FOLDERID_Public, L"public"},
+        {&FOLDERID_Desktop, L"desktop"}, {&FOLDERID_Documents, L"documents"},
+        {&FOLDERID_Downloads, L"downloads"}
+    };
+    const std::wstring relative = L"Template path test\\sample.exe";
+    for (const auto& root : roots) {
+        const auto folder = KnownFolder(*root.id);
+        if (folder.size() < 3 || folder[1] != L':') continue;
+        const auto path = folder + L"\\" + relative;
+        check(path, root.key, relative);
+        if (root.mirror) {
+            auto moved = path;
+            moved[0] = (moved[0] == L'C' || moved[0] == L'c') ? L'D' : L'C';
+            check(moved, root.key, relative);
+        }
+    }
+    const auto local = KnownFolder(FOLDERID_LocalAppData);
+    auto alternate = local;
+    for (wchar_t& c : alternate) {
+        if (c >= L'A' && c <= L'Z') c += L'a' - L'A';
+        else if (c == L'\\') c = L'/';
+    }
+    check(alternate + L"/Template path test/cache/../sample.exe", L"localappdata", relative);
+    check(L"\\\\?\\" + local + L"\\" + relative, L"localappdata", relative);
+    const auto windows = KnownFolder(FOLDERID_Windows);
+    const auto outside = windows + L"-Other\\" + relative;
+    check(outside, L"driveroot", outside.substr(3));
+    check(L"Z:\\Portable\\sample.exe", L"driveroot", L"Portable\\sample.exe");
+    RequireTemplate(from(L"\\\\server\\share\\sample.exe").discovery.empty(),
+        "network application invented a local discovery path");
+    Directory dir;
+    const auto longFolder = dir.File(L"Long template discovery folder");
+    RequireTemplate(CreateDirectoryW(longFolder.c_str(), nullptr) != FALSE, "cannot create long discovery path");
+    const auto longPath = longFolder + L"\\long executable name.exe";
+    Write(longPath, "fixture");
+    const DWORD length = GetShortPathNameW(longPath.c_str(), nullptr, 0);
+    RequireTemplate(length != 0, "cannot resolve short discovery path");
+    std::wstring shortPath(length, L'\0');
+    const DWORD written = GetShortPathNameW(longPath.c_str(), shortPath.data(), length);
+    RequireTemplate(written && written < length, "cannot read short discovery path");
+    shortPath.resize(written);
+    const auto expected = from(longPath), shortened = from(shortPath);
+    RequireTemplate(shortened.discovery == expected.discovery &&
+        shortened.settings.at(L"executables") == expected.settings.at(L"executables"),
+        "short application path was not expanded before inferring discovery");
+    RequireTemplate(DeleteFileW(longPath.c_str()) && RemoveDirectoryW(longFolder.c_str()),
+        "cannot remove long discovery path fixture");
 }
 
 void FromApplicationRules() {
@@ -453,14 +537,30 @@ void Windows() {
     }
     for (UiLang language : {UiLang::Russian, UiLang::English}) {
         SetUiLang(language);
+        Rule linkRule = rule;
+        linkRule.appPath = KnownFolder(FOLDERID_ProgramFilesCommon) + L"\\Template path test\\example.exe";
         RuleStore store;
-        store.Add(rule);
-        bool opened = false;
+        store.Add(linkRule);
+        bool opened = false, discoveryChecked = false;
         WindowScript script([&](HWND window) {
             Layout(window);
-            if (GetDlgItem(window, 680)) {
-                opened = true;
+            if (GetDlgItem(window, 620)) {
+                wchar_t common[MAX_PATH]{}, program[MAX_PATH]{}, drive[8]{};
+                ListView_GetItemText(GetDlgItem(window, 620), 1, 1, common, MAX_PATH);
+                ListView_GetItemText(GetDlgItem(window, 620), 0, 1, program, MAX_PATH);
+                GetDlgItemTextW(window, 624, drive, static_cast<int>(std::size(drive)));
+                RequireTemplate(wcscmp(common, L"Template path test\\example.exe") == 0 && !*program &&
+                    drive == FoldCaseCopy(linkRule.appPath.substr(0, 2)) &&
+                    SendDlgItemMessageW(window, 622, BM_GETCHECK, 0, 0) == BST_UNCHECKED &&
+                    SendDlgItemMessageW(window, 623, BM_GETCHECK, 0, 0) == BST_UNCHECKED,
+                    "create-template link did not prefill the exact discovery folder, path and drive");
+                discoveryChecked = true;
                 Command(window, IDCANCEL);
+                return;
+            }
+            if (GetDlgItem(window, 680)) {
+                if (!opened) { opened = true; Command(window, 685); }
+                else Command(window, IDCANCEL);
                 return;
             }
             if (opened) {
@@ -499,10 +599,10 @@ void Windows() {
             notification.hdr = {link, static_cast<UINT_PTR>(GetDlgCtrlID(link)),
                 language == UiLang::Russian ? NM_CLICK : NM_RETURN};
             SendMessageW(window, WM_NOTIFY, notification.hdr.idFrom, reinterpret_cast<LPARAM>(&notification));
-            RequireTemplate(opened, "create-template link did not open the template editor");
+            RequireTemplate(opened && discoveryChecked, "create-template link did not open the template and discovery editors");
             Command(window, IDCANCEL);
         });
-        RequireTemplate(!AppRulesEditor::Run(nullptr, GetModuleHandleW(nullptr), store, rule.appPath, rule.appName),
+        RequireTemplate(!AppRulesEditor::Run(nullptr, GetModuleHandleW(nullptr), store, linkRule.appPath, linkRule.appName),
             "cancelled application editor saved changes");
         RequireTemplate(script.calls >= 2, "application rule editor link probe was incomplete");
     }
@@ -524,6 +624,7 @@ void TestTemplateEditor() {
     const UiLang previous = CurrentUiLang();
     SetUiLang(UiLang::English);
     ShippedRoundTrips();
+    ApplicationDiscoveryPaths();
     FromApplicationRules();
     SignaturePolicy();
     Resources();
