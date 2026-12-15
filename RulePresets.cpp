@@ -1349,14 +1349,6 @@ bool MayUseService(std::wstring_view executable, std::wstring_view service) {
         });
 }
 
-bool RequiresServiceDll(std::wstring_view executable, std::wstring_view service) {
-    const auto data = catalog.load();
-    return std::any_of(data->presets.begin(), data->presets.end(), [&](const Data::Preset& preset) {
-        return preset.generate && preset.requireServiceDll && Listed(preset.executables, executable) &&
-            !ListedService(preset.services, service).empty();
-    });
-}
-
 bool RequiresSignature(std::wstring_view executable) {
     const auto data = catalog.load();
     return std::any_of(data->presets.begin(), data->presets.end(), [&](const Data::Preset& preset) {
@@ -1371,7 +1363,7 @@ bool CanGenerateWithoutSignature(std::wstring_view executable) {
     });
 }
 
-std::vector<Rule> Generate(const std::wstring& path, const std::vector<ServiceEntry>& services,
+std::vector<Rule> Generate(const std::wstring& path, const std::vector<VerifiedService>& services,
                            bool signatureTrusted) {
     const auto data = catalog.load();
     std::vector<Rule> result;
@@ -1394,7 +1386,9 @@ std::vector<Rule> Generate(const std::wstring& path, const std::vector<ServiceEn
         std::vector<ServiceItem> matched;
         if (preset.host == Data::Host::Service || preset.host == Data::Host::AppService ||
             preset.host == Data::Host::SystemServiceGroup) {
-            for (const ServiceEntry& service : services) {
+            for (const VerifiedService& verified : services) {
+                if (preset.requireServiceDll && !verified.dllTrusted) continue;
+                const ServiceEntry& service = verified.entry;
                 const std::wstring_view pattern = ListedService(preset.services, service.name);
                 if (pattern.empty()) continue;
                 ServiceItem condition{service.name, service.display};

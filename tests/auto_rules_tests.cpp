@@ -753,6 +753,54 @@ struct AppStorageTestAccess {
                   f.app.rules_.Count() == 0 && verdicts.empty(), "fallback lost or answered a request");
     }
 
+    static void SignatureFailureManualIsolation(const std::wstring& signedPath,
+                                                 const std::wstring& otherSignedPath) {
+        Fixture f;
+        CheckAuto(Settings::SetBool(Settings::Key::kAutoCreatePresetRules, true), "setting write failed");
+        // Временный отказ чтения без изменения содержимого подписанного файла.
+        const HANDLE file = CreateFileW(signedPath.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+                                        FILE_ATTRIBUTE_NORMAL, nullptr);
+        CheckAuto(file != INVALID_HANDLE_VALUE, "cannot block signature verification access");
+        const auto first = IngestTestAccess::Park(Ingest::Instance(), signedPath, 97, 40097);
+        f.app.DrainIngest();
+        CheckAuto(static_cast<bool>(f.app.autoRules_.autoSignature_), "signature check did not start");
+        Complete(f.app);
+        CheckAuto(Ingest::Instance().IsPending(first) && f.app.queue_.contains(first) &&
+                  f.app.rules_.Count() == 0 && verdicts.empty(),
+                  "failed signature verification did not leave the request for manual handling");
+        CloseHandle(file);
+
+        Ingest::Instance().Republish();
+        f.app.DrainIngest();
+        CheckAuto(!f.app.autoRules_.autoSignature_ && f.app.autoRules_.empty() &&
+                  f.app.queue_.size() == 1 && f.app.queue_.contains(first),
+                  "republishing restarted signature verification of a manual request");
+        const auto second = IngestTestAccess::Park(Ingest::Instance(), signedPath, 98, 40098);
+        f.app.DrainIngest();
+        Complete(f.app);
+        CheckAuto(Ingest::Instance().IsPending(first) && Ingest::Instance().IsPending(second) &&
+                  f.app.queue_.contains(first) && f.app.queue_.contains(second) &&
+                  f.app.rules_.Count() == 0 && verdicts.empty(),
+                  "signature retry automatically answered an existing manual request");
+
+        const auto other = IngestTestAccess::Park(Ingest::Instance(), otherSignedPath, 99, 40099);
+        f.app.DrainIngest();
+        Complete(f.app);
+        CheckAuto(!Ingest::Instance().IsPending(other) && Ingest::Instance().IsPending(first) &&
+                  Ingest::Instance().IsPending(second) && f.app.queue_.size() == 2 && verdicts.size() == 1,
+                  "signature failure prevented another application's automatic rule");
+        CheckAuto(Ingest::Instance().AnswerOnce(first, RuleAction::Block) &&
+                  Ingest::Instance().AnswerOnce(second, RuleAction::Block),
+                  "cannot answer signature failure requests manually");
+        f.app.queue_.Prune();
+        const auto next = IngestTestAccess::Park(Ingest::Instance(), signedPath, 100, 40100);
+        f.app.DrainIngest();
+        Complete(f.app);
+        CheckAuto(!Ingest::Instance().IsPending(next) && f.app.queue_.empty() &&
+                  !f.app.rules_.ForApp(signedPath).empty() && verdicts.size() == 4,
+                  "automatic rules did not resume after manual requests were answered");
+    }
+
     static void OptionalSignature(const std::wstring& path) {
         TempDirectory dir;
         Rule rule;
@@ -1225,7 +1273,7 @@ void GeneratedRules(const std::wstring& signedPath, const std::wstring& unsigned
               "generation created an unrestricted svchost fallback");
     ServiceEntry dns;
     dns.name = L"Dnscache";
-    auto serviceRules = RulePresets::Generate(svchost, {dns});
+    auto serviceRules = RulePresets::Generate(svchost, {{dns, true}});
     CheckAuto(!serviceRules.empty(), "generation missed the DNS service");
     for (const Rule& rule : serviceRules)
         CheckAuto((rule.conds & CondService) && rule.services.size() == 1 &&
@@ -1233,7 +1281,7 @@ void GeneratedRules(const std::wstring& signedPath, const std::wstring& unsigned
                   "generated svchost rule was not restricted to the verified service");
     ServiceEntry sharedAccess;
     sharedAccess.name = L"SharedAccess";
-    serviceRules = RulePresets::Generate(svchost, {sharedAccess});
+    serviceRules = RulePresets::Generate(svchost, {{sharedAccess, true}});
     CheckAuto(serviceRules.size() == 4 &&
               std::all_of(serviceRules.begin(), serviceRules.end(), [&](const Rule& rule) {
                   return rule.scope == RuleScope::App && rule.appPath == svchost &&
@@ -1248,7 +1296,7 @@ void GeneratedRules(const std::wstring& signedPath, const std::wstring& unsigned
               }) == 1, "generation omitted SharedAccess DNS or changed the existing DHCP rules");
     ServiceEntry insider;
     insider.name = L"wisvc";
-    serviceRules = RulePresets::Generate(svchost, {insider});
+    serviceRules = RulePresets::Generate(svchost, {{insider, true}});
     CheckAuto(serviceRules.size() == 1 && serviceRules[0].proto == Proto::Tcp &&
               serviceRules[0].conds == (CondProto | CondDirection | CondService | CondRemotePort) &&
               serviceRules[0].services.size() == 1 && serviceRules[0].services[0].name == insider.name &&
@@ -1261,7 +1309,7 @@ void GeneratedRules(const std::wstring& signedPath, const std::wstring& unsigned
               RulePresets::MayUseService(L"svchost.exe", xboxAuth.name) &&
               !RulePresets::MayUseService(L"other.exe", xboxAuth.name),
               "generation discovery missed or widened the Xbox authentication service");
-    serviceRules = RulePresets::Generate(svchost, {xboxAuth});
+    serviceRules = RulePresets::Generate(svchost, {{xboxAuth, true}});
     CheckAuto(serviceRules.size() == 1 && serviceRules[0].scope == RuleScope::App &&
               serviceRules[0].appPath == svchost && serviceRules[0].action == RuleAction::Allow &&
               serviceRules[0].proto == Proto::Tcp && serviceRules[0].dir == Dir::Out &&
@@ -1277,7 +1325,7 @@ void GeneratedRules(const std::wstring& signedPath, const std::wstring& unsigned
     userPush.display = L"Push notifications for test user";
     ServiceEntry otherUserPush = userPush;
     otherUserPush.name = L"WPNUSERSERVICE_other";
-    serviceRules = RulePresets::Generate(svchost, {userPush, otherUserPush, userPush});
+    serviceRules = RulePresets::Generate(svchost, {{userPush, true}, {otherUserPush, true}, {userPush, true}});
     CheckAuto(serviceRules.size() == 1 && serviceRules[0].appPath == svchost &&
               serviceRules[0].proto == Proto::Tcp && serviceRules[0].dir == Dir::Out &&
               serviceRules[0].conds == (CondProto | CondDirection | CondService | CondRemotePort) &&
@@ -1294,9 +1342,9 @@ void GeneratedRules(const std::wstring& signedPath, const std::wstring& unsigned
               "generated user push mask rejected future instances or accepted another service");
     RuleStore pushStore;
     CheckAuto(RulePresets::ApplyGenerated(pushStore, serviceRules) == 1 &&
-              RulePresets::ApplyGenerated(pushStore, RulePresets::Generate(svchost, {otherUserPush})) == 0 &&
+              RulePresets::ApplyGenerated(pushStore, RulePresets::Generate(svchost, {{otherUserPush, true}})) == 0 &&
               pushStore.Count() == 1, "user instance change duplicated the generated wildcard rule");
-    CheckAuto(RulePresets::Generate(L"C:\\Temp\\svchost.exe", {dns, userPush, xboxAuth}).empty(),
+    CheckAuto(RulePresets::Generate(L"C:\\Temp\\svchost.exe", {{dns, true}, {userPush, true}, {xboxAuth, true}}).empty(),
               "generation accepted a non-system host for a system service");
 
     std::atomic_bool cancel{false};
@@ -1363,6 +1411,133 @@ void GeneratedRules(const std::wstring& signedPath, const std::wstring& unsigned
                   }), "user push wildcard bypassed DLL verification or duplicated verified instances");
         result = {};
     }
+}
+
+void GeneratedServiceDllIsolation(const std::wstring& signedPath, const std::wstring& unsignedPath) {
+    std::atomic_bool cancel{false};
+    for (const wchar_t* host : {L"app_service", L"service", L"system_service_group"}) {
+        TempDirectory directory;
+        const std::wstring image = wcscmp(host, L"app_service") == 0 ? signedPath : SystemDirFile(L"cmd.exe");
+        Rule rule;
+        rule.appPath = image;
+        rule.autoName = true;
+        rule.conds = CondProto | CondDirection | CondRemotePort | CondService;
+        rule.proto = Proto::Tcp;
+        rule.dir = Dir::Out;
+        rule.remotePorts = {{443, 443}};
+        rule.services = {{L"RegressionServiceA", L"Regression service A"}};
+        RulePresets::TemplateDocument relaxed;
+        CheckAuto(RulePresets::TemplateFromRules(image, L"Service DLL regression", std::span(&rule, 1), relaxed)
+                      == ERROR_SUCCESS, "cannot prepare service DLL template");
+        relaxed.settings[L"host"] = host;
+        relaxed.settings[L"services"] = L"RegressionServiceA;RegressionServiceB";
+        relaxed.rules.front().bindServices = true;
+        relaxed.rules.front().rule.services.clear();
+        CheckAuto(RulePresets::SaveTemplate(directory.File(L"relaxed.ini"), relaxed) == ERROR_SUCCESS &&
+                  RulePresets::Load(directory.path) == ERROR_SUCCESS, "cannot load relaxed service template");
+        ServiceEntry entry;
+        entry.name = L"RegressionServiceA";
+        entry.type = SERVICE_WIN32_OWN_PROCESS;
+        RuleGenerator::ServiceCandidate candidate{entry, image, {}};
+        auto result = RuleGenerator::VerifyCandidates({image}, {candidate}, cancel, {});
+        CheckAuto(!result.cancelled && result.rules.size() == 1,
+                  "service without DLL did not receive its relaxed template");
+        result = {};
+
+        auto strict = relaxed;
+        strict.settings[L"requireservicedll"] = L"1";
+        strict.rules.front().rule.remotePorts = {{80, 80}};
+        CheckAuto(RulePresets::SaveTemplate(directory.File(L"strict.ini"), strict) == ERROR_SUCCESS &&
+                  RulePresets::Load(directory.path) == ERROR_SUCCESS, "cannot load strict service template");
+        result = RuleGenerator::VerifyCandidates({image}, {candidate}, cancel, {});
+        CheckAuto(result.rules.size() == 1 && result.rules.front().remotePorts.size() == 1 &&
+                  result.rules.front().remotePorts.front().from == 443,
+                  "strict DLL template suppressed the relaxed template or bypassed its DLL requirement");
+        result = {};
+        candidate.entry.type = SERVICE_WIN32_SHARE_PROCESS;
+        result = RuleGenerator::VerifyCandidates({image}, {candidate}, cancel, {});
+        CheckAuto(result.rules.empty(), "shared-process service without DLL received a relaxed rule");
+        result = {};
+        candidate.entry.type = SERVICE_WIN32_OWN_PROCESS;
+        candidate.dll = SystemDirFile(L"cmd.exe");
+        result = RuleGenerator::VerifyCandidates({image}, {candidate}, cancel, {});
+        CheckAuto(result.rules.size() == 2, "trusted service DLL did not enable both templates");
+        result = {};
+
+        auto withoutDll = candidate;
+        withoutDll.entry.name = L"RegressionServiceB";
+        withoutDll.dll.clear();
+        result = RuleGenerator::VerifyCandidates({image}, {withoutDll, candidate}, cancel, {});
+        size_t relaxedServices = 0, strictServices = 0;
+        for (const auto& generated : result.rules) {
+            CheckAuto((generated.conds & CondService) && generated.remotePorts.size() == 1,
+                      "mixed DLL verification lost the service or TCP port restriction");
+            if (generated.remotePorts.front().from == 443) relaxedServices += generated.services.size();
+            else if (generated.remotePorts.front().from == 80) {
+                strictServices += generated.services.size();
+                CheckAuto(generated.services.size() == 1 && generated.services.front().name == entry.name,
+                          "strict template accepted a service without a verified DLL");
+            } else CheckAuto(false, "service DLL template changed its port");
+        }
+        CheckAuto(relaxedServices == 2 && strictServices == 1,
+                  "DLL verification was shared across different services or lost a relaxed service");
+        result = {};
+        candidate.dll = unsignedPath;
+        result = RuleGenerator::VerifyCandidates({image}, {candidate}, cancel, {});
+        CheckAuto(result.rules.empty(), "untrusted configured DLL received service rules");
+        result = {};
+        candidate.dll = directory.File(L"missing.dll");
+        result = RuleGenerator::VerifyCandidates({image}, {candidate}, cancel, {});
+        CheckAuto(result.rules.empty(), "unavailable configured DLL received service rules");
+        result = {};
+
+        CheckAuto(DeleteFileW(directory.File(L"relaxed.ini").c_str()) &&
+                  RulePresets::Load(directory.path) == ERROR_SUCCESS, "cannot load strict-only service template");
+        candidate.dll.clear();
+        result = RuleGenerator::VerifyCandidates({image}, {candidate}, cancel, {});
+        CheckAuto(result.rules.empty(), "strict-only template generated a rule without a DLL");
+        result = {};
+        CheckAuto(DeleteFileW(directory.File(L"strict.ini").c_str()) &&
+                  RulePresets::Load() == ERROR_SUCCESS, "cannot restore catalog after service DLL test");
+    }
+}
+
+void TestAutoRuleRegressions() {
+    TempDirectory files, templates;
+    const std::wstring signedPath = files.File(L"chrome.exe");
+    const std::wstring otherSignedPath = files.File(L"msedge.exe");
+    const std::wstring unsignedPath = files.File(L"curl.exe");
+    wchar_t self[MAX_PATH]{};
+    CheckAuto(GetModuleFileNameW(nullptr, self, MAX_PATH) &&
+              CopyFileW(SystemDirFile(L"cmd.exe").c_str(), signedPath.c_str(), TRUE) &&
+              CopyFileW(SystemDirFile(L"cmd.exe").c_str(), otherSignedPath.c_str(), TRUE) &&
+              CopyFileW(self, unsignedPath.c_str(), TRUE), "cannot prepare regression executables");
+    Rule rule;
+    rule.appPath = signedPath;
+    rule.autoName = true;
+    rule.conds = CondProto | CondDirection | CondRemotePort;
+    rule.proto = Proto::Tcp;
+    rule.dir = Dir::Out;
+    rule.remotePorts = {{443, 443}};
+    RulePresets::TemplateDocument document;
+    CheckAuto(RulePresets::TemplateFromRules(signedPath, L"Automatic rule regression", std::span(&rule, 1), document)
+                  == ERROR_SUCCESS, "cannot prepare automatic TCP template");
+    document.settings[L"executables"] = L"chrome.exe;msedge.exe;curl.exe";
+    CheckAuto(RulePresets::SaveTemplate(templates.File(L"regression.ini"), document) == ERROR_SUCCESS &&
+              RulePresets::Load(templates.path) == ERROR_SUCCESS, "cannot load automatic TCP template");
+    std::wstring error;
+    CheckAuto(Settings::Open(files.File(L"settings.db"), error), "cannot open regression settings");
+    AppStorageTestAccess::Disabled(signedPath);
+    AppStorageTestAccess::SignedCapturedPreset(signedPath, 110, 1, 40110, 443,
+                                              Proto::Tcp, L"192.0.2.1", L"198.51.100.1");
+    AppStorageTestAccess::SignatureFailureManualIsolation(signedPath, otherSignedPath);
+    AppStorageTestAccess::ManualFallback(unsignedPath, true);
+    Settings::Close();
+    CheckAuto(DeleteFileW(templates.File(L"regression.ini").c_str()) &&
+              RulePresets::Load() == ERROR_SUCCESS, "cannot restore catalog after signature regression");
+    std::cout << "Signature failure manual isolation passed\n";
+    GeneratedServiceDllIsolation(signedPath, unsignedPath);
+    std::cout << "Per-template service DLL isolation passed for all service host types\n";
 }
 
 void GeneratedExecutableSelection(const std::wstring& systemExe) {
@@ -1474,9 +1649,9 @@ void GeneratedDefenderNis(const std::wstring& systemExe, const wchar_t* unsigned
               CopyFileW(unsignedExe, unsignedPath.c_str(), FALSE),
               "cannot copy Defender NIS test executables");
     CheckAuto(RulePresets::Generate(signedPath, {}).empty() &&
-              RulePresets::Generate(signedPath, {other}).empty(),
+              RulePresets::Generate(signedPath, {{other}}).empty(),
               "Defender NIS generation created a rule without its verified service");
-    auto rules = RulePresets::Generate(signedPath, {entry, entry});
+    auto rules = RulePresets::Generate(signedPath, {{entry}, {entry}});
     CheckAuto(rules.size() == 1, "Defender NIS generation omitted or duplicated its rule");
     const Rule& rule = rules.front();
     CheckAuto(rule.scope == RuleScope::App && rule.appPath == signedPath &&
@@ -2524,7 +2699,7 @@ void TestExternalPresetCatalog() {
     auto serviceTemplate = replace(sample, L"Host=app", L"Host=app_service\nServices=ExampleService\n"
         L"ServiceNameFormat=fmt\nServiceTitleFormat=titlefmt");
     serviceTemplate += L"[Strings.0407]\ntitlefmt=%s (%s)\n";
-    const std::vector<ServiceEntry> hosted{{L"ExampleService", L"Example service"}};
+    const std::vector<RulePresets::VerifiedService> hosted{{{L"ExampleService", L"Example service"}}};
     write(file, serviceTemplate);
     CheckAuto(RulePresets::Load(dir.path) == ERROR_SUCCESS, "service binding fixture was rejected");
     const auto inheritedService = RulePresets::Generate(application.appPath, hosted);
@@ -2624,6 +2799,10 @@ int main(int argc, char** argv) {
     }
     if (argc == 2 && std::string(argv[1]) == "--templates-only") {
         TestExternalPresetCatalog();
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--auto-regressions-only") {
+        TestAutoRuleRegressions();
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--service-auto-only") {
@@ -2726,6 +2905,7 @@ int main(int argc, char** argv) {
                   "cannot copy captured-preset test executable");
     GeneratedIgmp(dir.File(L"generation.db"));
     GeneratedRules(signedPath, unsignedGeneratedPath, dir.File(L"TeamViewer_Service.exe"));
+    GeneratedServiceDllIsolation(signedPath, unsignedGeneratedPath);
     GeneratedExecutableSelection(systemExe);
     GeneratedOfficeAndFeedback(systemExe, self);
     GeneratedNewPrograms(systemExe, self);
@@ -2839,6 +3019,7 @@ int main(int argc, char** argv) {
     AppStorageTestAccess::DisabledDuringCheck(signedPath);
     AppStorageTestAccess::TimedOutRequests(signedPath);
     AppStorageTestAccess::ManualRequestIsolation(signedPath, otherSignedPath);
+    AppStorageTestAccess::SignatureFailureManualIsolation(signedPath, otherSignedPath);
     AppStorageTestAccess::FinishedBeforeDeadline(signedPath);
     AppStorageTestAccess::FinishedAfterDeadline(signedPath);
     AppStorageTestAccess::TimeoutTimer(signedPath);

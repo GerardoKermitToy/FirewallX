@@ -288,11 +288,12 @@ void ServiceRuleExport() {
     document.settings[L"requireservicedll"] = L"1";
     document.settings[L"autowithoutsignature"] = L"1";
     RequireTemplate(RulePresets::SaveTemplate(dir.File(L"service.ini"), document) == ERROR_SUCCESS &&
-        RulePresets::MayUseService(L"service.exe", L"ExampleService") &&
-        RulePresets::RequiresServiceDll(L"service.exe", L"ExampleService"),
-        "exported service template did not request service discovery and DLL verification");
+        RulePresets::MayUseService(L"service.exe", L"ExampleService"),
+        "exported service template did not request service discovery");
     const ServiceEntry entry{L"ExampleService", L"Example service"};
-    const auto generated = RulePresets::Generate(path, {entry});
+    RequireTemplate(RulePresets::Generate(path, {{entry}}).empty(),
+        "exported service template did not require a verified service DLL");
+    const auto generated = RulePresets::Generate(path, {{entry, true}});
     RequireTemplate(generated.size() == 1 && generated.front().name == rule.name &&
         (generated.front().conds & CondService) && generated.front().services.size() == 1 &&
         generated.front().services.front().name == L"ExampleService" && RulePresets::Generate(path, {}).empty(),

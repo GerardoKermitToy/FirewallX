@@ -4334,16 +4334,17 @@ void AutoRuleQueue::Process(RuleStore& rules_, bool paused, const Apply& apply, 
                 EqualNoCase(current.appPath, checked.appPath) &&
                 Settings::GetBool(Settings::Key::kAutoCreatePresetRules, false)) {
                 const AskRequest ruleRequest = RequestForRuleCreation(current, rules_);
-                if (HasManualRequestForRulePath(ruleRequest.appPath, rules_)) {
-                    // Автоправило не должно закрыть уже переданный пользователю запрос.
-                    autoManualRequestIds_.insert(current.id);
-                } else if (EqualNoCase(ruleRequest.appPath, checkedSignature->rulePath)) {
+                if (!HasManualRequestForRulePath(ruleRequest.appPath, rules_) &&
+                    EqualNoCase(ruleRequest.appPath, checkedSignature->rulePath)) {
                     auto choices = RulePresets::Suggest(ruleRequest);
                     if (!choices.empty()) apply(ruleRequest, std::move(choices.front().rules));
                 }
             }
-            // Если шаблон не закрыл запрос, он показывается как обычно.
-            if (Ingest::Instance().IsPending(current.id)) fallback(current);
+            // Повторная проверка не должна закрыть запрос, уже переданный пользователю.
+            if (Ingest::Instance().IsPending(current.id)) {
+                autoManualRequestIds_.insert(current.id);
+                fallback(current);
+            }
             continue;
         }
 
@@ -4423,6 +4424,7 @@ void AutoRuleQueue::Process(RuleStore& rules_, bool paused, const Apply& apply, 
         autoSignature_.reset();
         autoRequestIds_.erase(current.id);
         autoRequests_.pop_front();
+        autoManualRequestIds_.insert(current.id);
         fallback(current);
     }
 }

@@ -228,8 +228,7 @@ void DiscoverServices(std::vector<ServiceCandidate>& out, const std::atomic_bool
         dll = FullPath(dll);
         // Для разделяемого процесса без доступной DLL нельзя подтвердить
         // подпись самой службы по одной только подписи её хост-процесса.
-        if (((config->dwServiceType & SERVICE_WIN32_SHARE_PROCESS) ||
-             RulePresets::RequiresServiceDll(FileName(image), entry.name) || hasDll) && dll.empty()) continue;
+        if (((config->dwServiceType & SERVICE_WIN32_SHARE_PROCESS) || hasDll) && dll.empty()) continue;
         out.push_back({entry, image, dll});
     }
     CloseServiceHandle(manager);
@@ -408,12 +407,12 @@ Result VerifyCandidates(const std::vector<std::wstring>& paths,
             return result;
         }
         if (RulePresets::ExcludedFromGeneration(path) || !availableImages.contains(FoldCaseCopy(path))) continue;
-        std::vector<ServiceEntry> verified;
+        std::vector<RulePresets::VerifiedService> verified;
         for (const auto& service : services)
             if (EqualNoCase(service.image, path) &&
-                (service.dll.empty() ? !RulePresets::RequiresServiceDll(FileName(path), service.entry.name)
+                (service.dll.empty() ? !(service.entry.type & SERVICE_WIN32_SHARE_PROCESS)
                                      : trusted[FoldCaseCopy(service.dll)]))
-                verified.push_back(service.entry);
+                verified.push_back({service.entry, !service.dll.empty()});
         auto rules = RulePresets::Generate(path, verified, trusted[FoldCaseCopy(path)]);
         result.rules.insert(result.rules.end(), std::make_move_iterator(rules.begin()),
                             std::make_move_iterator(rules.end()));

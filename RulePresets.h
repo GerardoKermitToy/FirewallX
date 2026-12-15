@@ -56,11 +56,15 @@ std::vector<SearchLocation> SearchLocations();
 std::vector<std::wstring> Executables();
 bool ExcludedFromGeneration(std::wstring_view path);
 bool MayUseService(std::wstring_view executable, std::wstring_view service);
-bool RequiresServiceDll(std::wstring_view executable, std::wstring_view service);
 bool RequiresSignature(std::wstring_view executable);
 bool CanGenerateWithoutSignature(std::wstring_view executable);
+struct VerifiedService {
+    ServiceEntry entry;
+    bool dllTrusted = false;
+};
 // signatureTrusted=false разрешает только шаблоны с AutoWithoutSignature=1.
-std::vector<Rule> Generate(const std::wstring& path, const std::vector<ServiceEntry>& services,
+// RequireServiceDll проверяется отдельно для каждого шаблона и службы.
+std::vector<Rule> Generate(const std::wstring& path, const std::vector<VerifiedService>& services,
                            bool signatureTrusted = true);
 // Системные шаблоны без исполняемого файла.
 std::vector<Rule> GenerateSystem();
