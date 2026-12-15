@@ -1,0 +1,534 @@
+#include "template_editor_tests.h"
+#include "../RuleTemplate.h"
+#include "../TemplateEditor.h"
+#include "../RuleGenerator.h"
+#include "../AppRulesEditor.h"
+#include "../StringRes.h"
+#include "../UiKit.h"
+#include "../RuleDialogs.h"
+#include <functional>
+#include <commctrl.h>
+#include "preset_catalog_probe.h"
+#include <algorithm>
+#include <cstdlib>
+#include <iostream>
+
+namespace {
+void RequireTemplate(bool value, const char* message) {
+    if (!value) { std::cerr << message << '\n'; std::exit(EXIT_FAILURE); }
+}
+
+struct Directory {
+    std::wstring path;
+    Directory() {
+        wchar_t folder[MAX_PATH]{}, file[MAX_PATH]{};
+        RequireTemplate(GetTempPathW(MAX_PATH, folder) && GetTempFileNameW(folder, L"fxe", 0, file), "cannot create editor test directory");
+        RequireTemplate(DeleteFileW(file) && CreateDirectoryW(file, nullptr), "cannot create editor test directory");
+        path = file;
+    }
+    ~Directory() {
+        WIN32_FIND_DATAW data{};
+        HANDLE find = FindFirstFileW((path + L"\\*").c_str(), &data);
+        if (find != INVALID_HANDLE_VALUE) {
+            do { if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) DeleteFileW(File(data.cFileName).c_str()); }
+            while (FindNextFileW(find, &data));
+            FindClose(find);
+        }
+        RemoveDirectoryW(path.c_str());
+    }
+    std::wstring File(const wchar_t* name) const { return path + L"\\" + name; }
+};
+
+void Write(const std::wstring& path, const std::string& bytes) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    RequireTemplate(file != INVALID_HANDLE_VALUE, "cannot open editor fixture");
+    DWORD count = 0;
+    const bool written = WriteFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &count, nullptr) && count == bytes.size();
+    CloseHandle(file);
+    RequireTemplate(written, "cannot write editor fixture");
+}
+
+std::string ReadBytes(const std::wstring& path) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    RequireTemplate(file != INVALID_HANDLE_VALUE, "cannot read saved template");
+    DWORD length = GetFileSize(file, nullptr), count = 0;
+    std::string bytes(length, '\0');
+    const bool read = ReadFile(file, bytes.data(), length, &count, nullptr) && count == length;
+    CloseHandle(file);
+    RequireTemplate(read, "cannot read saved template");
+    return bytes;
+}
+
+void SameRule(const Rule& a, const Rule& b) {
+    RequireTemplate(a.autoName == b.autoName && a.enabled == b.enabled && a.priority == b.priority &&
+        a.scope == b.scope && a.conds == b.conds && a.proto == b.proto && a.dir == b.dir &&
+        a.action == b.action && a.interfaceName == b.interfaceName && a.conditionFlags == b.conditionFlags,
+        "template rule properties changed on round trip");
+    RequireTemplate(a.remoteAddrs == b.remoteAddrs && a.localAddrs == b.localAddrs &&
+        RuleDialogs::PortsToText(a.remotePorts) == RuleDialogs::PortsToText(b.remotePorts) &&
+        RuleDialogs::PortsToText(a.localPorts) == RuleDialogs::PortsToText(b.localPorts) &&
+        RuleDialogs::IcmpTypesToText(a.icmpTypes) == RuleDialogs::IcmpTypesToText(b.icmpTypes),
+        "template condition values changed on round trip");
+    RequireTemplate(a.services.size() == b.services.size(), "template lost service condition values");
+    for (size_t i = 0; i < a.services.size(); ++i)
+        RequireTemplate(a.services[i].name == b.services[i].name, "template changed service names");
+}
+
+void ShippedRoundTrips() {
+    Directory output;
+    WIN32_FIND_DATAW entry{};
+    const std::wstring folder = RulePresets::TemplateDirectory();
+    HANDLE find = FindFirstFileW((folder + L"\\*.ini").c_str(), &entry);
+    RequireTemplate(find != INVALID_HANDLE_VALUE, "cannot enumerate shipped templates");
+    size_t count = 0;
+    do {
+        if (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        RulePresets::TemplateDocument document;
+        const auto source = folder + L"\\" + entry.cFileName;
+        RequireTemplate(RulePresets::ReadTemplate(source, document) == ERROR_SUCCESS, "editor cannot read a shipped template");
+        const auto expected = document;
+        document.sourcePath.clear();
+        RequireTemplate(RulePresets::SaveTemplate(output.File(entry.cFileName), document) == ERROR_SUCCESS,
+            "editor cannot save a shipped template");
+        RequireTemplate(document.translations == expected.translations && document.discovery == expected.discovery &&
+            document.rules.size() == expected.rules.size(), "editor lost translations, discovery or rules");
+        for (const auto& [key, value] : expected.settings)
+            RequireTemplate(document.settings.at(key) == value, "editor changed a template setting");
+        for (size_t i = 0; i < document.rules.size(); ++i) {
+            SameRule(expected.rules[i].rule, document.rules[i].rule);
+            RequireTemplate(expected.rules[i].bindServices == document.rules[i].bindServices &&
+                expected.rules[i].nameKey == document.rules[i].nameKey, "editor changed service binding or caption keys");
+        }
+        ++count;
+    } while (FindNextFileW(find, &entry));
+    FindClose(find);
+    RequireTemplate(count > 20, "too few templates exercised by editor");
+    std::cout << "Template editor round-tripped " << count << " shipped templates\n";
+}
+
+void FromApplicationRules() {
+    Directory dir;
+    const auto path = dir.File(L"sample.exe");
+    Rule first;
+    first.appPath = path; first.appName = L"Sample";
+    first.name = L"HTTPS only"; first.autoName = false; first.enabled = false; first.priority = 7;
+    first.conds = CondProto | CondDirection | CondRemotePort | CondInterface | CondWfpFlags;
+    first.proto = Proto::Tcp; first.dir = Dir::Out; first.action = RuleAction::Drop;
+    first.remotePorts = {{443, 443}, {5000, 5010}}; first.localPorts = {{8000, 8001}};
+    first.interfaceName = L"Offline Ethernet"; first.conditionFlags = 0x80000011;
+    first.services = {{L"Dnscache", L""}, {L"WpnUserService_*", L""}};
+    AddrItem addr; RequireTemplate(ParseIpAddr(L"198.51.100.1", addr.addr), "bad test IP");
+    first.remoteAddrs.push_back(addr); first.localAddrs.push_back(addr);
+    Rule second = first;
+    second.autoName = true; second.enabled = true; second.priority = 99;
+    second.conds = 0; second.proto = Proto::Udp; second.SyncName();
+    std::vector<Rule> rules{first, second};
+    RulePresets::TemplateDocument document;
+    RequireTemplate(RulePresets::TemplateFromRules(path, L"Example", rules, document) == ERROR_SUCCESS,
+        "cannot create template from application rules");
+    document.translations[0x0409][L"application"] = L"English example";
+    document.translations[0x0419][L"application"] = L"Пример";
+    document.translations[0x7777][L"extra_translation"] = L"Preserved custom language";
+    for (unsigned encoding = 0; encoding < 4; ++encoding) {
+        auto copy = document; copy.encoding = static_cast<RulePresets::TemplateEncoding>(encoding);
+        const auto target = dir.File((L"encoding-" + std::to_wstring(encoding) + L".ini").c_str());
+        RequireTemplate(RulePresets::SaveTemplate(target, copy) == ERROR_SUCCESS, "cannot save template encoding");
+        RequireTemplate(copy.encoding == static_cast<RulePresets::TemplateEncoding>(encoding), "template encoding changed");
+        RequireTemplate(copy.translations == document.translations, "template lost a language or an unused translation");
+        for (size_t i = 0; i < rules.size(); ++i) SameRule(rules[i], copy.rules[i].rule);
+        const auto bytes = ReadBytes(target);
+        const auto before = PresetCatalogProbe::Inspect();
+        auto duplicate = document;
+        const DWORD duplicateError = RulePresets::SaveTemplate(target, duplicate);
+        RequireTemplate((duplicateError == ERROR_ALREADY_EXISTS || duplicateError == ERROR_FILE_EXISTS) && ReadBytes(target) == bytes &&
+            PresetCatalogProbe::Inspect().lifetime.lock() == before.lifetime.lock(), "new template overwrote an existing file or catalog");
+        copy.rules[0].rule.name = L"Changed caption";
+        const DWORD replaceError = RulePresets::SaveTemplate(target, copy);
+        if (replaceError) std::cerr << "replace error=" << replaceError << ", encoding=" << encoding << '\n';
+        RequireTemplate(replaceError == ERROR_SUCCESS, "cannot replace editor template");
+        RequireTemplate(copy.rules[0].rule.name == L"Changed caption", "template caption was not saved");
+        const auto saved = ReadBytes(target);
+        RequireTemplate(before.lifetime.expired(), "successful template save retained the old catalog");
+        const auto unchanged = PresetCatalogProbe::Inspect();
+        Write(dir.File(L"broken.ini"), "[Template]\nHost=invalid\n");
+        std::wstring errorFile;
+        RequireTemplate(RulePresets::SaveTemplate(target, copy, &errorFile) == ERROR_BAD_FORMAT &&
+            errorFile == dir.File(L"broken.ini") && ReadBytes(target) == saved &&
+            PresetCatalogProbe::Inspect().lifetime.lock() == unchanged.lifetime.lock(),
+            "another invalid INI was ignored or changed the current catalog");
+        DeleteFileW(dir.File(L"broken.ini").c_str());
+        HANDLE locked = CreateFileW(target.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        RequireTemplate(locked != INVALID_HANDLE_VALUE, "cannot lock template fixture");
+        RequireTemplate(RulePresets::SaveTemplate(target, copy) == ERROR_SHARING_VIOLATION &&
+            PresetCatalogProbe::Inspect().lifetime.lock() == unchanged.lifetime.lock(), "locked template changed the catalog");
+        CloseHandle(locked);
+        RequireTemplate(ReadBytes(target) == saved, "locked template changed the file");
+        copy.discovery[L"driveroot"] = L"..\\escape.exe";
+        RequireTemplate(RulePresets::SaveTemplate(target, copy) == ERROR_BAD_FORMAT && ReadBytes(target) == saved,
+            "invalid edited template changed the file");
+        copy.discovery.erase(L"driveroot");
+        Write(target, saved + (encoding < 2 ? std::string("\n; external edit\n") : std::string(2, '\0')));
+        const auto external = ReadBytes(target);
+        RequireTemplate(RulePresets::SaveTemplate(target, copy) == ERROR_REVISION_MISMATCH && ReadBytes(target) == external,
+            "editor overwrote an external change");
+        RequireTemplate(DeleteFileW(target.c_str()), "cannot remove edited encoding fixture");
+    }
+    auto invalidRules = rules; invalidRules[0].scope = RuleScope::Global;
+    RequireTemplate(RulePresets::TemplateFromRules(path, L"Bad", invalidRules, document) == ERROR_INVALID_PARAMETER,
+        "global rules were accepted as application rules");
+    RequireTemplate(RulePresets::TemplateFromRules(path, L"Bad", {}, document) == ERROR_INVALID_PARAMETER,
+        "empty rules were accepted");
+}
+
+void SignaturePolicy() {
+    Directory dir;
+    wchar_t self[MAX_PATH]{};
+    RequireTemplate(GetModuleFileNameW(nullptr, self, MAX_PATH) != 0, "cannot find unsigned editor test EXE");
+    const auto path = dir.File(L"sample.exe");
+    RequireTemplate(CopyFileW(self, path.c_str(), TRUE) != FALSE, "cannot copy unsigned test EXE");
+    {
+        FileSignature::TrustedFile file(path);
+        RequireTemplate(file.available() && !file, "signature fixture is not an unsigned readable file");
+    }
+    Rule rule;
+    rule.appPath = path; rule.appName = L"Sample"; rule.autoName = true;
+    rule.conds = CondProto | CondDirection | CondRemotePort;
+    rule.proto = Proto::Tcp; rule.dir = Dir::Out; rule.remotePorts = {{443, 443}};
+    RulePresets::TemplateDocument optional;
+    RequireTemplate(RulePresets::TemplateFromRules(path, L"Unsigned", std::span(&rule, 1), optional) == ERROR_SUCCESS,
+        "cannot create unsigned template fixture");
+    auto strict = optional;
+    strict.settings[L"order"] = L"0";
+    strict.rules.front().rule.action = RuleAction::Drop;
+    RequireTemplate(RulePresets::SaveTemplate(dir.File(L"strict.ini"), strict) == ERROR_SUCCESS &&
+        RulePresets::RequiresSignature(L"sample.exe") && RulePresets::Generate(path, {}, false).empty(),
+        "templates do not require a signature by default");
+    optional.settings[L"autowithoutsignature"] = L"1";
+    optional.settings[L"order"] = L"1";
+    RequireTemplate(RulePresets::SaveTemplate(dir.File(L"optional.ini"), optional) == ERROR_SUCCESS,
+        "unsigned application template was rejected");
+    AskRequest fileless;
+    fileless.key.proto = Proto::Tcp; fileless.dir = Dir::Out;
+    RequireTemplate(!RulePresets::CanAutoWithoutSignature(fileless),
+        "unsigned application template enabled fileless automatic rules");
+    std::atomic_bool cancel{false};
+    {
+        auto result = RuleGenerator::VerifyCandidates({path}, {}, cancel, {});
+        RequireTemplate(!result.cancelled && result.rules.size() == 1 && result.rules.front().action == RuleAction::Allow &&
+            result.files.size() == 1 && result.files.front().available() && !result.files.front(),
+            "unsigned template enabled signature-required rules or lost its file guard");
+        HANDLE writer = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        RequireTemplate(writer == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SHARING_VIOLATION,
+            "unsigned executable can change before generated rules are applied");
+    }
+    RequireTemplate(DeleteFileW(dir.File(L"strict.ini").c_str()) && RulePresets::Load(dir.path) == ERROR_SUCCESS &&
+        !RulePresets::RequiresSignature(L"sample.exe"), "optional-only template still requires EXE verification");
+    {
+        const auto result = RuleGenerator::VerifyCandidates({path}, {}, cancel, {});
+        RequireTemplate(result.rules.size() == 1 && result.files.size() == 1 && !result.files.front(),
+            "optional-only template did not generate rules for unsigned EXE");
+    }
+    auto service = optional;
+    service.sourcePath.clear();
+    service.settings[L"host"] = L"app_service";
+    service.settings[L"services"] = L"ExampleService";
+    service.settings[L"servicetitleformat"] = L"service_title";
+    service.translations[0x0409][L"service_title"] = L"%s (%s)";
+    service.rules.front().bindServices = true;
+    service.rules.front().rule.conds |= CondService;
+    RequireTemplate(RulePresets::SaveTemplate(dir.File(L"service.ini"), service) == ERROR_SUCCESS,
+        "optional-signature service template was rejected");
+    {
+        const ServiceEntry entry{L"ExampleService", L"Example service"};
+        const auto result = RuleGenerator::VerifyCandidates({path}, {{entry, path, path}}, cancel, {});
+        RequireTemplate(result.rules.size() == 1 && !(result.rules.front().conds & CondService),
+            "EXE signature option also bypassed an unsigned service DLL");
+        const auto withoutDll = RuleGenerator::VerifyCandidates({path}, {{entry, path, {}}}, cancel, {});
+        RequireTemplate(withoutDll.rules.size() == 2 && std::any_of(withoutDll.rules.begin(), withoutDll.rules.end(),
+            [](const Rule& item) { return (item.conds & CondService) && item.services.size() == 1 &&
+                item.services.front().name == L"ExampleService"; }), "unsigned service EXE lost service owner restrictions");
+    }
+    auto invalid = optional;
+    invalid.settings[L"autowithoutsignature"] = L"2";
+    RequireTemplate(RulePresets::SaveTemplate(dir.File(L"invalid.ini"), invalid) == ERROR_BAD_FORMAT,
+        "invalid signature flag was accepted");
+    RequireTemplate(DeleteFileW(path.c_str()) != FALSE, "cannot remove unsigned test EXE");
+    RequireTemplate(RuleGenerator::VerifyCandidates({path}, {}, cancel, {}).rules.empty(),
+        "unsigned template accepted a missing executable");
+}
+
+struct WindowScript {
+    static inline WindowScript* active = nullptr;
+    static constexpr UINT message = WM_APP + 720;
+    HHOOK hook = nullptr;
+    std::function<void(HWND)> action;
+    unsigned calls = 0;
+    explicit WindowScript(std::function<void(HWND)> callback) : action(std::move(callback)) {
+        active = this;
+        hook = SetWindowsHookExW(WH_CBT, Activate, nullptr, GetCurrentThreadId());
+        RequireTemplate(hook != nullptr, "cannot install template editor UI probe");
+    }
+    ~WindowScript() { UnhookWindowsHookEx(hook); active = nullptr; }
+    static LRESULT CALLBACK Activate(int code, WPARAM wp, LPARAM lp) {
+        if (code == HCBT_ACTIVATE && active) {
+            HWND window = reinterpret_cast<HWND>(wp);
+            wchar_t name[64]{}; GetClassNameW(window, name, static_cast<int>(std::size(name)));
+            RequireTemplate(wcscmp(name, L"#32770") != 0, "unexpected template editor message box");
+            if (wcscmp(name, L"FirewallXUiModal") == 0) {
+                SetWindowSubclass(window, Process, 720, 0);
+                PostMessageW(window, message, 0, 0);
+            }
+        }
+        return CallNextHookEx(nullptr, code, wp, lp);
+    }
+    static LRESULT CALLBACK Process(HWND window, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR) {
+        if (msg == WM_NCDESTROY) RemoveWindowSubclass(window, Process, id);
+        if (msg == message && active) { ++active->calls; active->action(window); return 0; }
+        return DefSubclassProc(window, msg, wp, lp);
+    }
+};
+
+void Command(HWND window, int command) { PostMessageW(window, WM_COMMAND, command, 0); }
+
+void Layout(HWND window) {
+    RECT client{}; GetClientRect(window, &client);
+    for (HWND child = GetWindow(window, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+        if (!IsWindowVisible(child)) continue;
+        RECT bounds{}; GetWindowRect(child, &bounds);
+        MapWindowPoints(nullptr, window, reinterpret_cast<POINT*>(&bounds), 2);
+        RequireTemplate(bounds.left >= 0 && bounds.top >= 0 && bounds.right <= client.right && bounds.bottom <= client.bottom,
+            "template editor control is clipped");
+    }
+}
+
+constexpr const wchar_t* discoveryRoots[] = {L"ProgramFiles", L"CommonProgramFiles", L"LocalAppData",
+    L"RoamingAppData", L"ProgramData", L"Windows", L"UserProfile", L"Public", L"Desktop",
+    L"Documents", L"Downloads", L"DriveRoot"};
+
+void DiscoveryRoots(HWND window) {
+    HWND list = GetDlgItem(window, 620);
+    RequireTemplate(ListView_GetItemCount(list) == static_cast<int>(std::size(discoveryRoots)), "discovery roots missing");
+    for (size_t i = 0; i < std::size(discoveryRoots); ++i) {
+        wchar_t label[64]{};
+        ListView_GetItemText(list, static_cast<int>(i), 0, label, static_cast<int>(std::size(label)));
+        RequireTemplate(wcscmp(label, discoveryRoots[i]) == 0, "discovery folder name differs from its INI key");
+    }
+}
+
+void Resources() {
+    std::wstring roots;
+    for (const auto* root : discoveryRoots) {
+        if (!roots.empty()) roots += L'|';
+        roots += root;
+    }
+    size_t count = 0; const auto languages = UiLangs(count);
+    for (size_t i = 0; i < count; ++i) {
+        SetUiLang(languages[i].lang);
+        RequireTemplate(LoadStringRes(IDS_TEMPLATE_ROOTS) == roots, "discovery INI keys were translated");
+        for (UINT id = IDS_TEMPLATE_MANAGER; id <= IDS_TEMPLATE_SERVICE_RULE_FORMAT; ++id) {
+            RequireTemplate(FindResourceExW(GetModuleHandleW(nullptr), RT_STRING,
+                MAKEINTRESOURCEW((id >> 4) + 1), languages[i].winLangId) != nullptr,
+                "missing template editor resource language");
+            RequireTemplate(!LoadStringRes(id).empty(), "empty template editor translation");
+        }
+    }
+    SetUiLang(UiLang::English);
+}
+
+void Snapshot(HWND window, unsigned step) {
+    const DWORD length = GetEnvironmentVariableW(L"FIREWALLX_EDITOR_SCREENSHOTS", nullptr, 0);
+    if (!length) return;
+    std::wstring folder(length, L'\0');
+    folder.resize(GetEnvironmentVariableW(L"FIREWALLX_EDITOR_SCREENSHOTS", folder.data(), length));
+    RECT bounds{}; GetWindowRect(window, &bounds);
+    const int width = bounds.right - bounds.left, height = bounds.bottom - bounds.top;
+    HDC source = GetWindowDC(window), dc = CreateCompatibleDC(source);
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(info.bmiHeader); info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height; info.bmiHeader.biPlanes = 1; info.bmiHeader.biBitCount = 32;
+    void* pixels = nullptr;
+    HBITMAP bitmap = CreateDIBSection(source, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
+    RequireTemplate(bitmap && pixels && source && dc, "cannot capture editor screenshot");
+    const auto previous = SelectObject(dc, bitmap);
+    RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+    RequireTemplate(PrintWindow(window, dc, 0) != FALSE, "cannot draw editor screenshot");
+    GdiFlush();
+    BITMAPFILEHEADER header{};
+    header.bfType = 0x4d42; header.bfOffBits = sizeof(header) + sizeof(info.bmiHeader);
+    const DWORD size = static_cast<DWORD>(width * height * 4);
+    header.bfSize = header.bfOffBits + size;
+    std::string bytes(reinterpret_cast<const char*>(&header), sizeof(header));
+    bytes.append(reinterpret_cast<const char*>(&info.bmiHeader), sizeof(info.bmiHeader));
+    bytes.append(static_cast<const char*>(pixels), size);
+    Write(folder + L"\\editor-" + std::to_wstring(step) + L".bmp", bytes);
+    SelectObject(dc, previous); DeleteObject(bitmap); DeleteDC(dc); ReleaseDC(window, source);
+}
+
+void Windows() {
+    INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_LISTVIEW_CLASSES | ICC_LINK_CLASS | ICC_STANDARD_CLASSES};
+    InitCommonControlsEx(&controls);
+    Directory dir;
+    const auto* previous = PresetCatalogProbe::defaultDirectory;
+    PresetCatalogProbe::defaultDirectory = &dir.path;
+    Rule rule;
+    rule.appPath = dir.File(L"example.exe"); rule.appName = L"Example";
+    rule.name = L"HTTPS"; rule.autoName = false; rule.conds = CondProto | CondDirection | CondRemotePort;
+    rule.remotePorts = {{443, 443}};
+    const std::vector<Rule> rules{rule};
+    unsigned step = 0;
+    {
+        WindowScript script([&](HWND window) {
+            Layout(window);
+            if (step == 0 || step == 1 || step == 2 || step == 5 || step == 6 || step == 9 || step == 11)
+                Snapshot(window, step);
+            switch (step++) {
+            case 0:
+                RequireTemplate(GetDlgItem(window, 680) && GetDlgItem(window, 684), "template document editor is missing");
+                SetDlgItemTextW(window, 680, L"Edited example"); SetDlgItemTextW(window, 682, L"created.ini");
+                Command(window, 684); break;
+            case 1:
+                RequireTemplate(ListView_GetItemCount(GetDlgItem(window, 400)) == 1, "template rule list missing");
+                Command(window, 402); break;
+            case 2:
+                RequireTemplate(GetDlgItem(window, 300) != nullptr, "template did not reuse the rule editor");
+                SetDlgItemTextW(window, 305, L"Custom caption"); Command(window, IDOK); break;
+            case 3: Command(window, IDOK); break;
+            case 4: Command(window, 685); break;
+            case 5:
+                DiscoveryRoots(window);
+                SendDlgItemMessageW(window, 622, BM_SETCHECK, BST_UNCHECKED, 0);
+                SendDlgItemMessageW(window, 623, BM_SETCHECK, BST_CHECKED, 0);
+                SetDlgItemTextW(window, 624, L"D:");
+                ListView_SetItemState(GetDlgItem(window, 620), 0, LVIS_SELECTED, LVIS_SELECTED);
+                Command(window, 621); break;
+            case 6:
+                SetDlgItemTextW(window, 600, L"Vendor\\example.exe\r\nVendor\\*\\helper.exe");
+                Command(window, IDOK); break;
+            case 7: Command(window, IDOK); break;
+            case 8: Command(window, 686); break;
+            case 9:
+                RequireTemplate(SendDlgItemMessageW(window, 660, CB_GETCOUNT, 0, 0) >= 34, "translation languages missing");
+                Command(window, IDOK); break;
+            case 10: Command(window, 687); break;
+            case 11:
+                RequireTemplate(SendDlgItemMessageW(window, 640, CB_GETCOUNT, 0, 0) == 7, "template owner types missing");
+                RequireTemplate(IsWindowEnabled(GetDlgItem(window, 649)) &&
+                    SendDlgItemMessageW(window, 649, BM_GETCHECK, 0, 0) == BST_UNCHECKED,
+                    "EXE signature option is unavailable or disabled by default");
+                SendDlgItemMessageW(window, 649, BM_SETCHECK, BST_CHECKED, 0);
+                Command(window, IDOK); break;
+            case 12: Command(window, IDOK); break;
+            default: RequireTemplate(false, "unexpected editor activation");
+            }
+        });
+        RequireTemplate(TemplateEditor::CreateFromRules(nullptr, GetModuleHandleW(nullptr), rule.appPath, rule.appName, rules),
+            "template UI did not save");
+        RequireTemplate(step == 13, "template UI script was incomplete");
+    }
+    RulePresets::TemplateDocument saved;
+    RequireTemplate(RulePresets::ReadTemplate(dir.File(L"created.ini"), saved) == ERROR_SUCCESS &&
+        saved.rules.size() == 1 && saved.rules.front().rule.name == L"Custom caption" &&
+        saved.settings.at(L"autowithoutsignature") == L"1" &&
+        saved.discovery.at(L"drives") == L"fixed;D:" && saved.discovery.at(L"programfiles") == L"Vendor\\example.exe;Vendor\\*\\helper.exe",
+        "template UI did not preserve edited rules or search settings");
+    RequireTemplate(rule.name == L"HTTPS" && rule.appPath == rules.front().appPath, "template UI mutated application rules");
+    for (UiLang language : {UiLang::Russian, UiLang::Arabic, UiLang::Chinese}) {
+        SetUiLang(language);
+        bool requested = false, opened = false;
+        WindowScript script([&](HWND window) {
+            Layout(window);
+            if (GetDlgItem(window, 620)) {
+                DiscoveryRoots(window);
+                Snapshot(window, 40 + static_cast<unsigned>(language));
+                opened = true;
+                Command(window, IDCANCEL);
+            } else if (!requested) {
+                requested = true;
+                Command(window, 685);
+            } else Command(window, IDCANCEL);
+        });
+        RequireTemplate(!TemplateEditor::CreateFromRules(nullptr, GetModuleHandleW(nullptr), rule.appPath, rule.appName, rules),
+            "cancelled template UI saved a template");
+        RequireTemplate(opened, "localized discovery editor was not checked");
+    }
+    for (UiLang language : {UiLang::Russian, UiLang::English}) {
+        SetUiLang(language);
+        RuleStore store;
+        store.Add(rule);
+        bool opened = false;
+        WindowScript script([&](HWND window) {
+            Layout(window);
+            if (GetDlgItem(window, 680)) {
+                opened = true;
+                Command(window, IDCANCEL);
+                return;
+            }
+            if (opened) {
+                Command(window, IDCANCEL);
+                return;
+            }
+            const std::wstring caption = LoadStringRes(IDS_TEMPLATE_FROM_RULES);
+            RequireTemplate(!FindWindowExW(window, nullptr, L"Button", caption.c_str()),
+                "create-template button was not removed");
+            HWND link = GetDlgItem(window, 422);
+            wchar_t className[32]{};
+            GetClassNameW(link, className, static_cast<int>(std::size(className)));
+            RequireTemplate(link && wcscmp(className, WC_LINK) == 0 && IsWindowVisible(link) &&
+                (GetWindowLongPtrW(link, GWL_STYLE) & WS_TABSTOP),
+                "create-template link is missing or cannot receive keyboard focus");
+            LITEM item{};
+            item.mask = LIF_ITEMINDEX | LIF_STATE;
+            item.stateMask = LIS_ENABLED;
+            RequireTemplate(SendMessageW(link, LM_GETITEM, 0, reinterpret_cast<LPARAM>(&item)) &&
+                (item.state & LIS_ENABLED), "create-template control does not contain an enabled link");
+            RECT bounds{}, ok{}, cancel{}, client{};
+            GetWindowRect(link, &bounds);
+            GetWindowRect(GetDlgItem(window, IDOK), &ok);
+            GetWindowRect(GetDlgItem(window, IDCANCEL), &cancel);
+            GetClientRect(window, &client);
+            MapWindowPoints(window, nullptr, reinterpret_cast<POINT*>(&client), 2);
+            RequireTemplate(bounds.left - client.left == client.right - cancel.right && bounds.right < ok.left &&
+                bounds.bottom == ok.bottom && bounds.bottom == cancel.bottom,
+                "create-template link does not align with the footer margins");
+            SIZE ideal{};
+            SendMessageW(link, LM_GETIDEALSIZE, bounds.right - bounds.left, reinterpret_cast<LPARAM>(&ideal));
+            RequireTemplate(ideal.cy > 0 && ideal.cy <= bounds.bottom - bounds.top,
+                "create-template link caption is clipped");
+            Snapshot(window, 20 + static_cast<unsigned>(CurrentUiLang()));
+            NMLINK notification{};
+            notification.hdr = {link, static_cast<UINT_PTR>(GetDlgCtrlID(link)),
+                language == UiLang::Russian ? NM_CLICK : NM_RETURN};
+            SendMessageW(window, WM_NOTIFY, notification.hdr.idFrom, reinterpret_cast<LPARAM>(&notification));
+            RequireTemplate(opened, "create-template link did not open the template editor");
+            Command(window, IDCANCEL);
+        });
+        RequireTemplate(!AppRulesEditor::Run(nullptr, GetModuleHandleW(nullptr), store, rule.appPath, rule.appName),
+            "cancelled application editor saved changes");
+        RequireTemplate(script.calls >= 2, "application rule editor link probe was incomplete");
+    }
+    SetUiLang(UiLang::English);
+    {
+        WindowScript script([](HWND window) {
+            Layout(window);
+            RequireTemplate(ListView_GetItemCount(GetDlgItem(window, 701)) == 1, "template manager list missing");
+            Command(window, IDOK);
+        });
+        TemplateEditor::Run(nullptr, GetModuleHandleW(nullptr));
+    }
+    PresetCatalogProbe::defaultDirectory = previous;
+}
+
+} // анонимное пространство имён
+
+void TestTemplateEditor() {
+    const UiLang previous = CurrentUiLang();
+    SetUiLang(UiLang::English);
+    ShippedRoundTrips();
+    FromApplicationRules();
+    SignaturePolicy();
+    Resources();
+    Windows();
+    SetUiLang(previous);
+    RequireTemplate(RulePresets::Load() == ERROR_SUCCESS, "cannot restore shipped catalog after editor tests");
+    std::cout << "Template editor tests passed\n";
+}

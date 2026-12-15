@@ -4,6 +4,7 @@
 #include "ingest_work_probe.h"
 #include "preset_catalog_probe.h"
 #include "rule_generator_probe.h"
+#include "template_editor_tests.h"
 
 #include <cstdlib>
 #include <iostream>
@@ -749,6 +750,66 @@ struct AppStorageTestAccess {
         Complete(f.app);
         CheckAuto(Ingest::Instance().IsPending(id) && f.app.queue_.size() == 1 &&
                   f.app.rules_.Count() == 0 && verdicts.empty(), "fallback lost or answered a request");
+    }
+
+    static void OptionalSignature(const std::wstring& path) {
+        TempDirectory dir;
+        Rule rule;
+        rule.appPath = path; rule.appName = L"Unsigned application"; rule.autoName = true;
+        rule.conds = CondProto | CondDirection | CondRemotePort;
+        rule.proto = Proto::Tcp; rule.dir = Dir::Out; rule.remotePorts = {{443, 443}};
+        RulePresets::TemplateDocument optional;
+        CheckAuto(RulePresets::TemplateFromRules(path, rule.appName, std::span(&rule, 1), optional) == ERROR_SUCCESS,
+                  "cannot create optional-signature automatic fixture");
+        auto strict = optional;
+        strict.settings[L"order"] = L"0";
+        strict.rules.front().rule.action = RuleAction::Drop;
+        CheckAuto(RulePresets::SaveTemplate(dir.File(L"strict.ini"), strict) == ERROR_SUCCESS,
+                  "cannot save strict automatic fixture");
+        optional.settings[L"autowithoutsignature"] = L"1";
+        optional.settings[L"order"] = L"1";
+        CheckAuto(RulePresets::SaveTemplate(dir.File(L"optional.ini"), optional) == ERROR_SUCCESS,
+                  "cannot save optional-signature automatic fixture");
+        Disabled(path);
+        {
+            Fixture f;
+            CheckAuto(Settings::SetBool(Settings::Key::kAutoCreatePresetRules, true), "setting write failed");
+            const auto id = IngestTestAccess::Park(Ingest::Instance(), path, 93, 40093);
+            f.app.DrainIngest();
+            const auto rules = f.app.rules_.ForApp(path);
+            CheckAuto(!Ingest::Instance().IsPending(id) && f.app.queue_.empty() &&
+                      !f.app.autoSignature_ && f.app.autoRequests_.empty() && rules.size() == 1 &&
+                      rules.front().action == RuleAction::Allow && verdicts.size() == 1,
+                      "optional template required a signature or applied a strict template");
+        }
+        {
+            Fixture f;
+            const auto id = IngestTestAccess::Park(Ingest::Instance(), path, 94, 40094, 0, 80);
+            f.app.DrainIngest();
+            CheckAuto(Ingest::Instance().IsPending(id) && f.app.queue_.size() == 1 &&
+                      !f.app.autoSignature_ && f.app.rules_.Count() == 0 && verdicts.empty(),
+                      "optional-signature template ignored connection conditions");
+        }
+        {
+            Fixture f;
+            CheckAuto(Settings::SetBool(Settings::Key::kAutoCreatePresetRules, false), "setting write failed");
+            const auto first = IngestTestAccess::Park(Ingest::Instance(), path, 95, 40095);
+            f.app.DrainIngest();
+            // После тайм-аута запрос остаётся на ручном решении даже при включении автоматики.
+            f.app.autoManualRequestIds_.insert(first);
+            CheckAuto(Settings::SetBool(Settings::Key::kAutoCreatePresetRules, true), "setting write failed");
+            const auto second = IngestTestAccess::Park(Ingest::Instance(), path, 96, 40096);
+            f.app.DrainIngest();
+            CheckAuto(Ingest::Instance().IsPending(first) && Ingest::Instance().IsPending(second) &&
+                      f.app.queue_.size() == 2 && !f.app.autoSignature_ && f.app.rules_.Count() == 0 && verdicts.empty(),
+                      "optional-signature rule closed an existing manual request");
+        }
+        optional.settings[L"autowithoutsignature"] = L"0";
+        CheckAuto(RulePresets::SaveTemplate(dir.File(L"optional.ini"), optional) == ERROR_SUCCESS,
+                  "cannot restore signature requirement");
+        ManualFallback(path, true);
+        CheckAuto(DeleteFileW(dir.File(L"strict.ini").c_str()) && DeleteFileW(dir.File(L"optional.ini").c_str()) &&
+                  RulePresets::Load() == ERROR_SUCCESS, "cannot restore catalog after optional-signature test");
     }
 
     static void DisabledDuringCheck(const std::wstring& signedPath) {
@@ -2339,7 +2400,7 @@ void TestExternalPresetCatalog() {
             replace(sample, L"198.51.100.0/24", L"198.51.100.0/99"),
             replace(sample, L"Example\\external-only.exe", L"..\\external-only.exe"),
             replace(sample, L"Name=caption", L"Name=missing"),
-            replace(sample, L"Generate=1", L"Generate=1\nAutoWithoutSignature=1"),
+            replace(sample, L"Generate=1", L"Generate=1\nAutoWithoutSignature=2"),
             sample + L"[Rule.1]\nAction=allow\n"}) {
         write(file, invalid);
         CheckAuto(RulePresets::Load(dir.path) == ERROR_BAD_FORMAT, "malformed template was accepted");
@@ -2550,6 +2611,10 @@ void TestExternalPresetCatalog() {
 
 int main(int argc, char** argv) {
     CheckAuto(RulePresets::Load() == ERROR_SUCCESS, "cannot load external presets");
+    if (argc == 2 && std::string(argv[1]) == "--template-editor-only") {
+        TestTemplateEditor();
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--templates-only") {
         TestExternalPresetCatalog();
         return 0;
@@ -2757,6 +2822,7 @@ int main(int argc, char** argv) {
     const std::wstring package = TestWindowsStorePath();
     if (!package.empty()) AppStorageTestAccess::SignedPackage(package);
     else std::cout << "package automatic rules test skipped: Microsoft Store not found\n";
+    AppStorageTestAccess::OptionalSignature(unsignedPath);
     AppStorageTestAccess::ManualFallback(unsignedPath, true);
     AppStorageTestAccess::ManualFallback(unknownPath, false);
     AppStorageTestAccess::DisabledDuringCheck(signedPath);

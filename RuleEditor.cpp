@@ -137,6 +137,7 @@ public:
     Rule work;
     bool editing = false;
     bool topmost = false;
+    bool templateRule = false, serviceBindingAvailable = false, serviceBinding = false;
     std::wstring payloadBase64;
     bool inheritanceAvailable = false;
     RuleInheritance inheritance = RuleInheritance::Default;
@@ -144,7 +145,8 @@ public:
 protected:
     enum {
         IDC_CONDS = 300, IDC_HINT, IDC_APP, IDC_SCOPE, IDC_EXPLAIN,
-        IDC_NAME, IDC_AUTONAME, IDC_COPY, IDC_PASTE, IDC_PAYLOAD, IDC_INHERITANCE, IDC_INHERITANCE_NEVER
+        IDC_NAME, IDC_AUTONAME, IDC_COPY, IDC_PASTE, IDC_PAYLOAD, IDC_INHERITANCE, IDC_INHERITANCE_NEVER,
+        IDC_TEMPLATE_BINDING
     };
 
     bool ModernStyle() const override { return true; }
@@ -172,6 +174,7 @@ protected:
             : work.isPostApp() ? IDS_RED_POSTAPP_NOTE : IDS_RED_APP_NOTE);
         // Значок берётся из самого файла: одноимённые программы в разных
         // каталогах иначе не различить, а правило привязано именно к пути.
+        if (templateRule) { app = work.appName; desc = LoadStringRes(IDS_TEMPLATE_RULE_NOTE); }
         SetHeaderApp(work.isInterface() ? std::wstring() : work.appPath, app, desc);
 
         const int x = m.margin();
@@ -259,6 +262,11 @@ protected:
         Link(x, y, w, explainH, IDC_EXPLAIN);
         y += explainH + m.section();
 
+        if (serviceBindingAvailable) {
+            Check(LoadStringRes(IDS_TEMPLATE_BIND_SERVICES), x, y, w, m.checkH(), IDC_TEMPLATE_BINDING);
+            SetChecked(IDC_TEMPLATE_BINDING, serviceBinding);
+            y += m.checkH() + m.gap();
+        }
         Label(LoadStringRes(IDS_RED_STEP4), x, y, w, m.labelH());
         y += m.labelH() + m.gapS();
         Edit(L"", x, y, w, m.editH(), IDC_NAME);
@@ -286,6 +294,11 @@ protected:
             return true;
         }
         switch (id) {
+        case IDC_TEMPLATE_BINDING:
+            serviceBinding = Checked(IDC_TEMPLATE_BINDING);
+            if (serviceBinding) work.services.clear();
+            RefreshConds(); RefreshExplain();
+            return true;
         case IDC_AUTONAME:
             work.autoName = Checked(IDC_AUTONAME);
             if (!work.autoName) work.name = Text(IDC_NAME);
@@ -305,6 +318,7 @@ protected:
             const int          prio  = work.priority;
             const bool         enabled = work.enabled;
             work = c;
+            if (serviceBindingAvailable) { serviceBinding = false; SetChecked(IDC_TEMPLATE_BINDING, false); }
             work.id       = id2;
             work.scope    = scope;
             work.appPath  = path;
@@ -326,6 +340,9 @@ protected:
             (hdr->code == NM_CLICK || hdr->code == NM_RETURN)) {
             auto* link = reinterpret_cast<PNMLINK>(hdr);
             if (RuleDialogs::FollowLink(hwnd(), inst(), work, link->item.szID)) {
+                if (serviceBindingAvailable && wcscmp(link->item.szID, RuleLink::kService) == 0) {
+                    serviceBinding = false; SetChecked(IDC_TEMPLATE_BINDING, false);
+                }
                 RefreshConds();
                 RefreshExplain();
             }
@@ -390,6 +407,10 @@ protected:
             std::wstring n = Text(IDC_NAME);
             work.name = n.empty() ? work.BuildAutoName() : n;
         }
+        if (serviceBindingAvailable) {
+            serviceBinding = Checked(IDC_TEMPLATE_BINDING);
+            if (serviceBinding) work.services.clear();
+        }
         NormalizeRuleConds(work);
         work.SyncName();
         return true;
@@ -414,6 +435,7 @@ private:
             line = LoadStringRes(IDS_RED_ALL_PROCESSES);
         else
             line = work.appPath.empty() ? LoadStringRes(IDS_RED_PATH_UNAVAILABLE) : work.appPath;
+        if (templateRule) line = LoadStringRes(IDS_TEMPLATE_RULE_NOTE);
         SetText(IDC_APP, line);
         SetText(IDC_SCOPE, RuleScopeLine(work));
         loading_ = false;
@@ -440,7 +462,8 @@ private:
         for (int i = 0; i < CondCount(); ++i) {
             const uint32_t flag = conds_[i].flag;
             ListView_SetCheckState(lv, i, (work.conds & flag) ? TRUE : FALSE);
-            const std::wstring v = CondValueText(work, flag);
+            const std::wstring v = serviceBindingAvailable && serviceBinding && flag == CondService
+                ? LoadStringRes(IDS_TEMPLATE_BIND_SERVICES) : CondValueText(work, flag);
             ListView_SetItemText(lv, i, 1, const_cast<LPWSTR>(v.c_str()));
         }
         SendMessageW(lv, WM_SETREDRAW, TRUE, 0);
@@ -505,7 +528,7 @@ private:
             break;
         case CondService:
             // Отмена выбора не должна включать условие «любой сервис».
-            if (work.services.empty() &&
+            if (!(serviceBindingAvailable && serviceBinding) && work.services.empty() &&
                 !RuleDialogs::ChooseServices(hwnd(), inst(), work.services))
                 work.conds &= ~flag;
             break;
@@ -544,12 +567,16 @@ private:
 } // namespace
 
 bool RuleEditor::Run(HWND owner, HINSTANCE inst, Rule& rule, bool editing,
-                     std::span<const uint8_t> payload, RuleInheritance* inheritance, bool topmost) {
+                     std::span<const uint8_t> payload, RuleInheritance* inheritance, bool topmost,
+                     bool* templateServiceBinding, bool templateRule) {
     Editor d;
     d.work = rule;
     NormalizeRuleConds(d.work);
     d.editing = editing;
     d.topmost = topmost;
+    d.templateRule = templateRule;
+    d.serviceBindingAvailable = templateServiceBinding != nullptr;
+    if (templateServiceBinding) d.serviceBinding = *templateServiceBinding;
     d.inheritanceAvailable = inheritance && rule.scope == RuleScope::App &&
                              RuleStore::CanSetInheritance(rule.appPath);
     if (d.inheritanceAvailable) d.inheritance = *inheritance;
@@ -558,11 +585,12 @@ bool RuleEditor::Run(HWND owner, HINSTANCE inst, Rule& rule, bool editing,
     const int height = 756 + (d.work.isPostApp() ? 20 : 0) +
         (d.work.isInterface() ? 0 : 20) +
         (d.payloadBase64.empty() ? 0 : kPayloadSectionHeight) +
-        (d.inheritanceAvailable ? 80 : 0);
+        (d.inheritanceAvailable ? 80 : 0) + (d.serviceBindingAvailable ? 25 : 0);
     if (!d.Run(owner, inst, editing ? LoadStringRes(IDS_RED_TITLE_EDIT) : LoadStringRes(IDS_RED_TITLE_CREATE),
                 560, height))
         return false;
     rule = std::move(d.work);
+    if (templateServiceBinding) *templateServiceBinding = d.serviceBinding;
     if (d.inheritanceAvailable) *inheritance = d.inheritance;
     return true;
 }

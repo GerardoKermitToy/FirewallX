@@ -107,12 +107,17 @@ bool VerifyCatalog(const std::wstring& path, HANDLE file, PCWSTR algorithm) {
 
 } // анонимное пространство имён
 
-TrustedFile::TrustedFile(const std::wstring& path) {
+TrustedFile::TrustedFile(const std::wstring& path, bool verifySignature) {
     if (path.empty()) return;
     file_ = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file_ == INVALID_HANDLE_VALUE) return;
-    if (GetFileType(file_) != FILE_TYPE_DISK) return;
+    if (GetFileType(file_) != FILE_TYPE_DISK) {
+        CloseHandle(file_);
+        file_ = INVALID_HANDLE_VALUE;
+        return;
+    }
+    if (!verifySignature) return;
 
     const LONG embedded = VerifyEmbedded(path, file_);
     if (embedded == 0) {

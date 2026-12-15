@@ -1,3 +1,4 @@
+#include "TemplateEditor.h"
 #include "AppRulesEditor.h"
 #include "FileSignature.h"
 #include "RuleDialogs.h"
@@ -41,6 +42,9 @@ public:
     bool originalExcludeTransit = false;
     bool reverseTraffic = false;
     bool originalReverseTraffic = false;
+    bool templateMode = false, serviceTemplate = false;
+    std::map<uint64_t, bool> templateBindings;
+    uint64_t nextTemplateId = 1;
     RuleStore* store = nullptr;
     AppSocksSetting socks;
     ~Editor() override { CancelSocks(); }
@@ -50,7 +54,8 @@ protected:
         IDC_LIST = 400, IDC_NEW, IDC_EDIT, IDC_DUP, IDC_DEL,
         IDC_UP, IDC_DOWN, IDC_ORDER, IDC_SCOPE, IDC_EXPLAIN, IDC_INHERITANCE, IDC_INHERITANCE_NEVER,
         IDC_PREFERRED_INTERFACE, IDC_EXCLUDE_TRANSIT, IDC_BLOCK_OTHER_INTERFACES, IDC_REVERSE_TRAFFIC,
-        IDC_SOCKS_ENABLE, IDC_SOCKS_ENDPOINT, IDC_SOCKS_IPV6, IDC_SOCKS_USERNAME, IDC_SOCKS_PASSWORD, IDC_SOCKS_READY
+        IDC_SOCKS_ENABLE, IDC_SOCKS_ENDPOINT, IDC_SOCKS_IPV6, IDC_SOCKS_USERNAME, IDC_SOCKS_PASSWORD, IDC_SOCKS_READY,
+        IDC_TEMPLATE_EXPORT
     };
 
     bool ModernStyle() const override { return true; }
@@ -85,7 +90,7 @@ protected:
 
         SetHeaderApp(interfaceGroup ? std::wstring() : appPath,
                      (global || postapp) ? LoadStringRes(headerStrId) : appName,
-                     LoadStringRes(descStrId));
+                     LoadStringRes(templateMode ? IDS_TEMPLATE_RULE_NOTE : descStrId));
 
         const int x = m.margin();
         const int w = clientW() - 2 * m.margin();
@@ -219,6 +224,18 @@ protected:
 
         Link(x, y, w, explainH, IDC_EXPLAIN);
         FitFooter(y + explainH + m.gap());
+        if (!templateMode && !global && !postapp && !interfaceGroup) {
+            const int linkMaxW = w - 2 * (m.btnW() + m.gap());
+            const std::wstring caption = L"<a>" + LoadStringRes(IDS_TEMPLATE_FROM_RULES) + L"</a>";
+            const HWND link = Add(WC_LINK, caption.c_str(), WS_TABSTOP | LWS_NOPREFIX, 0,
+                x, clientH() - m.margin() - m.btnH(), linkMaxW, m.btnH(), IDC_TEMPLATE_EXPORT);
+            SIZE size{};
+            SendMessageW(link, LM_GETIDEALSIZE, linkMaxW, reinterpret_cast<LPARAM>(&size));
+            const int linkH = std::min(m.btnH(), static_cast<int>(size.cy));
+            // Нижний отступ ссылки совпадает с отступом кнопок «ОК» и «Отмена».
+            SetWindowPos(link, nullptr, x, clientH() - m.margin() - linkH,
+                std::min(linkMaxW, static_cast<int>(size.cx) + m.Sc(4)), linkH, SWP_NOZORDER);
+        }
 
         Fill();
         if (!rules.empty()) {
@@ -345,10 +362,14 @@ protected:
             r.autoName = true;
             r.priority = static_cast<int>(rules.size());
             r.SyncName();
-            if (RuleEditor::Run(hwnd(), inst(), r, false, {},
-                                inheritanceAvailable ? &inheritance : nullptr)) {
+            if (templateMode) {
+                r.id = nextTemplateId++;
+                templateBindings[r.id] = serviceTemplate;
+            }
+            if (EditRule(r, false)) {
                 SyncInheritance();
                 rules.push_back(std::move(r));
+                if (templateMode) RenumberTemplateRules();
                 Fill();
                 SelectRow(static_cast<int>(rules.size()) - 1);
             }
@@ -358,8 +379,7 @@ protected:
             const int sel = Selected();
             if (sel < 0) return true;
             Rule& r = rules[static_cast<size_t>(sel)];
-            if (RuleEditor::Run(hwnd(), inst(), r, true, {},
-                                inheritanceAvailable ? &inheritance : nullptr)) {
+            if (EditRule(r, true)) {
                 SyncInheritance();
                 Fill();
                 SelectRow(sel);
@@ -370,10 +390,13 @@ protected:
             const int sel = Selected();
             if (sel < 0) return true;
             Rule r = rules[static_cast<size_t>(sel)];
-            r.id = 0;                                  // копия — новое правило
+            const bool binding = templateMode && templateBindings[r.id];
+            r.id = templateMode ? nextTemplateId++ : 0; // Копия — новое правило.
+            if (templateMode) templateBindings[r.id] = binding;
             if (r.autoName) r.SyncName();
             else            r.name += LoadStringRes(IDS_APPED_COPY_SUFFIX);
             rules.insert(rules.begin() + sel + 1, std::move(r));
+            if (templateMode) RenumberTemplateRules();
             Fill();
             SelectRow(sel + 1);
             return true;
@@ -388,6 +411,7 @@ protected:
             loading_ = true;
             SendMessageW(lv, WM_SETREDRAW, FALSE, 0);
             rules.erase(rules.begin() + sel);
+            if (templateMode) RenumberTemplateRules();
             interfaces_.Refresh(rules);
             ListView_DeleteItem(lv, sel);
             for (int row = sel; row < static_cast<int>(rules.size()); ++row) {
@@ -409,6 +433,7 @@ protected:
             const int dst = sel + (id == IDC_UP ? -1 : 1);
             if (dst < 0 || dst >= static_cast<int>(rules.size())) return true;
             std::swap(rules[static_cast<size_t>(sel)], rules[static_cast<size_t>(dst)]);
+            if (templateMode) RenumberTemplateRules();
             Fill();
             SelectRow(dst);
             return true;
@@ -420,6 +445,12 @@ protected:
     }
 
     bool OnNotify(LPNMHDR hdr, LRESULT& res) override {
+        if (hdr->idFrom == IDC_TEMPLATE_EXPORT &&
+            (hdr->code == NM_CLICK || hdr->code == NM_RETURN)) {
+            if (CanCancel()) TemplateEditor::CreateFromRules(hwnd(), inst(), appPath, appName, rules);
+            res = 0;
+            return true;
+        }
         if (hdr->idFrom == IDC_EXPLAIN &&
             (hdr->code == NM_CLICK || hdr->code == NM_RETURN)) {
             const int sel = Selected();
@@ -427,6 +458,8 @@ protected:
                 auto* link = reinterpret_cast<PNMLINK>(hdr);
                 Rule& r = rules[static_cast<size_t>(sel)];
                 if (RuleDialogs::FollowLink(hwnd(), inst(), r, link->item.szID)) {
+                    if (templateMode && wcscmp(link->item.szID, RuleLink::kService) == 0)
+                        templateBindings[r.id] = false;
                     if (r.autoName) r.SyncName();
                     Fill();
                     SelectRow(sel);
@@ -513,6 +546,19 @@ private:
     SocksProxy::Addresses socksAddresses_;
     DWORD socksError_ = ERROR_SUCCESS;
 
+    void RenumberTemplateRules() {
+        for (size_t i = 0; i < rules.size(); ++i) rules[i].priority = static_cast<int>(i);
+    }
+
+    bool EditRule(Rule& rule, bool editing) {
+        bool binding = templateMode && templateBindings[rule.id];
+        const bool accepted = RuleEditor::Run(hwnd(), inst(), rule, editing, {},
+            inheritanceAvailable ? &inheritance : nullptr, false,
+            serviceTemplate ? &binding : nullptr, templateMode);
+        if (accepted && templateMode) templateBindings[rule.id] = binding;
+        return accepted;
+    }
+
     void ShowSocksError(const std::wstring& error) {
         const auto text = error.empty() ? LoadStringResFmt(IDS_SOCKS_ERROR_FMT, ERROR_INVALID_STATE,
             FormatWinError(ERROR_INVALID_STATE).c_str()) : error;
@@ -547,7 +593,8 @@ private:
         Enable(IDC_PREFERRED_INTERFACE, !locked);
         SetChecked(IDC_BLOCK_OTHER_INTERFACES, socks.enabled ? socks.blockOtherInterfaces : blockOtherInterfaces);
         Enable(IDC_BLOCK_OTHER_INTERFACES, !busy && (socks.enabled || !preferredInterface.empty()));
-        const int editorControls[] = {IDOK, IDCANCEL, IDC_NEW, IDC_LIST, IDC_EXPLAIN, IDC_INHERITANCE, IDC_INHERITANCE_NEVER};
+        const int editorControls[] = {IDOK, IDCANCEL, IDC_NEW, IDC_LIST, IDC_EXPLAIN, IDC_TEMPLATE_EXPORT,
+            IDC_INHERITANCE, IDC_INHERITANCE_NEVER};
         for (int id : editorControls) Enable(id, !busy);
         SyncSelection();
         if (HMENU menu = GetSystemMenu(hwnd(), FALSE)) {
@@ -715,7 +762,7 @@ private:
         ListView_DeleteAllItems(lv);
         int row = 0;
         for (Rule& r : rules) {
-            r.priority = row;                   // приоритет = позиция в списке
+            if (!templateMode) r.priority = row; // Приоритет шаблона сохраняется до перестановки.
             NormalizeRuleConds(r);              // страховка после правок
             const std::wstring num = std::to_wstring(row + 1);
             LVITEMW it{};
@@ -743,6 +790,7 @@ private:
         Enable(IDC_DEL,  editable);
         Enable(IDC_UP,   editable && sel > 0);
         Enable(IDC_DOWN, editable && sel + 1 < static_cast<int>(rules.size()));
+        Enable(IDC_TEMPLATE_EXPORT, !rules.empty() && CanCancel());
 
         if (has) {
             const Rule& r = rules[static_cast<size_t>(sel)];
@@ -789,6 +837,42 @@ void AppRulesEditor::SetInterfaceBindingTestHandler(void (*handler)(const std::w
     bindingTestHandler = handler;
 }
 #endif
+
+bool AppRulesEditor::EditTemplate(HWND owner, HINSTANCE inst, RulePresets::TemplateDocument& document) {
+    Editor dialog;
+    dialog.templateMode = true;
+    const auto host = document.settings.find(L"host");
+    const std::wstring type = host == document.settings.end() ? L"app" : host->second;
+    dialog.serviceTemplate = type == L"service" || type == L"app_service" || type == L"system_service_group";
+    dialog.postapp = type == L"postapp_pid_zero";
+    dialog.appName = RulePresets::TemplateText(document, document.settings.at(L"id"));
+    for (const auto& item : document.rules) {
+        Rule rule = item.rule;
+        rule.appName = dialog.appName;
+        dialog.nextTemplateId = std::max(dialog.nextTemplateId, rule.id + 1);
+        dialog.templateBindings[rule.id] = item.bindServices;
+        dialog.rules.push_back(std::move(rule));
+    }
+    if (!dialog.Run(owner, inst, LoadStringRes(IDS_TEMPLATE_RULES), 640, 616)) return false;
+    std::vector<RulePresets::TemplateRule> result;
+    for (auto& rule : dialog.rules) {
+        const auto original = std::find_if(document.rules.begin(), document.rules.end(), [&](const auto& item) {
+            return item.rule.id == rule.id;
+        });
+        RulePresets::TemplateRule item;
+        if (original != document.rules.end()) {
+            item.nameKey = original->nameKey;
+            item.originalName = original->originalName;
+        }
+        rule.appPath.clear();
+        rule.appName.clear();
+        item.bindServices = dialog.templateBindings[rule.id];
+        item.rule = std::move(rule);
+        result.push_back(std::move(item));
+    }
+    document.rules = std::move(result);
+    return true;
+}
 
 bool AppRulesEditor::Run(HWND owner, HINSTANCE inst, RuleStore& store,
                          const std::wstring& appPath, const std::wstring& appName,

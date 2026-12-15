@@ -368,22 +368,29 @@ Result VerifyCandidates(const std::vector<std::wstring>& paths,
             fileKeys.insert(FoldCaseCopy(service.dll)).second)
             files.push_back(service.dll);
     std::unordered_map<std::wstring, bool> trusted;
+    std::unordered_set<std::wstring> availableImages;
     if (progress) progress(0, files.size());
     for (size_t i = 0; i < files.size(); ++i) {
         if (cancel.load(std::memory_order_relaxed)) break;
         const std::wstring key = FoldCaseCopy(files[i]);
-        // DLL не нужна, если все использующие её образы уже не прошли проверку.
+        // DLL нужна и для неподписанного EXE, если шаблон разрешает такой образ.
         const bool needed = i < imageCount || std::any_of(services.begin(), services.end(),
             [&](const ServiceCandidate& service) {
-                if (!EqualNoCase(service.dll, files[i])) return false;
-                const auto host = trusted.find(FoldCaseCopy(service.image));
-                return host != trusted.end() && host->second;
+                return EqualNoCase(service.dll, files[i]) &&
+                    availableImages.contains(FoldCaseCopy(service.image));
             });
         bool valid = false;
         if (needed) {
-            FileSignature::TrustedFile file(files[i]);
+            const bool verifySignature = i >= imageCount || RulePresets::RequiresSignature(FileName(files[i])) ||
+                std::any_of(services.begin(), services.end(), [&](const ServiceCandidate& service) {
+                    return EqualNoCase(service.dll, files[i]);
+                });
+            FileSignature::TrustedFile file(files[i], verifySignature);
             valid = static_cast<bool>(file);
-            if (valid) result.files.push_back(std::move(file));
+            const bool usableImage = i < imageCount && file.available() &&
+                (valid || RulePresets::CanGenerateWithoutSignature(FileName(files[i])));
+            if (usableImage) availableImages.insert(key);
+            if (valid || usableImage) result.files.push_back(std::move(file));
         }
         trusted.emplace(key, valid);
         if (progress) progress(i + 1, files.size());
@@ -400,13 +407,13 @@ Result VerifyCandidates(const std::vector<std::wstring>& paths,
             result.files.clear();
             return result;
         }
-        if (RulePresets::ExcludedFromGeneration(path) || !trusted[FoldCaseCopy(path)]) continue;
+        if (RulePresets::ExcludedFromGeneration(path) || !availableImages.contains(FoldCaseCopy(path))) continue;
         std::vector<ServiceEntry> verified;
         for (const auto& service : services)
             if (EqualNoCase(service.image, path) &&
                 (service.dll.empty() || trusted[FoldCaseCopy(service.dll)]))
                 verified.push_back(service.entry);
-        auto rules = RulePresets::Generate(path, verified);
+        auto rules = RulePresets::Generate(path, verified, trusted[FoldCaseCopy(path)]);
         result.rules.insert(result.rules.end(), std::make_move_iterator(rules.begin()),
                             std::make_move_iterator(rules.end()));
     }

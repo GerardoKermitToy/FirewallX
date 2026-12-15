@@ -192,6 +192,9 @@ add_executable(FirewallX WIN32
     AddressImport.cpp
     RuleEditor.cpp
     AppRulesEditor.cpp
+    TemplateEditor.cpp
+    RuleTemplate.h
+    TemplateEditor.h
     AllRulesWindow.cpp
     SettingsWindow.cpp
     DebugWindow.cpp
@@ -453,7 +456,7 @@ if(FIREWALLX_BUILD_TESTS)
     # Тест использует настоящий App, но не вызывает Init и не запускает драйвер.
     get_target_property(tray_storage_sources FirewallX SOURCES)
     list(REMOVE_ITEM tray_storage_sources main.cpp firewall.rc)
-    add_executable(auto_rules_tests tests/auto_rules_tests.cpp
+    add_executable(auto_rules_tests tests/auto_rules_tests.cpp tests/template_editor_tests.cpp
         ${tray_storage_sources} rules_matching_tests.rc)
     foreach(property INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS LINK_OPTIONS LINK_LIBRARIES)
         get_target_property(value FirewallX ${property})
@@ -462,6 +465,8 @@ if(FIREWALLX_BUILD_TESTS)
     target_compile_definitions(auto_rules_tests PRIVATE FIREWALLX_TEST_VERDICTS)
     add_dependencies(auto_rules_tests firewallx_templates)
     add_test(NAME auto_rules COMMAND auto_rules_tests)
+    add_test(NAME template_editor COMMAND auto_rules_tests --template-editor-only)
+    set_tests_properties(template_editor PROPERTIES TIMEOUT 90 LABELS "no-driver" RESOURCE_LOCK firewallx_ui)
     add_test(NAME external_templates COMMAND auto_rules_tests --templates-only)
     set_tests_properties(external_templates PROPERTIES TIMEOUT 60 LABELS "no-driver" RESOURCE_LOCK firewallx_ui)
     set_tests_properties(auto_rules PROPERTIES TIMEOUT 60 RESOURCE_LOCK firewallx_ui)
@@ -680,6 +685,7 @@ if(FIREWALLX_BUILD_TESTS)
         AskQueue.cpp
         RuleEditor.cpp
         AppRulesEditor.cpp
+        TemplateEditor.cpp
         RuleDialogs.cpp
         AddressImport.cpp
         RulePresets.cpp

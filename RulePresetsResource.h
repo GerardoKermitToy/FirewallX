@@ -114,6 +114,45 @@
 #define IDS_IP_BLACKLIST_READ_ERROR            2373
 #define IDS_IP_BLACKLIST_SAVE_ERROR            2374
 
+/* Встроенный редактор шаблонов; переводы в RulePresets.rc. */
+#define IDS_TEMPLATE_MANAGER                        2450
+#define IDS_TEMPLATE_FROM_RULES                     2451
+#define IDS_TEMPLATE_RULES                          2452
+#define IDS_TEMPLATE_SAVE                           2453
+#define IDS_TEMPLATE_DISCOVERY                      2454
+#define IDS_TEMPLATE_TRANSLATIONS                   2455
+#define IDS_TEMPLATE_ADVANCED                       2456
+#define IDS_TEMPLATE_FILE                           2457
+#define IDS_TEMPLATE_FOLDER                         2458
+#define IDS_TEMPLATE_PATHS                          2459
+#define IDS_TEMPLATE_KEY                            2460
+#define IDS_TEMPLATE_VALUE                          2461
+#define IDS_TEMPLATE_NEW_TITLE                      2462
+#define IDS_TEMPLATE_SYSTEM_DRIVE                   2463
+#define IDS_TEMPLATE_FIXED_DRIVES                   2464
+#define IDS_TEMPLATE_DRIVE_LETTERS                  2465
+#define IDS_TEMPLATE_REQUIRE_DLL                    2466
+#define IDS_TEMPLATE_AUTO_UNSIGNED                  2467
+#define IDS_TEMPLATE_BIND_SERVICES                  2468
+#define IDS_TEMPLATE_FIELDS                         2469
+#define IDS_TEMPLATE_ADVANCED_FIELDS                2470
+#define IDS_TEMPLATE_HOSTS                          2471
+#define IDS_TEMPLATE_ROOTS                          2472
+#define IDS_TEMPLATE_RULE_NOTE                      2473
+#define IDS_TEMPLATE_EDITOR_NOTE                    2474
+#define IDS_TEMPLATE_MANAGER_NOTE                   2475
+#define IDS_TEMPLATE_DISCOVERY_NOTE                 2476
+#define IDS_TEMPLATE_PATH_NOTE                      2477
+#define IDS_TEMPLATE_TRANSLATIONS_NOTE              2478
+#define IDS_TEMPLATE_ADVANCED_NOTE                  2479
+#define IDS_TEMPLATE_CONFLICT                       2480
+#define IDS_TEMPLATE_DISCARD                        2481
+#define IDS_TEMPLATE_INVALID                        2482
+#define IDS_TEMPLATE_SUMMARY                        2483
+#define IDS_TEMPLATE_ERROR_FMT                      2484
+#define IDS_TEMPLATE_RULE_FORMAT                    2485
+#define IDS_TEMPLATE_SERVICE_RULE_FORMAT            2486
+
 /* Название страны: база + (первая буква - 'A') * 26 + вторая буква - 'A'. */
 #define IDS_GEOIP_COUNTRY_BASE                 3000
 

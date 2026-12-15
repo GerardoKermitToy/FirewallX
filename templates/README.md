@@ -9,8 +9,70 @@ There is no shared translation file. The `templates` directory must be next to
 copies this directory next to the executable.
 
 All INI files are loaded before connecting to the service or starting a driver.
-Restart the application or service after editing the files. Changing the UI
+Saving in the built-in editor immediately updates the current process's catalog.
+After editing files externally, restart the application or service. Changing the UI
 language also reloads the templates. Existing saved rules are not changed.
+
+## Built-in editor
+
+Open **Rules → Template editor**. Find a template by title, INI filename or EXE name,
+create a new template, edit an existing one, or make a copy. A copy is saved to a new
+file without overwriting the original template.
+
+The template window provides:
+
+- the title in the current language, EXE filenames and the filename in `templates`;
+- a switch to include the template in automatic generation;
+- **Template rules** — the usual rule editor with conditions, actions, enabled
+  state, copying and reordering;
+- **Find applications** — drive and folder selection. Enter one relative path or
+  wildcard pattern per line for each folder; an empty list disables that folder;
+- **Translations** — language selection and editing of this INI's strings,
+  including name formats;
+- **Advanced** — owner type, suggestion order, services, generation exclusions,
+  EXE signature requirements, DLL verification and name-format keys.
+
+For a service template, each rule's editor can use the services selected by the
+parent template or the rule's own service list. Special shipped template types are
+preserved. Global rules and interface rule groups are not converted into
+application templates.
+
+### Creating a template from application rules
+
+Open the application's rule editor and choose **Create template…**. The current
+rule list is copied into a new document, including changes not yet saved to the
+rule database. Remove unwanted rules or edit their conditions before saving the
+template. The source application's rules are not changed, including on cancellation.
+
+Actions, custom names and automatic naming, enabled state, ordering, every
+condition value and its enabled flag are preserved. Database IDs, the owner's
+full path, inheritance, preferred-interface settings and SOCKS proxy settings are
+not individual rule properties and are not copied. An interface condition inside
+a rule is preserved.
+
+EXE names are taken from the application. Discovery is prefilled with a relative
+path under a Windows known folder or the drive root, with the source drive letter
+explicitly selected. These settings can be edited. Signature verification is on by
+default; **Advanced → Allow automatic creation without an EXE signature** disables
+that requirement for this template in generation and automatic connection rules.
+The editor neither starts generation nor applies the template to existing rules.
+User-entered names in a new template are saved in the current language; additional
+translations can be added separately.
+
+### Saving and cancellation
+
+Files are written only when **Save** is selected. The entire catalog, including
+other INI files, is validated first. Failure replaces neither the original file
+nor the active catalog. Writes use a temporary file, and source files changed
+outside the editor are not overwritten. A new document never replaces an existing
+file with the same name. Discarding unsaved changes requires confirmation.
+
+The editor preserves all language sections, including languages not listed in the
+UI, special settings, and the original encoding and BOM. Saving normalizes INI
+formatting and key order; comments are not preserved. Successful saves immediately
+update the current process's catalog. A separately running service reloads its own
+templates on its next startup.
+
 
 ## File format
 
@@ -31,14 +93,14 @@ There are no built-in fallback templates if the directory is missing or empty.
 | Key | Value |
 | --- | --- |
 | `Id` | Template title key in this file's language sections. Variants of the same set may reuse it. |
-| `Order` | Optional suggestion order: lower numbers come first. Automatic creation selects the first match. Unspecified values follow explicitly ordered templates; equal values are ordered by filename. This is not a rule priority. |
+| `Order` | Optional suggestion order: lower numbers come first. Automatic creation selects the first matching template allowing an unsigned EXE; if none does, it verifies the signature and uses the first match. Unspecified values follow explicitly ordered templates; equal values are ordered by filename. This is not a rule priority. |
 | `Host` | Owner type listed below. |
 | `Executables` | Case-insensitive EXE names separated by `;`. Not needed for `postapp_pid_zero`. |
 | `Services` | SCM service names or `*` patterns separated by `;`. Required for `service`, `app_service`, and `system_service_group`; otherwise omitted. This selects the template owner, not an individual rule's service list. |
 | `Rules` | Number of sections `[Rule.1]` … `[Rule.N]`, from 1 to 4096. |
 | `RequireServiceDll` | Defaults to `0`. Set to `1` to require a service DLL for signature verification during generation, even if SCM reports a separate process. |
 | `Generate` | `1` includes the template in generation; `0` offers it only for matching connections. Defaults to `1`. |
-| `AutoWithoutSignature` | Defaults to `0`. `1` is allowed only for the existing `postapp_pid_zero` type: automatic creation without a file whose signature can be checked. |
+| `AutoWithoutSignature` | Defaults to `0`: a trusted EXE signature is required for automatic creation and generation. `1` permits this template without EXE signature verification; other templates for the same filename still require their own checks. Also enables the existing fileless `postapp_pid_zero` automatic rules. |
 | `ExcludeFromGeneration` | Optional EXE names separated by `;`, excluded from generation but still eligible for interactive suggestions. |
 | `NameFormat` | Ordinary rule-name format key: two `%s` placeholders for the template title and rule caption. Not required if all rules use `AutoName=1`. |
 | `ServiceNameFormat` | Rule-name format key for `service` and `app_service`: three `%s` placeholders for the template title, service name, and rule caption. Not required if all rules use `AutoName=1`. |
@@ -261,9 +323,11 @@ junctions, symbolic links, mounted-volume directories, and other reparse points
 are not followed by the pattern search. Inaccessible paths are skipped; the
 generator does not bypass directory permissions. Duplicate patterns are searched
 once, and duplicate files are verified once. Standard searches through system
-directories, App Paths, and service configuration run independently. Trusted
-signature checks still apply before generation; a matching path alone is not
-sufficient to create a rule.
+directories, App Paths, and service configuration run independently. Trusted EXE
+signature checks apply unless that individual template sets `AutoWithoutSignature=1`.
+Only enable this for applications you trust: names and discovery paths do not
+prove a file's origin. Service DLL signature checks and service-owner matching
+are not disabled by this option; unavailable files are still rejected.
 
 ## `[Strings.XXXX]`
 

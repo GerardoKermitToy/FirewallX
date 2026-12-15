@@ -1,4 +1,6 @@
 #include "RulePresets.h"
+#include "RuleTemplate.h"
+#include <shlobj.h>
 #include "RuleDialogs.h"
 #include "StringRes.h"
 #include "SystemInfo.h"
@@ -105,7 +107,7 @@ bool Boolean(Fields& fields, const wchar_t* key, bool& result) {
     return true;
 }
 
-DWORD ReadIni(const std::wstring& path, Ini& ini) {
+DWORD ReadIni(const std::wstring& path, Ini& ini, std::string* original = nullptr) {
     HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return GetLastError();
@@ -165,6 +167,7 @@ DWORD ReadIni(const std::wstring& path, Ini& ini) {
             if (key.empty() || !fields->emplace(key, Trim(line.substr(equal + 1))).second) return ERROR_BAD_FORMAT;
         }
     }
+    if (original) *original = std::move(bytes);
     return ERROR_SUCCESS;
 }
 
@@ -412,8 +415,7 @@ bool ParseFile(Ini ini, Data::Catalog& data, NetworkCache& networks, WORD select
         !Boolean(fields, L"generate", preset.generate) ||
         !Boolean(fields, L"autowithoutsignature", preset.autoWithoutSignature) ||
         !Boolean(fields, L"requireservicedll", preset.requireServiceDll)) return false;
-    if (preset.id.empty() || (preset.host != Data::Host::PostAppPidZero && preset.executables.empty()) ||
-        (preset.autoWithoutSignature && preset.host != Data::Host::PostAppPidZero)) return false;
+    if (preset.id.empty() || (preset.host != Data::Host::PostAppPidZero && preset.executables.empty())) return false;
     const bool serviceHost = preset.host == Data::Host::Service || preset.host == Data::Host::AppService ||
         preset.host == Data::Host::SystemServiceGroup;
     if (serviceHost != !preset.services.empty() ||
@@ -690,21 +692,11 @@ bool RuleCovers(const Rule& wider, const Rule& narrower) {
 
 } // анонимное пространство имён
 
-DWORD Load(const std::wstring& directory, std::wstring* errorFile) {
-    // Повторные загрузки сериализованы, но читатели прежнего снимка не блокируются.
-    std::lock_guard lock(loadMutex);
-    if (errorFile) errorFile->clear();
-    std::wstring folder = directory.empty() ? ModuleDirFile(L"templates") : directory;
-#ifdef FIREWALLX_TEST_VERDICTS
-    if (directory.empty() && PresetCatalogProbe::defaultDirectory)
-        folder = *PresetCatalogProbe::defaultDirectory;
-#endif
-    const UiLang current = CurrentUiLang();
-    size_t languageCount = 0;
-    const UiLangInfo* languages = UiLangs(languageCount);
-    WORD language = MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US);
-    for (size_t i = 0; i < languageCount; ++i)
-        if (languages[i].lang == current) language = languages[i].winLangId;
+namespace {
+
+DWORD ReadCatalog(const std::wstring& folder, std::shared_ptr<Data::Catalog>& data,
+                  std::wstring* errorFile, const std::wstring& replacement = {},
+                  const Ini* replacementIni = nullptr) {
     WIN32_FIND_DATAW entry{};
     HANDLE find = FindFirstFileW((folder + L"\\*.ini").c_str(), &entry);
     std::vector<std::wstring> files;
@@ -725,14 +717,20 @@ DWORD Load(const std::wstring& directory, std::wstring* errorFile) {
             return error;
         }
     }
+    if (replacementIni && std::none_of(files.begin(), files.end(), [&](const auto& name) {
+            return EqualNoCase(name, replacement);
+        })) files.push_back(replacement);
     std::sort(files.begin(), files.end());
-    auto data = std::make_shared<Data::Catalog>();
+    data = std::make_shared<Data::Catalog>();
     data->presets.reserve(files.size());
     NetworkCache networks;
+    const WORD language = TemplateLanguage();
     for (const auto& file : files) {
         const std::wstring path = folder + L"\\" + file;
         Ini ini;
-        DWORD error = ReadIni(path, ini);
+        DWORD error = ERROR_SUCCESS;
+        if (replacementIni && EqualNoCase(file, replacement)) ini = *replacementIni;
+        else error = ReadIni(path, ini);
         if (error == ERROR_SUCCESS && !ParseFile(std::move(ini), *data, networks, language)) error = ERROR_BAD_FORMAT;
         if (error != ERROR_SUCCESS) {
             if (errorFile) *errorFile = path;
@@ -744,7 +742,337 @@ DWORD Load(const std::wstring& directory, std::wstring* errorFile) {
     });
     data->rules.shrink_to_fit();
     data->locations.shrink_to_fit();
+    return ERROR_SUCCESS;
+}
+
+} // анонимное пространство имён
+
+WORD TemplateLanguage() {
+    size_t count = 0;
+    const UiLangInfo* languages = UiLangs(count);
+    for (size_t i = 0; i < count; ++i)
+        if (languages[i].lang == CurrentUiLang()) return languages[i].winLangId;
+    return MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US);
+}
+
+std::wstring TemplateDirectory() {
+#ifdef FIREWALLX_TEST_VERDICTS
+    if (PresetCatalogProbe::defaultDirectory) return *PresetCatalogProbe::defaultDirectory;
+#endif
+    return ModuleDirFile(L"templates");
+}
+
+DWORD Load(const std::wstring& directory, std::wstring* errorFile) {
+    // Повторные загрузки сериализованы, но читатели прежнего снимка не блокируются.
+    std::lock_guard lock(loadMutex);
+    if (errorFile) errorFile->clear();
+    std::shared_ptr<Data::Catalog> data;
+    const DWORD error = ReadCatalog(directory.empty() ? TemplateDirectory() : directory, data, errorFile);
+    if (error == ERROR_SUCCESS) catalog.store(std::move(data));
+    return error;
+}
+
+std::wstring TemplateText(const TemplateDocument& document, std::wstring_view key, WORD language) {
+    if (!language) language = TemplateLanguage();
+    const auto get = [&](WORD id) -> std::wstring {
+        const auto strings = document.translations.find(id);
+        if (strings == document.translations.end()) return {};
+        const auto value = strings->second.find(key);
+        return value == strings->second.end() ? std::wstring() : value->second;
+    };
+    std::wstring text = get(language);
+    if (text.empty()) text = get(0x0409);
+    if (text.empty()) {
+        for (const auto& [id, strings] : document.translations) {
+            const auto value = strings.find(key);
+            if (value != strings.end() && !value->second.empty()) return value->second;
+        }
+    }
+    return text;
+}
+
+DWORD ReadTemplate(const std::wstring& path, TemplateDocument& document) {
+    Ini ini;
+    TemplateDocument result;
+    DWORD error = ReadIni(path, ini, &result.originalBytes);
+    if (error != ERROR_SUCCESS) return error;
+    Data::Catalog parsed;
+    NetworkCache cache;
+    if (!ParseFile(ini, parsed, cache, TemplateLanguage())) return ERROR_BAD_FORMAT;
+    result.sourcePath = path;
+    const auto& bytes = result.originalBytes;
+    if (bytes.starts_with("\xff\xfe")) result.encoding = TemplateEncoding::Utf16Le;
+    else if (bytes.starts_with("\xfe\xff")) result.encoding = TemplateEncoding::Utf16Be;
+    else if (bytes.starts_with("\xef\xbb\xbf")) result.encoding = TemplateEncoding::Utf8Bom;
+    result.settings = std::move(ini[L"template"]);
+    for (const wchar_t* key : {L"host", L"id", L"nameformat", L"servicenameformat", L"servicetitleformat"}) {
+        const auto field = result.settings.find(key);
+        if (field != result.settings.end()) field->second = Lower(field->second);
+    }
+    if (ini.contains(L"discovery")) result.discovery = std::move(ini[L"discovery"]);
+    for (auto& [section, fields] : ini) {
+        if (!section.starts_with(L"strings.")) continue;
+        uint32_t language = 0;
+        Number(std::wstring_view(section).substr(8), UINT16_MAX, language, 16);
+        result.translations[static_cast<WORD>(language)].merge(fields);
+    }
+    uint32_t count = 0;
+    Number(result.settings[L"rules"], 4096, count);
+    for (uint32_t i = 1; i <= count; ++i) {
+        Data::NetworkRule network;
+        if (!ParseNetwork(std::move(ini[L"rule." + std::to_wstring(i)]), network,
+                          parsed, cache, parsed.presets.front())) return ERROR_BAD_FORMAT;
+        TemplateRule item;
+        item.rule = *network.rule;
+        item.rule.id = i; // Локальная идентичность сохраняет переводы при перестановке строк.
+        item.nameKey = network.name;
+        item.bindServices = network.bindServices;
+        item.rule.name = TemplateText(result, item.nameKey);
+        item.rule.SyncName();
+        item.originalName = item.rule.name;
+        result.rules.push_back(std::move(item));
+    }
+    std::stable_sort(result.rules.begin(), result.rules.end(), [](const auto& a, const auto& b) {
+        return a.rule.priority < b.rule.priority;
+    });
+    document = std::move(result);
+    return ERROR_SUCCESS;
+}
+
+namespace {
+
+std::wstring LanguageSection(WORD language) {
+    wchar_t key[20]{};
+    swprintf_s(key, L"strings.%04x", language);
+    return key;
+}
+
+bool IniValue(std::wstring_view value) {
+    return value.find_first_of(std::wstring_view(L"\0\r\n", 3)) == std::wstring_view::npos;
+}
+
+bool DocumentIni(const TemplateDocument& document, Ini& ini) {
+    if (document.rules.empty() || document.rules.size() > 4096) return false;
+    ini[L"template"] = document.settings;
+    ini[L"template"][L"rules"] = std::to_wstring(document.rules.size());
+    if (!document.discovery.empty()) ini[L"discovery"] = document.discovery;
+    for (const auto& [language, strings] : document.translations)
+        ini[LanguageSection(language)] = strings;
+    for (size_t i = 0; i < document.rules.size(); ++i) {
+        const TemplateRule& item = document.rules[i];
+        const Rule& rule = item.rule;
+        const auto host = document.settings.find(L"host");
+        const RuleScope scope = host != document.settings.end() && host->second == L"postapp_pid_zero"
+            ? RuleScope::PostApp : RuleScope::App;
+        if (rule.scope != scope || (item.bindServices && !rule.services.empty())) return false;
+        Fields& fields = ini[L"rule." + std::to_wstring(i + 1)];
+        fields[L"autoname"] = rule.autoName ? L"1" : L"0";
+        if (!rule.autoName) {
+            std::wstring key = item.nameKey;
+            if (key.empty() || rule.name != item.originalName) {
+                // Новая подпись получает отдельный ключ, не меняя переводы других правил.
+                key = L"editor_rule_" + std::to_wstring(i + 1);
+                const auto used = [&](const std::wstring& candidate) {
+                    return std::any_of(ini.begin(), ini.end(), [&](const auto& section) {
+                        return section.first.starts_with(L"strings.") && section.second.contains(candidate);
+                    });
+                };
+                while (used(key)) key += L'_';
+                ini[LanguageSection(TemplateLanguage())][key] = rule.name;
+            }
+            fields[L"name"] = std::move(key);
+        }
+        fields[L"enabled"] = rule.enabled ? L"1" : L"0";
+        fields[L"priority"] = std::to_wstring(rule.priority);
+        // Даже выключенный протокол хранится числом: Conditions отдельно задаёт его включение.
+        fields[L"protocol"] = std::to_wstring(static_cast<unsigned>(rule.proto));
+        fields[L"direction"] = rule.dir == Dir::In ? L"in" : rule.dir == Dir::Out ? L"out" : L"any";
+        fields[L"action"] = rule.action == RuleAction::Allow ? L"allow" : rule.action == RuleAction::Block ? L"block" : L"drop";
+        fields[L"conditions"] = std::to_wstring(rule.conds);
+        fields[L"conditionflags"] = std::to_wstring(rule.conditionFlags);
+        fields[L"interface"] = rule.interfaceName;
+        const auto addresses = [](const auto& items) {
+            std::wstring value;
+            for (const auto& address : items) {
+                if (!value.empty()) value += L';';
+                value += address.Token();
+            }
+            return value;
+        };
+        fields[L"remoteaddresses"] = addresses(rule.remoteAddrs);
+        fields[L"localaddresses"] = addresses(rule.localAddrs);
+        fields[L"remoteports"] = RuleDialogs::PortsToText(rule.remotePorts);
+        fields[L"localports"] = RuleDialogs::PortsToText(rule.localPorts);
+        fields[L"icmptypes"] = RuleDialogs::IcmpTypesToText(rule.icmpTypes);
+        if (!item.bindServices) {
+            std::wstring services;
+            for (const auto& service : rule.services) {
+                if (!services.empty()) services += L';';
+                services += service.name;
+            }
+            fields[L"services"] = std::move(services);
+        }
+    }
+    for (const auto& [section, fields] : ini) {
+        if (section.empty() || !IniValue(section) || section.find_first_of(L"[]") != std::wstring::npos) return false;
+        for (const auto& [key, value] : fields)
+            if (key.empty() || !IniValue(key) || key.front() == L';' || key.front() == L'#' ||
+                key.front() == L'[' || key.find(L'=') != std::wstring::npos || key != Lower(Trim(key)) ||
+                !IniValue(value) || value != Trim(value)) return false;
+    }
+    return true;
+}
+
+DWORD EncodeDocument(const Ini& ini, TemplateEncoding encoding, std::string& bytes) {
+    std::wstring text;
+    const auto append = [&](const std::wstring& section, const Fields& fields) {
+        text += L"[" + section + L"]\r\n";
+        for (const auto& [key, value] : fields) text += key + L"=" + value + L"\r\n";
+        text += L"\r\n";
+    };
+    append(L"template", ini.at(L"template"));
+    const auto discovery = ini.find(L"discovery");
+    if (discovery != ini.end()) append(discovery->first, discovery->second);
+    for (size_t i = 1; i <= 4096; ++i) {
+        const auto section = ini.find(L"rule." + std::to_wstring(i));
+        if (section == ini.end()) break;
+        append(section->first, section->second);
+    }
+    for (const auto& [section, fields] : ini)
+        if (section.starts_with(L"strings.")) append(section, fields);
+    if (encoding == TemplateEncoding::Utf16Le || encoding == TemplateEncoding::Utf16Be) {
+        const bool little = encoding == TemplateEncoding::Utf16Le;
+        bytes = little ? "\xff\xfe" : "\xfe\xff";
+        for (wchar_t c : text) {
+            bytes += static_cast<char>(little ? c & 255 : c >> 8);
+            bytes += static_cast<char>(little ? c >> 8 : c & 255);
+        }
+    } else {
+        const int length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text.data(),
+            static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
+        if (!length) return GetLastError();
+        bytes = encoding == TemplateEncoding::Utf8Bom ? "\xef\xbb\xbf" : "";
+        const size_t offset = bytes.size();
+        bytes.resize(offset + static_cast<size_t>(length));
+        if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text.data(),
+                static_cast<int>(text.size()), bytes.data() + offset, length, nullptr, nullptr)) return GetLastError();
+    }
+    return bytes.size() > 16 * 1024 * 1024 ? ERROR_FILE_TOO_LARGE : ERROR_SUCCESS;
+}
+
+} // анонимное пространство имён
+
+DWORD SaveTemplate(const std::wstring& path, TemplateDocument& document, std::wstring* errorFile) {
+    std::lock_guard lock(loadMutex);
+    if (errorFile) *errorFile = path;
+    const size_t slash = path.find_last_of(L"\\/");
+    if (slash == std::wstring::npos || !EqualNoCase(path.substr(path.size() > 4 ? path.size() - 4 : 0), L".ini"))
+        return ERROR_INVALID_NAME;
+    const std::wstring folder = path.substr(0, slash), name = path.substr(slash + 1);
+    const bool replacing = !document.sourcePath.empty() && EqualNoCase(path, document.sourcePath);
+    Ini ini;
+    if (!DocumentIni(document, ini)) return ERROR_BAD_FORMAT;
+    std::shared_ptr<Data::Catalog> data;
+    DWORD error = ReadCatalog(folder, data, errorFile, name, &ini);
+    if (error != ERROR_SUCCESS) return error;
+    std::string bytes;
+    error = EncodeDocument(ini, document.encoding, bytes);
+    if (error != ERROR_SUCCESS) return error;
+    // Держим исходник без FILE_SHARE_WRITE: проверка конфликта и замена не допускают записи поверх правок.
+    HANDLE source = INVALID_HANDLE_VALUE;
+    if (replacing) {
+        source = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (source == INVALID_HANDLE_VALUE) return GetLastError();
+        LARGE_INTEGER size{};
+        std::string original(document.originalBytes.size(), '\0');
+        DWORD read = 0;
+        if (!GetFileSizeEx(source, &size)) error = GetLastError();
+        else if (size.QuadPart != static_cast<LONGLONG>(original.size())) error = ERROR_REVISION_MISMATCH;
+        else if (!ReadFile(source, original.data(), static_cast<DWORD>(original.size()), &read, nullptr)) error = GetLastError();
+        else if (read != original.size() || original != document.originalBytes) error = ERROR_REVISION_MISMATCH;
+    }
+    if (errorFile) *errorFile = path;
+    wchar_t temporary[MAX_PATH]{};
+    if (error == ERROR_SUCCESS && !GetTempFileNameW(folder.c_str(), L"fxt", 0, temporary)) error = GetLastError();
+    if (error == ERROR_SUCCESS) {
+        HANDLE file = CreateFileW(temporary, GENERIC_WRITE, 0, nullptr, TRUNCATE_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) error = GetLastError();
+        else {
+            DWORD written = 0;
+            if (!WriteFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr)) error = GetLastError();
+            else if (written != bytes.size()) error = ERROR_WRITE_FAULT;
+            if (error == ERROR_SUCCESS && !FlushFileBuffers(file)) error = GetLastError();
+            CloseHandle(file);
+        }
+    }
+    TemplateDocument verified;
+    if (error == ERROR_SUCCESS) error = ReadTemplate(temporary, verified);
+    if (error == ERROR_SUCCESS) {
+        const bool moved = replacing ? ReplaceFileW(path.c_str(), temporary, nullptr, 0, nullptr, nullptr)
+            : MoveFileExW(temporary, path.c_str(), MOVEFILE_WRITE_THROUGH);
+        if (!moved) error = GetLastError();
+    }
+    if (source != INVALID_HANDLE_VALUE) CloseHandle(source);
+    if (error != ERROR_SUCCESS) {
+        if (*temporary) DeleteFileW(temporary);
+        return error;
+    }
     catalog.store(std::move(data));
+    verified.sourcePath = path;
+    document = std::move(verified);
+    if (errorFile) errorFile->clear();
+    return ERROR_SUCCESS;
+}
+
+DWORD TemplateFromRules(const std::wstring& appPath, const std::wstring& title,
+                       std::span<const Rule> rules, TemplateDocument& document) {
+    if (appPath.empty() || title.empty() || rules.empty() || rules.size() > 4096 ||
+        !IniValue(title)) return ERROR_INVALID_PARAMETER;
+    TemplateDocument result;
+    result.settings = {{L"id", L"application"}, {L"host", L"app"},
+        {L"executables", std::wstring(FileName(appPath))}, {L"nameformat", L"rule_name"},
+        {L"generate", L"1"}, {L"rules", std::to_wstring(rules.size())}};
+    auto& strings = result.translations[TemplateLanguage()];
+    strings[L"application"] = title;
+    strings[L"rule_name"] = LoadStringRes(IDS_TEMPLATE_RULE_FORMAT);
+    for (const Rule& rule : rules) {
+        if (rule.scope != RuleScope::App || !EqualNoCase(rule.appPath, appPath) ||
+            (!rule.autoName && (rule.name.empty() || !IniValue(rule.name)))) return ERROR_INVALID_PARAMETER;
+        TemplateRule item;
+        item.rule = rule;
+        item.rule.id = result.rules.size() + 1;
+        item.rule.appPath.clear();
+        item.rule.appName.clear();
+        item.originalName = rule.name;
+        item.nameKey = L"rule_" + std::to_wstring(item.rule.id);
+        if (!rule.autoName) strings[item.nameKey] = rule.name;
+        result.rules.push_back(std::move(item));
+    }
+    // Для генератора запоминаем относительный путь и явно нужный диск, не полный путь приложения.
+    const struct { const KNOWNFOLDERID* id; const wchar_t* key; } roots[] = {
+        {&FOLDERID_ProgramFiles, L"programfiles"}, {&FOLDERID_ProgramFilesX86, L"programfiles"},
+        {&FOLDERID_ProgramFilesCommon, L"commonprogramfiles"}, {&FOLDERID_ProgramFilesCommonX86, L"commonprogramfiles"},
+        {&FOLDERID_LocalAppData, L"localappdata"}, {&FOLDERID_RoamingAppData, L"roamingappdata"},
+        {&FOLDERID_ProgramData, L"programdata"}, {&FOLDERID_Downloads, L"downloads"},
+        {&FOLDERID_Desktop, L"desktop"}, {&FOLDERID_Documents, L"documents"}, {&FOLDERID_Profile, L"userprofile"}
+    };
+    for (const auto& root : roots) {
+        PWSTR folder = nullptr;
+        if (FAILED(SHGetKnownFolderPath(*root.id, KF_FLAG_DONT_VERIFY, nullptr, &folder))) continue;
+        std::wstring prefix(folder);
+        CoTaskMemFree(folder);
+        if (!prefix.ends_with(L'\\')) prefix += L'\\';
+        if (appPath.size() > prefix.size() && EqualNoCase(std::wstring_view(appPath).substr(0, prefix.size()), prefix)) {
+            result.discovery[root.key] = appPath.substr(prefix.size());
+            break;
+        }
+    }
+    if (appPath.size() > 3 && appPath[1] == L':' && appPath[2] == L'\\') {
+        result.discovery[L"drives"] = appPath.substr(0, 2);
+        if (result.discovery.size() == 1) result.discovery[L"driveroot"] = appPath.substr(3);
+    }
+    document = std::move(result);
     return ERROR_SUCCESS;
 }
 
@@ -925,7 +1253,22 @@ bool RequiresServiceDll(std::wstring_view executable, std::wstring_view service)
     });
 }
 
-std::vector<Rule> Generate(const std::wstring& path, const std::vector<ServiceEntry>& services) {
+bool RequiresSignature(std::wstring_view executable) {
+    const auto data = catalog.load();
+    return std::any_of(data->presets.begin(), data->presets.end(), [&](const Data::Preset& preset) {
+        return preset.generate && !preset.autoWithoutSignature && Listed(preset.executables, executable);
+    });
+}
+
+bool CanGenerateWithoutSignature(std::wstring_view executable) {
+    const auto data = catalog.load();
+    return std::any_of(data->presets.begin(), data->presets.end(), [&](const Data::Preset& preset) {
+        return preset.generate && preset.autoWithoutSignature && Listed(preset.executables, executable);
+    });
+}
+
+std::vector<Rule> Generate(const std::wstring& path, const std::vector<ServiceEntry>& services,
+                           bool signatureTrusted) {
     const auto data = catalog.load();
     std::vector<Rule> result;
     if (path.empty() || Listed(data->excludedFromGeneration, FileName(path))) return result;
@@ -934,7 +1277,8 @@ std::vector<Rule> Generate(const std::wstring& path, const std::vector<ServiceEn
     request.appPath = path;
     request.appName = std::wstring(executable);
     for (const Data::Preset& preset : data->presets) {
-        if (!preset.generate || !Listed(preset.executables, executable)) continue;
+        if (!preset.generate || !Listed(preset.executables, executable) ||
+            (!signatureTrusted && !preset.autoWithoutSignature)) continue;
         // Без привязки к службе резервная заготовка разрешила бы трафик
         // любых служб в svchost, в том числе не прошедших проверку.
         if (preset.host == Data::Host::ServiceFallback ||
@@ -988,7 +1332,8 @@ bool CanAutoWithoutSignature(const AskRequest& request) {
     // Это только допуск в очередь. Адреса, порты и остальные условия
     // проверяются Suggest перед созданием правила, как и после проверки подписи.
     return std::any_of(data->presets.begin(), data->presets.end(), [&](const Data::Preset& preset) {
-        return preset.autoWithoutSignature && std::any_of(preset.rules.begin(), preset.rules.end(),
+        return preset.host == Data::Host::PostAppPidZero && preset.autoWithoutSignature &&
+            std::any_of(preset.rules.begin(), preset.rules.end(),
             [&](const Data::NetworkRule& network) {
                 const Rule& rule = *network.rule;
                 return (!rule.protoFixed() || rule.proto == request.key.proto) &&

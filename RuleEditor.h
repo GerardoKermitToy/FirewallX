@@ -10,5 +10,6 @@ public:
     // topmost включается при создании правила из окна запроса вердикта.
     static bool Run(HWND owner, HINSTANCE inst, Rule& rule, bool editing,
                     std::span<const uint8_t> payload = {},
-                    RuleInheritance* inheritance = nullptr, bool topmost = false);
+                    RuleInheritance* inheritance = nullptr, bool topmost = false,
+                    bool* templateServiceBinding = nullptr, bool templateRule = false);
 };

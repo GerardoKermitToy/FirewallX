@@ -1,4 +1,5 @@
 #include "AllRulesWindow.h"
+#include "TemplateEditor.h"
 #include "AppInfo.h"
 #include "AppRulesEditor.h"
 #include "AskQueue.h"
@@ -63,7 +64,7 @@ enum : UINT {
     IDM_LANG_FIRST = 2000,   // отдельный диапазон команд по числу языков UiLangs
     IDM_TRAY_HIDE = 1030, IDM_TRAY_SHOW, IDM_EXIT,
     IDM_RULES_ALL = 1050, IDM_RULES_GLOBAL, IDM_RULES_APP, IDM_RULE_CREATE,
-    IDM_RULE_CREATE_GLOBAL, IDM_RULE_EDIT, IDM_RULE_DELETE, IDM_RULES_CLEAR, IDM_RULES_GENERATE,
+    IDM_RULE_CREATE_GLOBAL, IDM_RULE_EDIT, IDM_RULE_DELETE, IDM_RULES_CLEAR, IDM_RULES_GENERATE, IDM_TEMPLATES,
     IDM_ASK_NOW = 1070,
     IDM_SVC_STATE = 1080, IDM_SVC_INSTALL, IDM_SVC_REMOVE, IDM_SVC_START,
     IDM_SVC_STOP,
@@ -1009,6 +1010,7 @@ void App::BuildMenu() {
     Ui::AppendSubMenu(menu_, view, LoadStringRes(IDS_MENU_VIEW_TITLE).c_str());
 
     HMENU rules = CreatePopupMenu();
+    AppendMenuW(rules, MF_STRING, IDM_TEMPLATES, LoadStringRes(IDS_TEMPLATE_MANAGER).c_str());
     AppendMenuW(rules, MF_STRING, IDM_RULES_ALL, LoadStringRes(IDS_MENU_RULES_EDITOR).c_str());
     AppendMenuW(rules, MF_STRING, IDM_RULES_GLOBAL,
                 LoadStringRes(IDS_MENU_RULES_GLOBAL).c_str());
@@ -1671,6 +1673,11 @@ LRESULT App::WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case IDM_RULES_GLOBAL: OpenGlobalRules(); return 0;
         case IDM_RULE_CREATE:        CreateRuleForSelection(false); return 0;
         case IDM_RULE_CREATE_GLOBAL: CreateRuleForSelection(true);  return 0;
+        case IDM_TEMPLATES:
+            DeferVisibleAsk();
+            TemplateEditor::Run(h, inst_);
+            QueuePump();
+            return 0;
         case IDM_RULES_GENERATE: {
             DeferVisibleAsk();
             RuleGenerationProgress progress;
@@ -2369,9 +2376,11 @@ void App::ProcessAutoRules() {
             continue;
         }
         const AskRequest ruleRequest = RequestForRuleCreation(current, rules_);
-        if (!Settings::GetBool(Settings::Key::kAutoCreatePresetRules, false) ||
-            current.ownerAmbiguous || current.appPath.empty() || ruleRequest.appPath.empty() ||
-            RulePresets::Suggest(ruleRequest).empty()) {
+        std::vector<RulePresets::Choice> choices;
+        if (Settings::GetBool(Settings::Key::kAutoCreatePresetRules, false) &&
+            !current.ownerAmbiguous && !current.appPath.empty() && !ruleRequest.appPath.empty())
+            choices = RulePresets::Suggest(ruleRequest);
+        if (choices.empty()) {
             autoRequestIds_.erase(current.id);
             autoRequests_.pop_front();
             queue_.Push(current);
@@ -2386,6 +2395,18 @@ void App::ProcessAutoRules() {
         }
         autoRequests_.front().request = current;
         if (GetTickCount64() >= autoRequests_.front().deadline) continue;
+        const auto unsignedChoice = std::find_if(choices.begin(), choices.end(), [](const auto& item) {
+            return item.autoWithoutSignature;
+        });
+        if (unsignedChoice != choices.end()) {
+            // Послабление относится только к этому INI, а не ко всем шаблонам EXE.
+            autoRequestIds_.erase(current.id);
+            autoRequests_.pop_front();
+            if (RulePresets::ApplySelected(rules_, ruleRequest, std::move(unsignedChoice->rules)))
+                RulesChanged();
+            if (Ingest::Instance().IsPending(current.id)) queue_.Push(current);
+            continue;
+        }
         autoSignature_ = std::make_shared<AutoSignatureCheck>();
         autoSignature_->path = current.appPath;
         autoSignature_->rulePath = ruleRequest.appPath;

@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <string>
+#include <utility>
 
 namespace {
 
@@ -134,6 +135,14 @@ void TestUnsignedAndMissing() {
     wchar_t self[MAX_PATH]{};
     Check(GetModuleFileNameW(nullptr, self, MAX_PATH) != 0, "test executable not found");
     Check(!static_cast<bool>(FileSignature::TrustedFile(self)), "unsigned executable was trusted");
+    {
+        FileSignature::TrustedFile unchecked(self, false);
+        Check(unchecked.available() && !unchecked, "skipping signature verification marked a file as trusted");
+        auto moved = std::move(unchecked);
+        Check(moved.available() && !moved && !unchecked.available(), "unchecked file guard was not moved");
+    }
+    Check(!FileSignature::TrustedFile(L"?:\\no-such-file.exe", false).available(),
+          "skipping signature verification accepted an unavailable file");
     Check(!static_cast<bool>(FileSignature::TrustedFile(L"")), "empty path was trusted");
     Check(!static_cast<bool>(FileSignature::TrustedFile(L"?:\\no-such-file.exe")),
           "missing file was trusted");
