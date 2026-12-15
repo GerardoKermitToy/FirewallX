@@ -336,7 +336,7 @@ struct ServiceMaintenanceProbe {
         IngestTestAccess::AgeSniAssemblies(Ingest::Instance());
         IngestTestAccess::AgeSniAssemblies(Ingest::ForSource(TrafficSource::Ndis));
     }
-    static DWORD Wait(DWORD count, const HANDLE* events, DWORD timeout, bool& local) {
+    static DWORD Wait(DWORD count, const HANDLE* events, DWORD timeout, bool& local, bool&) {
         Check(count == 3 && events[0] && events[2], "service maintenance lost its wake events");
         const unsigned stage = step++;
         const auto elapsed = [&] { now += timeout; return DWORD{WAIT_TIMEOUT}; };

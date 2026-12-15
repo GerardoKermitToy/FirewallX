@@ -6,6 +6,7 @@
 #include <climits>
 #include <mutex>
 #include <shared_mutex>
+#include <sddl.h>
 #include <winnls.h>
 
 namespace {
@@ -369,3 +370,38 @@ DWORD Save(const std::wstring& text) {
 }
 
 } // пространство имён IpBlacklist
+
+namespace BlacklistUpdate {
+
+HANDLE CreateUpdateEvent(const wchar_t* name) {
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    // BU получает только EVENT_MODIFY_STATE, без SYNCHRONIZE и изменения DACL.
+    // Средний integrity level разрешает сигнал от обычного неповышенного процесса,
+    // даже если объект первым создала служба с маркером System.
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0002;;;BU)S:(ML;;NW;;;ME)",
+            SDDL_REVISION_1, &descriptor, nullptr)) return nullptr;
+    SECURITY_ATTRIBUTES security{sizeof(security), descriptor, FALSE};
+    const HANDLE event = CreateEventExW(&security, name, 0,
+                                      SYNCHRONIZE | EVENT_MODIFY_STATE);
+    const DWORD error = event ? ERROR_SUCCESS : GetLastError();
+    LocalFree(descriptor);
+    SetLastError(error);
+    return event;
+}
+
+bool ReloadEnabled() {
+    bool reloaded = false;
+    if (DomainBlacklist::Enabled()) {
+        std::wstring text;
+        size_t invalidLine = 0;
+        reloaded = DomainBlacklist::Reload(text, invalidLine) == ERROR_SUCCESS;
+    }
+    if (IpBlacklist::Enabled()) {
+        const DWORD error = IpBlacklist::Reload();
+        reloaded = error == ERROR_SUCCESS || reloaded;
+    }
+    return reloaded;
+}
+
+} // пространство имён BlacklistUpdate

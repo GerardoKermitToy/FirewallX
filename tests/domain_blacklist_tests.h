@@ -1,4 +1,5 @@
 #pragma once
+#include "duplex_pipe/pipe_transport.h"
 #include <filesystem>
 #include <fstream>
 #include <optional>
@@ -597,6 +598,170 @@ void TestIpBlacklist() {
     TestServiceIpBlacklist();
     FlowStore::Instance().Enable(true);
     FlowStore::Instance().Reset();
+}
+
+void TestBlacklistUpdateAccess() {
+    using Event = pipe_transport::UniqueHandle;
+    const std::wstring name = L"Global\\FirewallX.BlacklistUpdateTests." +
+        std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(GetTickCount64());
+    Event event{BlacklistUpdate::CreateUpdateEvent(name.c_str())};
+    Check(event.IsValid() && WaitForSingleObject(event.Get(), 0) == WAIT_TIMEOUT,
+          "blacklist update event must start nonsignalled");
+    Check(SetEvent(event.Get()) != FALSE, "cannot signal blacklist update event");
+    Event reopened{BlacklistUpdate::CreateUpdateEvent(name.c_str())};
+    Check(reopened.IsValid() && WaitForSingleObject(reopened.Get(), 0) == WAIT_OBJECT_0 &&
+          WaitForSingleObject(event.Get(), 0) == WAIT_TIMEOUT,
+          "reopening reset the update signal or event was not auto-reset");
+
+    // Ограниченный токен проверяет права BU даже при запуске теста администратором.
+    Event processToken, restricted;
+    HANDLE token = nullptr;
+    Check(OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY |
+              TOKEN_IMPERSONATE | TOKEN_ADJUST_DEFAULT, &token) != FALSE,
+          "cannot open token for blacklist event access test");
+    processToken.Reset(token);
+    BYTE users[SECURITY_MAX_SID_SIZE]{};
+    DWORD sidSize = sizeof(users);
+    Check(CreateWellKnownSid(WinBuiltinUsersSid, nullptr, users, &sidSize) != FALSE,
+          "cannot create Users SID");
+    SID_AND_ATTRIBUTES restrictSid{users, 0};
+    token = nullptr;
+    Check(CreateRestrictedToken(processToken.Get(), DISABLE_MAX_PRIVILEGE, 0, nullptr,
+              0, nullptr, 1, &restrictSid, &token) != FALSE,
+          "cannot create restricted blacklist updater token");
+    restricted.Reset(token);
+    BYTE medium[SECURITY_MAX_SID_SIZE]{};
+    sidSize = sizeof(medium);
+    Check(CreateWellKnownSid(WinMediumLabelSid, nullptr, medium, &sidSize) != FALSE,
+          "cannot create medium integrity SID");
+    TOKEN_MANDATORY_LABEL label{{medium, SE_GROUP_INTEGRITY}};
+    Check(SetTokenInformation(restricted.Get(), TokenIntegrityLevel, &label,
+              static_cast<DWORD>(sizeof(label)) + sidSize) != FALSE &&
+          ImpersonateLoggedOnUser(restricted.Get()) != FALSE,
+          "cannot impersonate medium integrity blacklist updater");
+    Event signal{OpenEventW(EVENT_MODIFY_STATE, FALSE, name.c_str())};
+    const bool signalled = signal.IsValid() && SetEvent(signal.Get());
+    Event steal{OpenEventW(SYNCHRONIZE, FALSE, name.c_str())};
+    const DWORD stealError = steal.IsValid() ? ERROR_SUCCESS : GetLastError();
+    const bool reverted = RevertToSelf() != FALSE;
+    Check(reverted && signalled && !steal.IsValid() && stealError == ERROR_ACCESS_DENIED &&
+          WaitForSingleObject(event.Get(), 0) == WAIT_OBJECT_0 &&
+          WaitForSingleObject(event.Get(), 0) == WAIT_TIMEOUT,
+          "standard updater cannot signal event or can consume its notifications");
+}
+
+void TestBlacklistUpdateReload() {
+    BlacklistFileGuard domains, addresses(true);
+    const size_t hostClears = driverCacheClears, ndisClears = ndisDriverCacheClears;
+    for (unsigned enabled = 0; enabled < 4; ++enabled) {
+        domains.Write("old.example\n");
+        addresses.Write("203.0.113.20\n");
+        Check(DomainBlacklist::SetEnabled(true) && IpBlacklist::SetEnabled(true) &&
+              BlacklistUpdate::ReloadEnabled(), "cannot load initial update fixtures");
+        Check(DomainBlacklist::SetEnabled((enabled & 1) != 0) &&
+              IpBlacklist::SetEnabled((enabled & 2) != 0), "cannot configure enabled lists");
+        domains.Write("new.example\n");
+        addresses.Write("198.51.100.20\n");
+        Check(BlacklistUpdate::ReloadEnabled() == (enabled != 0),
+              "update did not reload exactly the enabled lists");
+        Check(DomainBlacklist::SetEnabled(true) && IpBlacklist::SetEnabled(true) &&
+              DomainBlacklist::IsBlocked(L"new.example") == ((enabled & 1) != 0) &&
+              DomainBlacklist::IsBlocked(L"old.example") == ((enabled & 1) == 0) &&
+              IpBlacklist::IsBlocked(Ip(L"198.51.100.20")) == ((enabled & 2) != 0) &&
+              IpBlacklist::IsBlocked(Ip(L"203.0.113.20")) == ((enabled & 2) == 0),
+              "notification updated a disabled list or retained an enabled list");
+    }
+    domains.Write("https://invalid.example\n");
+    addresses.Write("192.0.2.20\n");
+    Check(BlacklistUpdate::ReloadEnabled() && DomainBlacklist::IsBlocked(L"new.example") &&
+          IpBlacklist::IsBlocked(Ip(L"192.0.2.20")),
+          "invalid domain file prevented independent IP update or replaced the index");
+    const HANDLE locked = CreateFileW(addresses.path.c_str(), GENERIC_READ, 0, nullptr,
+                                     OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    Check(locked != INVALID_HANDLE_VALUE, "cannot lock IP update fixture");
+    const bool failed = !BlacklistUpdate::ReloadEnabled();
+    CloseHandle(locked);
+    Check(failed && DomainBlacklist::IsBlocked(L"new.example") &&
+          IpBlacklist::IsBlocked(Ip(L"192.0.2.20")), "failed update discarded active lists");
+    Check(std::filesystem::remove(domains.path) && std::filesystem::remove(addresses.path) &&
+          BlacklistUpdate::ReloadEnabled() && !DomainBlacklist::IsBlocked(L"new.example") &&
+          !IpBlacklist::IsBlocked(Ip(L"192.0.2.20")), "missing update files were not empty lists");
+    Check(driverCacheClears == hostClears && ndisDriverCacheClears == ndisClears,
+          "blacklist notification unexpectedly cleared driver caches");
+}
+
+struct BlacklistServiceUpdateProbe {
+    static inline const BlacklistFileGuard* domains = nullptr;
+    static inline const BlacklistFileGuard* addresses = nullptr;
+    static inline HANDLE update = nullptr;
+    static inline unsigned step = 0;
+    static DWORD Wait(DWORD count, const HANDLE* events, DWORD, bool&, bool& connected) {
+        switch (step++) {
+        case 0:
+            Check(count == 4 && events[3] == update, "local service is not waiting for updates");
+            domains->Write("updated.example\n");
+            addresses->Write("198.51.100.20\n");
+            SetEvent(update);
+            return WaitForMultipleObjects(count, events, FALSE, 0);
+        case 1:
+            Check(DomainBlacklist::IsBlocked(L"updated.example") &&
+                  IpBlacklist::IsBlocked(Ip(L"198.51.100.20")), "service did not apply update event");
+            // Подключение произошло после формирования старого набора ожидания.
+            connected = true;
+            domains->Write("proxy.example\n");
+            addresses->Write("192.0.2.20\n");
+            SetEvent(update);
+            return WaitForMultipleObjects(count, events, FALSE, 0);
+        case 2:
+            Check(count == 3 && DomainBlacklist::IsBlocked(L"updated.example") &&
+                  !DomainBlacklist::IsBlocked(L"proxy.example") &&
+                  IpBlacklist::IsBlocked(Ip(L"198.51.100.20")) &&
+                  WaitForSingleObject(update, 0) == WAIT_OBJECT_0,
+                  "proxy consumed the late signal instead of returning it to desktop");
+            return WAIT_TIMEOUT;
+        case 3:
+            Check(count == 3, "connected service resumed update tracking");
+            // Во время proxy уведомление остаётся выставленным до смены маршрута.
+            SetEvent(update);
+            connected = false;
+            SetEvent(events[2]);
+            return WaitForMultipleObjects(count, events, FALSE, 0);
+        case 4:
+            Check(count == 4, "disconnected service did not resume update tracking");
+            return WaitForMultipleObjects(count, events, FALSE, 0);
+        default:
+            Check(DomainBlacklist::IsBlocked(L"proxy.example") &&
+                  !DomainBlacklist::IsBlocked(L"updated.example") &&
+                  IpBlacklist::IsBlocked(Ip(L"192.0.2.20")) &&
+                  WaitForSingleObject(update, 0) == WAIT_TIMEOUT,
+                  "service lost pending notification on desktop disconnect");
+            return WAIT_OBJECT_0;
+        }
+    }
+};
+
+void TestBlacklistUpdateService() {
+    BlacklistFileGuard domains, addresses(true);
+    domains.Write("old.example\n");
+    addresses.Write("203.0.113.20\n");
+    Check(DomainBlacklist::SetEnabled(true) && IpBlacklist::SetEnabled(true) &&
+          BlacklistUpdate::ReloadEnabled(), "cannot prepare service update fixtures");
+    pipe_transport::UniqueHandle update{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
+    Check(update.IsValid(), "cannot create isolated service update event");
+    Ingest::Instance().Attach(nullptr, nullptr, IngestMode::Service);
+    struct Restore {
+        ~Restore() {
+            IngestWorkProbe::serviceLoopWait = nullptr;
+            Ingest::Instance().Detach();
+        }
+    } restore;
+    BlacklistServiceUpdateProbe::domains = &domains;
+    BlacklistServiceUpdateProbe::addresses = &addresses;
+    BlacklistServiceUpdateProbe::update = update.Get();
+    BlacklistServiceUpdateProbe::step = 0;
+    IngestWorkProbe::serviceLoopWait = BlacklistServiceUpdateProbe::Wait;
+    IngestWorkProbe::ServiceMaintenance(true, update.Get());
+    Check(BlacklistServiceUpdateProbe::step == 6, "service update scenarios were skipped");
 }
 
 } // безымянное пространство имён

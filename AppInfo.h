@@ -89,6 +89,9 @@ inline constexpr wchar_t kActivateMessage[] =
 // Наличие оконных копий не зависит от pipe-подключения и сеанса Windows.
 inline constexpr wchar_t kDesktopPresenceEvent[] =
     FIREWALLX_WIDEN("Global\\" FIREWALLX_PRODUCT ".DesktopPresence.v1");
+// Внешний обновляющий процесс устанавливает событие после замены обоих списков.
+inline constexpr wchar_t kBlacklistUpdatedEvent[] =
+    FIREWALLX_WIDEN("Global\\" FIREWALLX_PRODUCT ".BlacklistUpdated.v1");
 inline constexpr wchar_t kSocksShutdownMutex[] =
     FIREWALLX_WIDEN("Global\\" FIREWALLX_PRODUCT ".SocksShutdown.v1");
 

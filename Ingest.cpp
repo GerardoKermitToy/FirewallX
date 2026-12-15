@@ -629,6 +629,7 @@ struct ServiceProxyContext {
     HANDLE localRequest = nullptr;
     HANDLE localReady = nullptr;
     HANDLE proxyReady = nullptr;
+    HANDLE blacklistUpdated = nullptr;
 };
 
 // Переключение выполняется под тем же барьером, который держит пересылка
@@ -758,12 +759,15 @@ void RunServiceLoop(pmkext::KextClient* driver, ServiceProxyContext& proxy) {
     ULONGLONG nextTick = ServiceLoopClock() + kStatsIntervalMs;
     ULONGLONG nextClean = ServiceLoopClock() + kCleanIntervalMs;
     bool maintenancePending = true;
-    HANDLE waits[3] = { g_driverWake, proxy.localRequest, g_proxyWake };
+    HANDLE waits[4] = { g_driverWake, proxy.localRequest, g_proxyWake, proxy.blacklistUpdated };
     while (!g_driverStop.load(std::memory_order_relaxed)) {
         // В proxy секундный такт нужен только старым кешам; смена маршрута
         // и появление новой незавершённой сборки будят цикл отдельным событием.
         AcquireSRWLockShared(&proxy.processLock);
         const bool local = proxy.processLocally;
+        // Смена маршрута будит g_proxyWake: при подключённом окне служба
+        // вообще не включает общий auto-reset event в набор ожидания.
+        const DWORD waitCount = proxy.blacklistUpdated && !proxy.clientConnected ? 4 : 3;
         ReleaseSRWLockShared(&proxy.processLock);
         const ULONGLONG now = ServiceLoopClock();
         const ULONGLONG deadline = local || maintenancePending
@@ -771,15 +775,31 @@ void RunServiceLoop(pmkext::KextClient* driver, ServiceProxyContext& proxy) {
         const DWORD timeout = now >= deadline ? 0 : static_cast<DWORD>(deadline - now);
 #ifdef FIREWALLX_TEST_VERDICTS
         const DWORD waitStatus = IngestWorkProbe::serviceLoopWait
-            ? IngestWorkProbe::serviceLoopWait(3, waits, timeout, proxy.processLocally)
-            : WaitForMultipleObjects(3, waits, FALSE, timeout);
+            ? IngestWorkProbe::serviceLoopWait(
+                waitCount, waits, timeout, proxy.processLocally, proxy.clientConnected)
+            : WaitForMultipleObjects(waitCount, waits, FALSE, timeout);
 #else
-        const DWORD waitStatus = WaitForMultipleObjects(3, waits, FALSE, timeout);
+        const DWORD waitStatus = WaitForMultipleObjects(waitCount, waits, FALSE, timeout);
 #endif
         if (waitStatus == WAIT_OBJECT_0) [[unlikely]] break;
         if (waitStatus == WAIT_OBJECT_0 + 1) [[unlikely]] {
             SwitchServiceToLocal(proxy, true);
             SetEvent(proxy.localReady);
+            continue;
+        }
+        if (waitStatus == WAIT_OBJECT_0 + 3) [[unlikely]] {
+            bool reloaded = false;
+            AcquireSRWLockShared(&proxy.processLock);
+            if (proxy.clientConnected) {
+                // Подключение могло опередить возврат из старого ожидания.
+                // Возвращаем сигнал окну, не перечитывая списки в proxy-режиме.
+                SetEvent(proxy.blacklistUpdated);
+            } else {
+                std::lock_guard reloadLock(g_serviceReloadMutex);
+                reloaded = BlacklistUpdate::ReloadEnabled();
+            }
+            ReleaseSRWLockShared(&proxy.processLock);
+            if (reloaded) Ingest::Instance().FlushVerdicts();
             continue;
         }
         if (waitStatus != WAIT_TIMEOUT && waitStatus != WAIT_OBJECT_0 + 2) [[unlikely]] break;
@@ -827,10 +847,19 @@ void RunServiceDriver(pmkext::KextClient* driver, bool& startupSignalled) {
 
     duplex_pipe::Server server;
     const std::wstring rulesPath = ModuleDirFile(AppInfo::kRulesDb);
+    pipe_transport::UniqueHandle blacklistUpdated{
+        BlacklistUpdate::CreateUpdateEvent(AppInfo::kBlacklistUpdatedEvent)};
+    if (!blacklistUpdated.IsValid()) {
+        const DWORD error = GetLastError();
+        driver->close();
+        SignalDriverStart(error, startupSignalled);
+        return;
+    }
     ServiceProxyContext proxy;
     proxy.server = &server;
     proxy.driver = driver;
     proxy.rulesPath = &rulesPath;
+    proxy.blacklistUpdated = blacklistUpdated.Get();
 
     PSECURITY_DESCRIPTOR eventDescriptor = nullptr;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -1268,11 +1297,12 @@ DWORD portmaster_set_app_sources(const std::wstring& path, const SocksProxy::Add
 }
 
 #ifdef FIREWALLX_TEST_VERDICTS
-void IngestWorkProbe::ServiceMaintenance(bool local) {
+void IngestWorkProbe::ServiceMaintenance(bool local, HANDLE blacklistUpdated) {
     pipe_transport::UniqueHandle stop{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
     pipe_transport::UniqueHandle wake{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
     ServiceProxyContext proxy;
     proxy.processLocally = local;
+    proxy.blacklistUpdated = blacklistUpdated;
     struct Restore {
         HANDLE stop = g_driverWake;
         HANDLE wake = g_proxyWake;

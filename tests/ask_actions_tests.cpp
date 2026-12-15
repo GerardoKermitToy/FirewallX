@@ -9307,6 +9307,14 @@ int main(int argc, char** argv) {
             WSACleanup();
             return 0;
         }
+        if (argc == 2 && std::string(argv[1]) == "--blacklist-update-only") {
+            TestBlacklistUpdateAccess();
+            TestBlacklistUpdateReload();
+            TestBlacklistUpdateService();
+            std::cout << "Blacklist update notification tests passed\n";
+            WSACleanup();
+            return 0;
+        }
         if (argc == 2 && std::string(argv[1]) == "--blacklist-only") {
             TestDomainBlacklist();
             TestServiceDomainBlacklist();

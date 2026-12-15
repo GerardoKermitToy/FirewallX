@@ -28,7 +28,8 @@ bool Enabled();
 bool SetEnabled(bool enabled);
 bool IsBlocked(std::wstring_view domain);
 
-// Файл и флажок читаются при запуске, отключении GUI и явном действии, не на пакете.
+// Файл и флажок читаются при запуске, отключении GUI, уведомлении и явном действии,
+// но не на пакете.
 // Отсутствующий blacklist.txt равнозначен пустому списку.
 // Ошибка чтения, разбора или записи не заменяет действующий индекс.
 DWORD Reload(std::wstring& text, size_t& invalidLine);
@@ -50,3 +51,14 @@ DWORD Reload(std::wstring* text = nullptr);
 DWORD Save(const std::wstring& text);
 
 } // пространство имён IpBlacklist
+
+namespace BlacklistUpdate {
+
+// Автосброс: одно уведомление получает либо служба, либо оконный процесс.
+// Владелец закрывает дескриптор. Пользователям выдано EVENT_MODIFY_STATE без ожидания.
+HANDLE CreateUpdateEvent(const wchar_t* name);
+// Перечитывает включённые списки, сохраняя прежний индекс при ошибке.
+// true — хотя бы один список успешно переустановлен.
+bool ReloadEnabled();
+
+} // пространство имён BlacklistUpdate

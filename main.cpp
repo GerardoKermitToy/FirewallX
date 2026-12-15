@@ -128,7 +128,13 @@ constexpr UINT kMsgContinueOperation = WM_APP + 3;
 constexpr UINT kMsgServiceInfoChanged = WM_APP + 4;
 constexpr UINT kMsgMonitorReady       = WM_APP + 5;
 constexpr UINT kMsgDriverStartFailed = WM_APP + 6;
+constexpr UINT kMsgBlacklistUpdated  = WM_APP + 7;
 constexpr UINT kTrayIconId = 1;
+
+void CALLBACK OnBlacklistUpdated(void* context, BOOLEAN) {
+    // Только доставка: файлы и pending обрабатывает UI, в том числе в модальном цикле.
+    PostMessageW(static_cast<HWND>(context), kMsgBlacklistUpdated, 0, 0);
+}
 
 enum {                                  // элементы панели команд
     IDC_FILTER = 1100, IDC_RESET, IDC_PASSIVE
@@ -505,6 +511,7 @@ class App {
 public:
     explicit App(SocksProxy::ProcessLifetime* socksLifetime = nullptr) : socksLifetime_(socksLifetime) {}
     ~App() {
+        StopBlacklistWatch();
         if (autoSignatureThread_) CloseHandle(autoSignatureThread_);
         monitor_.Stop();
         ServiceInfo::Shutdown();
@@ -530,6 +537,16 @@ private:
     };
 
     LRESULT WndProc(HWND, UINT, WPARAM, LPARAM);
+    void StopBlacklistWatch() {
+        if (blacklistWait_) {
+            UnregisterWaitEx(blacklistWait_, INVALID_HANDLE_VALUE);
+            blacklistWait_ = nullptr;
+        }
+        if (blacklistEvent_) {
+            CloseHandle(blacklistEvent_);
+            blacklistEvent_ = nullptr;
+        }
+    }
     void BuildMenu();
     // force = true: обновить безусловно (открытие меню — там же читается
     // состояние службы).
@@ -729,6 +746,8 @@ private:
     UINT         sourceMsg_ = 0;
     UINT         taskbarMsg_ = 0;
     UINT         activateMsg_ = 0;
+    HANDLE       blacklistEvent_ = nullptr;
+    HANDLE       blacklistWait_ = nullptr;
     GeoIp&       geoIp_ = GeoIp::Shared();
     TreeList     list_;
     ProcessCache cache_;
@@ -1209,6 +1228,10 @@ LRESULT App::WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     // Рабочий поток переключил источник driver records. Tick немедленно
     // запрашивает фоновое обновление таблиц, не ожидая секундного таймера.
     if (sourceMsg_ && msg == sourceMsg_) {
+        // До подтверждения proxy старый сигнал ещё могла получить служба.
+        // После подключения окно обязательно подхватывает актуальные файлы.
+        if ((portmaster_service_connected() || firewallxndisfilter_service_connected()) &&
+            BlacklistUpdate::ReloadEnabled()) RulesChanged();
         Tick();
         return 0;
     }
@@ -1243,6 +1266,14 @@ LRESULT App::WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (!exiting_ && pendingOperation_ == PendingOperation::None) {
             if (templateErrorFile_.empty()) ShowDriverInstruction();
             else ShowTemplateLoadError(static_cast<DWORD>(wp), templateErrorFile_);
+        }
+        return 0;
+
+    case kMsgBlacklistUpdated:
+        if (!exiting_ && BlacklistUpdate::ReloadEnabled()) {
+            RulesChanged();
+            Tick();
+            DrainIngest();
         }
         return 0;
 
@@ -1369,6 +1400,16 @@ LRESULT App::WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         // Единый сетевой снимок готов до приёма соединений. Дальше его
         // обновляют уведомления Windows, а matcher только читает данные.
         addrMacrosVersion_ = AddrMacros::Version(true);
+
+        // Подписка создаётся до чтения: обновление во время запуска останется
+        // сообщением в очереди. Callback не выполняет ввод-вывод и не ждёт UI.
+        blacklistEvent_ = BlacklistUpdate::CreateUpdateEvent(AppInfo::kBlacklistUpdatedEvent);
+        if (!blacklistEvent_ || !RegisterWaitForSingleObject(
+                &blacklistWait_, blacklistEvent_, OnBlacklistUpdated, h,
+                INFINITE, WT_EXECUTEDEFAULT)) {
+            warn_ += FormatWinError(GetLastError()) + L"; ";
+            StopBlacklistWatch();
+        }
 
         // Список читается один раз перед приёмом пакетов. Ошибочный файл
         // остаётся доступен для исправления во вкладке настроек.
@@ -1774,6 +1815,7 @@ LRESULT App::WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_DESTROY:
+        StopBlacklistWatch();
         debug_.Close();
         ServiceInfo::SetNotification(nullptr, 0);
 		portmaster_stop();
@@ -2048,6 +2090,9 @@ void App::RequestExit() {
     exiting_ = true;
     RefreshServiceState();
     portmaster_prepare_desktop_exit(svc_.installed);
+    // Прекращаем забирать сигналы до отключения pipe: после этого за списки
+    // отвечает служба, а сообщения закрывающегося окна уже не обрабатываются.
+    StopBlacklistWatch();
     portmaster_stop();
     DestroyWindow(hwnd_);
 }

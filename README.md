@@ -135,8 +135,15 @@ that is hidden or unavailable.
 
 Both lists work in the application and service, for traffic from either driver.
 The editor supports UTF-8 with or without a BOM and UTF-16 with a BOM. Apply edits
-with **Save**; after editing externally, use **Reload file** or restart the application
-or service. Files are not monitored automatically.
+with **Save**; after editing externally, use **Reload file** or an update notification.
+Files are not monitored automatically.
+
+A background updater can replace both files, then open the global event
+`Global\FirewallX.BlacklistUpdated.v1` with `EVENT_MODIFY_STATE` and call `SetEvent`.
+Standard users can signal it without elevation. FirewallX reloads and applies the
+enabled lists; read errors preserve the previous index. The connected graphical
+process handles notifications; the service resumes after it disconnects. The event
+resets automatically, so the updater must not call `ResetEvent`.
 
 ### Interface and background operation
 

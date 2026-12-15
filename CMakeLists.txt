@@ -754,6 +754,9 @@ if(FIREWALLX_BUILD_TESTS)
     set_tests_properties(ndis_service_policy PROPERTIES TIMEOUT 30 LABELS "no-driver")
     add_test(NAME route_policy_retry COMMAND ask_actions_tests --route-policy-retry-only)
     set_tests_properties(route_policy_retry PROPERTIES TIMEOUT 30 LABELS "no-driver")
+    add_test(NAME blacklist_update COMMAND ask_actions_tests --blacklist-update-only)
+    set_tests_properties(blacklist_update
+        PROPERTIES TIMEOUT 30 LABELS "no-driver" RESOURCE_LOCK firewallx_ui)
     add_test(NAME ip_blacklist COMMAND ask_actions_tests --ip-blacklist-only)
     add_test(NAME ip_blacklist_service COMMAND ask_actions_tests --ip-blacklist-service-only)
     set_tests_properties(ip_blacklist ip_blacklist_service
