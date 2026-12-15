@@ -1708,7 +1708,7 @@ LRESULT App::WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 if (Ui::ShowMessage(h,
                         LoadStringRes(IDS_RULES_CLEAR_CONFIRM).c_str(),
                         LoadStringRes(IDS_RULES_TITLE).c_str(),
-                        MB_ICONWARNING | MB_YESNO) == IDYES) {
+                        MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) == IDYES) {
                     rules_.Clear();
                     RulesChanged();
                     Tick();
