@@ -193,15 +193,77 @@ not translation keys.
 
 ## `[Discovery]`: optional section
 
-The keys `ProgramFiles`, `LocalAppData`, `RoamingAppData`, `ProgramData`, and
-`Windows` contain root-relative EXE search patterns separated by `;`. Path
-components support `*` and `?` wildcards. `ProgramFiles` searches both the normal
-and x86 directories. Example:
-`ProgramFiles=Vendor\Product\app.exe;Vendor\Product\*\helper.exe`.
+All search keys below contain root-relative EXE paths separated by `;`. Path
+components support `*` and `?` wildcards. Only the specified components are
+expanded: there is no recursive whole-drive search, and `**` is not recursive.
 
-Absolute paths and parent-directory traversal (`..`) are rejected. Standard
-searches through system directories, App Paths, and service configuration run
-independently of this section. Signature checks still apply before generation.
+| Key | Search root |
+| --- | --- |
+| `ProgramFiles` | Normal and x86 application directories. |
+| `CommonProgramFiles` | Normal and x86 common application files directories. |
+| `LocalAppData` | The current account's local application data directory. |
+| `RoamingAppData` | The current account's roaming application data directory. |
+| `ProgramData` | Shared application data. |
+| `Windows` | The actual Windows installation directory. |
+| `UserProfile` | The current account's profile directory. |
+| `Public` | The shared public profile directory. |
+| `Desktop` | The current account's actual Desktop directory. |
+| `Documents` | The current account's actual Documents directory. |
+| `Downloads` | The current account's actual Downloads directory. |
+| `DriveRoot` | The root of each selected drive; for example, `Apps\Vendor\app.exe`. |
+| `Drives` | Optional drive selection for this INI's Discovery paths; see below. |
+
+Known folders are resolved for the account running the generator. A service
+account's profile is not the interactive user's profile.
+
+### Selecting drives
+
+- Omitted `Drives` or `Drives=system`: only the drive containing Windows, as before.
+- `Drives=fixed`: all currently available fixed local drives.
+- `Drives=C:;D:`: explicitly selected drive letters, case-insensitive. A letter
+  can also select a removable drive. Missing drives are skipped.
+- Values can be combined, for example `Drives=system;D:` or `Drives=fixed;E:`.
+  Duplicate selections are removed. An explicitly empty `Drives` is invalid.
+
+Network and optical drives are not searched, even when explicitly selected.
+Drive availability is captured once per generation; nothing is polled in the
+background. These settings affect only `[Discovery]`, not App Paths or SCM.
+
+For drives selected by letter or `fixed`, `ProgramFiles`, `CommonProgramFiles`,
+and `ProgramData` also check the same root-relative installation paths on those
+drives. For example, a normal root of
+`C:\Program Files` and `Drives=C:;D:` gives both `C:\Program Files` and
+`D:\Program Files`. All other known folders retain their actual locations:
+selecting `D:` allows a Downloads folder moved there, but does not invent a
+second Windows installation or duplicate user profiles. `DriveRoot` supplies
+custom installation and portable-program paths on any selected drive.
+
+```ini
+[Discovery]
+Drives=fixed
+ProgramFiles=Vendor\Product\app.exe;Vendor\Product\*\helper.exe
+CommonProgramFiles=Vendor\Product\helper.exe
+LocalAppData=Programs\Vendor\app.exe
+UserProfile=scoop\apps\product\*\app.exe
+Downloads=ProductPortable\app.exe
+Desktop=ProductPortable\app.exe
+DriveRoot=Apps\Vendor\app.exe;PortableApps\ProductPortable\App\Product\app.exe
+```
+
+Use `Drives=system;D:` instead to restrict these checks to the Windows drive and
+`D:`. Adding `Drives` without any search paths does not enable a whole-drive scan.
+Existing shipped INI files keep the `system` default until configured otherwise.
+
+Both path separators are accepted and stored as `\`. Absolute paths, UNC paths,
+parent-directory traversal (`..`), empty list elements, invalid Windows filename
+characters, and components ending in a dot or space are rejected. Directory
+junctions, symbolic links, mounted-volume directories, and other reparse points
+are not followed by the pattern search. Inaccessible paths are skipped; the
+generator does not bypass directory permissions. Duplicate patterns are searched
+once, and duplicate files are verified once. Standard searches through system
+directories, App Paths, and service configuration run independently. Trusted
+signature checks still apply before generation; a matching path alone is not
+sufficient to create a rule.
 
 ## `[Strings.XXXX]`
 

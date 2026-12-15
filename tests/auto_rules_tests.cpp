@@ -3,11 +3,13 @@
 #include "package_test_path.h"
 #include "ingest_work_probe.h"
 #include "preset_catalog_probe.h"
+#include "rule_generator_probe.h"
 
 #include <cstdlib>
 #include <iostream>
 #include <thread>
 #include <tuple>
+#include <winioctl.h>
 
 namespace {
 DriverVerdictSession testSession;
@@ -1981,7 +1983,55 @@ void TestTemplateErrorResources() {
     SetUiLang(previous);
 }
 
+void TestDiscoverySearchPatterns() {
+    using enum RulePresets::SearchRoot;
+    constexpr uint32_t c = 1u << 2, d = 1u << 3, e = 1u << 4, n = 1u << 13, z = 1u << 25;
+    const std::vector<std::wstring> programFiles{L"C:\\Program Files", L"C:\\Program Files (x86)"};
+    const auto patterns = [&](RulePresets::SearchLocation location, const std::vector<std::wstring>& roots) {
+        return RuleGeneratorProbe::SearchPatterns(location, roots, c, c | d | e, c | d);
+    };
+    CheckAuto(patterns({ProgramFiles, L"Vendor\\app.exe"}, programFiles) ==
+              std::vector<std::wstring>{L"C:\\Program Files\\Vendor\\app.exe",
+                                        L"C:\\Program Files (x86)\\Vendor\\app.exe"},
+              "default discovery no longer stays on the Windows drive");
+    CheckAuto(patterns({ProgramFiles, L"Vendor\\app.exe", d}, programFiles) ==
+              std::vector<std::wstring>{L"D:\\Program Files\\Vendor\\app.exe",
+                                        L"D:\\Program Files (x86)\\Vendor\\app.exe"},
+              "explicit drive did not receive normal and x86 installation paths");
+    CheckAuto(patterns({ProgramFiles, L"app.exe"}, {L"D:\\Programs"}).empty() &&
+              patterns({ProgramFiles, L"app.exe", RulePresets::SearchSystemDrive | d}, {L"D:\\Programs"}) ==
+              std::vector<std::wstring>{L"D:\\Programs\\app.exe"},
+              "merged discovery selections invented an installation path on the system drive");
+    CheckAuto(patterns({ProgramFiles, L"Vendor\\app.exe", RulePresets::SearchFixedDrives}, programFiles).size() == 4,
+              "fixed drive discovery omitted a disk or included removable media");
+    CheckAuto(patterns({DriveRoot, L"Apps\\*\\app.exe", RulePresets::SearchSystemDrive | d | e}, {L"A:\\"}) ==
+              std::vector<std::wstring>{L"C:\\Apps\\*\\app.exe", L"D:\\Apps\\*\\app.exe", L"E:\\Apps\\*\\app.exe"},
+              "mixed drive selection lost the system drive or explicit removable drive");
+    CheckAuto(patterns({DriveRoot, L"app.exe", RulePresets::SearchFixedDrives}, {L"A:\\"}) ==
+              std::vector<std::wstring>{L"C:\\app.exe", L"D:\\app.exe"},
+              "fixed drive selection scanned removable media");
+    CheckAuto(patterns({DriveRoot, L"app.exe", n | z}, {L"A:\\"}).empty(),
+              "discovery included a network or missing drive");
+    for (const auto root : {LocalAppData, RoamingAppData, UserProfile, Public, Desktop, Documents, Downloads, Windows}) {
+        CheckAuto(patterns({root, L"Portable\\app.exe", RulePresets::SearchFixedDrives}, {L"D:\\Moved"}) ==
+                  std::vector<std::wstring>{L"D:\\Moved\\Portable\\app.exe"},
+                  "known folder was not resolved at its actual location or was mirrored to another disk");
+        CheckAuto(patterns({root, L"app.exe"}, {L"D:\\Moved"}).empty(),
+                  "default discovery read a redirected folder on another drive");
+    }
+    for (const auto root : {CommonProgramFiles, ProgramData}) {
+        CheckAuto(patterns({root, L"Vendor\\app.exe", d}, {L"C:\\Shared"}) ==
+                  std::vector<std::wstring>{L"D:\\Shared\\Vendor\\app.exe"},
+                  "shared installation root was not mirrored to the selected drive");
+    }
+    CheckAuto(patterns({ProgramFiles, L"app.exe", c},
+              {L"C:/Programs/", L"c:\\programs", L"", L"\\\\server\\share", L"C:relative"}) ==
+              std::vector<std::wstring>{L"C:\\Programs\\app.exe"},
+              "discovery duplicated a root or accepted a network or relative folder");
+}
+
 void TestExternalPresetCatalog() {
+    TestDiscoverySearchPatterns();
     TestTemplateErrorResources();
     TempDirectory dir;
     const std::wstring file = dir.File(L"preset.ini");
@@ -2052,7 +2102,9 @@ void TestExternalPresetCatalog() {
                   "external-only rule data was changed or omitted");
         const auto locations = RulePresets::SearchLocations();
         CheckAuto(locations.size() == 1 && locations[0].root == RulePresets::SearchRoot::ProgramFiles &&
-                  locations[0].pattern == L"Example\\external-only.exe", "external discovery pattern was omitted");
+                  locations[0].pattern == L"Example\\external-only.exe" &&
+                  locations[0].drives == RulePresets::SearchSystemDrive,
+                  "external discovery pattern or default drive selection was omitted");
         SetUiLang(UiLang::Russian);
         CheckAuto(RulePresets::Load(dir.path) == ERROR_SUCCESS && english.lifetime.expired() &&
                   !PresetCatalogProbe::ContainsText(L"First title") &&
@@ -2147,6 +2199,141 @@ void TestExternalPresetCatalog() {
                   currentCatalog.rules == baseline.rules && currentCatalog.locations == baseline.locations,
                   "repeated loading accumulated template data");
     }
+    // Настройки дисков принадлежат путям своего INI; одинаковые пути объединяют маски.
+    auto discovery = replace(sample, L"[Discovery]\n", L"[Discovery]\nDrives=system;fixed;c:;D:;d:\n");
+    const std::pair<const wchar_t*, RulePresets::SearchRoot> extraRoots[] = {
+        {L"CommonProgramFiles", RulePresets::SearchRoot::CommonProgramFiles},
+        {L"LocalAppData", RulePresets::SearchRoot::LocalAppData},
+        {L"RoamingAppData", RulePresets::SearchRoot::RoamingAppData},
+        {L"ProgramData", RulePresets::SearchRoot::ProgramData},
+        {L"Windows", RulePresets::SearchRoot::Windows},
+        {L"UserProfile", RulePresets::SearchRoot::UserProfile},
+        {L"Public", RulePresets::SearchRoot::Public},
+        {L"Desktop", RulePresets::SearchRoot::Desktop},
+        {L"Documents", RulePresets::SearchRoot::Documents},
+        {L"Downloads", RulePresets::SearchRoot::Downloads},
+        {L"DriveRoot", RulePresets::SearchRoot::DriveRoot}
+    };
+    std::wstring searchFields;
+    for (const auto& [key, root] : extraRoots)
+        searchFields += std::wstring(key) + L"=Portable/app.exe\n";
+    discovery = replace(discovery, L"[Rule.1]", searchFields + L"[Rule.1]");
+    write(file, discovery);
+    CheckAuto(RulePresets::Load(dir.path) == ERROR_SUCCESS, "new discovery roots were rejected");
+    const auto discoveredLocations = RulePresets::SearchLocations();
+    CheckAuto(discoveredLocations.size() == std::size(extraRoots) + 1 &&
+              std::all_of(discoveredLocations.begin(), discoveredLocations.end(), [](const auto& location) {
+                  return location.drives == (RulePresets::SearchSystemDrive | RulePresets::SearchFixedDrives |
+                                             (1u << 2) | (1u << 3));
+              }), "per-file drive selection was not parsed or duplicated");
+    for (const auto& [key, root] : extraRoots)
+        CheckAuto(std::any_of(discoveredLocations.begin(), discoveredLocations.end(), [&](const auto& location) {
+            return location.root == root && location.pattern == L"Portable\\app.exe";
+        }), "new discovery root or normalized path was omitted");
+    write(file, replace(sample, L"[Discovery]\n", L"[Discovery]\nDrives=D:\n"));
+    write(second, sample);
+    CheckAuto(RulePresets::Load(dir.path) == ERROR_SUCCESS, "cannot merge drive selections");
+    auto mergedLocations = RulePresets::SearchLocations();
+    CheckAuto(mergedLocations.size() == 1 &&
+              mergedLocations[0].drives == (RulePresets::SearchSystemDrive | (1u << 3)),
+              "identical discovery paths retained duplicate strings or lost drive selections");
+    write(second, replace(sample, L"ProgramFiles=Example", L"Downloads=Example"));
+    CheckAuto(RulePresets::Load(dir.path) == ERROR_SUCCESS, "independent discovery roots were rejected");
+    mergedLocations = RulePresets::SearchLocations();
+    CheckAuto(mergedLocations.size() == 2 &&
+              std::any_of(mergedLocations.begin(), mergedLocations.end(), [](const auto& location) {
+                  return location.root == RulePresets::SearchRoot::Downloads &&
+                         location.drives == RulePresets::SearchSystemDrive;
+              }), "drive selection from another INI leaked to an unrelated path");
+    CheckAuto(DeleteFileW(second.c_str()), "cannot remove discovery fixture");
+    write(file, replace(discovery, L"Generate=1", L"Generate=0"));
+    CheckAuto(RulePresets::Load(dir.path) == ERROR_SUCCESS && RulePresets::SearchLocations().empty(),
+              "generation-disabled template retained discovery paths");
+    write(file, sample);
+    CheckAuto(RulePresets::Load(dir.path) == ERROR_SUCCESS, "cannot restore discovery baseline");
+    const auto retainedDiscovery = PresetCatalogProbe::Inspect();
+    for (const auto value : {L"", L";", L"fixed;", L";system", L"C:;;D:", L"all", L"remote", L"C", L"C:\\", L"1:"}) {
+        write(file, replace(sample, L"[Discovery]\n", std::wstring(L"[Discovery]\nDrives=") + value + L"\n"));
+        std::wstring errorFile;
+        CheckAuto(RulePresets::Load(dir.path, &errorFile) == ERROR_BAD_FORMAT && errorFile == file &&
+                  !retainedDiscovery.lifetime.expired(), "invalid drive selection replaced the catalog or lost its path");
+    }
+    for (const auto value : {L"C:\\Apps\\app.exe", L"C:app.exe", L"\\\\server\\app.exe", L"/Apps/app.exe",
+                             L"..\\app.exe", L"Apps/../app.exe", L"Apps\\.. \\app.exe", L"Apps\\.\\app.exe",
+                             L"Apps\\app.exe;", L";Apps\\app.exe", L"Apps\\\\app.exe", L"Apps\\app.exe\\",
+                             L"Apps.\\app.exe", L"Apps\\app.exe:stream", L"Apps\\<app>.exe", L"Apps\\\"app.exe"}) {
+        write(file, replace(sample, L"ProgramFiles=Example\\external-only.exe", std::wstring(L"DriveRoot=") + value));
+        std::wstring errorFile;
+        CheckAuto(RulePresets::Load(dir.path, &errorFile) == ERROR_BAD_FORMAT && errorFile == file &&
+                  !retainedDiscovery.lifetime.expired(), "unsafe discovery path replaced the catalog or lost its filename");
+    }
+
+    // Реальный поиск выполняется только в изолированной временной папке, без службы и драйвера.
+    TempDirectory applications;
+    wchar_t systemDirectory[MAX_PATH]{};
+    CheckAuto(GetSystemDirectoryW(systemDirectory, MAX_PATH), "cannot find signed discovery fixture");
+    const std::wstring relative = applications.path.substr(3);
+    const std::wstring uniqueName = applications.path.substr(applications.path.find_last_of(L"\\") + 1);
+    const std::wstring signedName = uniqueName + L"-signed.exe", unsignedName = uniqueName + L"-unsigned.exe";
+    const std::wstring signedApplication = applications.path + L"\\" + signedName;
+    const std::wstring unsignedApplication = applications.path + L"\\" + unsignedName;
+    CheckAuto(CopyFileW((std::wstring(systemDirectory) + L"\\cmd.exe").c_str(), signedApplication.c_str(), FALSE) &&
+              CopyFileW(ModuleDirFile(L"auto_rules_tests.exe").c_str(), unsignedApplication.c_str(), FALSE),
+              "cannot copy discovery executables");
+    auto scanTemplate = replace(sample, L"Executables=external-only.exe", L"Executables=" + signedName + L";" + unsignedName);
+    scanTemplate = replace(scanTemplate, L"ProgramFiles=Example\\external-only.exe",
+        L"Drives=" + applications.path.substr(0, 2) + L"\nDriveRoot=" + relative + L"\\*.exe;" +
+        relative + L"\\" + signedName);
+    write(file, scanTemplate);
+    CheckAuto(RulePresets::Load(dir.path) == ERROR_SUCCESS, "cannot load isolated scan template");
+    std::atomic_bool scanCancelled{false};
+    size_t checkedFiles = 0;
+    auto scan = RuleGenerator::Scan(scanCancelled, [&](size_t, size_t total) { checkedFiles = total; });
+    CheckAuto(!scan.cancelled && checkedFiles == 2 && scan.rules.size() == 1 && scan.files.size() == 1 &&
+              EqualNoCase(scan.rules[0].appPath, signedApplication),
+              "configured discovery omitted a signed file, accepted an unsigned file or repeated verification");
+    scan = {};
+    // Junction не требует привилегии создания символических ссылок или режима разработчика.
+    // Ни точный путь, ни маска не должны переходить через него в каталог с EXE.
+    const std::wstring link = applications.File(L"linked");
+    CheckAuto(CreateDirectoryW(link.c_str(), nullptr), "cannot create discovery junction directory");
+    HANDLE junction = CreateFileW(link.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    CheckAuto(junction != INVALID_HANDLE_VALUE, "cannot open discovery junction directory");
+    struct {
+        DWORD tag = IO_REPARSE_TAG_MOUNT_POINT;
+        WORD length = 0, reserved = 0;
+        WORD substituteOffset = 0, substituteLength = 0, printOffset = 0, printLength = 0;
+        wchar_t names[2 * MAX_PATH + 16]{};
+    } reparse;
+    const std::wstring substitute = L"\\??\\" + applications.path;
+    reparse.substituteLength = static_cast<WORD>(substitute.size() * sizeof(wchar_t));
+    reparse.printOffset = static_cast<WORD>(reparse.substituteLength + sizeof(wchar_t));
+    reparse.printLength = static_cast<WORD>(applications.path.size() * sizeof(wchar_t));
+    reparse.length = static_cast<WORD>(8 + reparse.printOffset + reparse.printLength + sizeof(wchar_t));
+    std::copy(substitute.begin(), substitute.end(), reparse.names);
+    std::copy(applications.path.begin(), applications.path.end(), reparse.names + reparse.printOffset / sizeof(wchar_t));
+    DWORD returned = 0;
+    const bool linked = DeviceIoControl(junction, FSCTL_SET_REPARSE_POINT, &reparse, reparse.length + 8,
+                                       nullptr, 0, &returned, nullptr) != FALSE;
+    CloseHandle(junction);
+    CheckAuto(linked, "cannot create discovery junction fixture");
+    write(file, replace(scanTemplate, relative + L"\\*.exe;" + relative + L"\\" + signedName,
+                        relative + L"\\linked\\" + signedName + L";" + relative + L"\\*\\" + signedName));
+    CheckAuto(RulePresets::Load(dir.path) == ERROR_SUCCESS, "cannot load linked scan template");
+    checkedFiles = 1;
+    scan = RuleGenerator::Scan(scanCancelled, [&](size_t, size_t total) { checkedFiles = total; });
+    CheckAuto(!scan.cancelled && checkedFiles == 0 && scan.rules.empty() && scan.files.empty(),
+              "discovery followed a directory reparse point");
+    CheckAuto(RemoveDirectoryW(link.c_str()), "cannot remove discovery directory link");
+    scanCancelled.store(true);
+    scan = RuleGenerator::Scan(scanCancelled, {});
+    CheckAuto(scan.cancelled && scan.rules.empty() && scan.files.empty(), "cancelled discovery retained files or rules");
+    CheckAuto(DeleteFileW(signedApplication.c_str()) && DeleteFileW(unsignedApplication.c_str()),
+              "cannot remove discovery executables");
+    write(file, sample);
+    CheckAuto(RulePresets::Load(dir.path) == ERROR_SUCCESS, "cannot restore catalog after discovery tests");
+
     for (const auto& invalid : {
             replace(sample, L"Protocol=17", L"Protocol=1"),
             replace(sample, L"198.51.100.0/24", L"198.51.100.0/99"),

@@ -34,7 +34,8 @@ Result VerifyCandidates(const std::vector<std::wstring>& paths,
                         const std::vector<ServiceCandidate>& services,
                         const std::atomic_bool& cancel, const Progress& progress);
 
-// Однократный ограниченный поиск без обхода дисков и фонового опроса.
+// Однократный поиск по путям Discovery на выбранных в INI дисках,
+// без полного обхода файловой системы и фонового опроса.
 Result Scan(const std::atomic_bool& cancel, const Progress& progress);
 
 } // namespace RuleGenerator

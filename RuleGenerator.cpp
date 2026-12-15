@@ -8,9 +8,14 @@
 #include <winsvc.h>
 
 #include <algorithm>
+#include <map>
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
+
+#ifdef FIREWALLX_TEST_VERDICTS
+#include "tests/rule_generator_probe.h"
+#endif
 
 namespace RuleGenerator {
 namespace {
@@ -99,6 +104,65 @@ std::wstring KnownFolder(REFKNOWNFOLDERID id) {
     if (FAILED(SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, nullptr, &value))) return {};
     std::wstring result(value);
     CoTaskMemFree(value);
+    return result;
+}
+
+uint32_t DriveBit(std::wstring_view path) {
+    if (path.size() < 3 || path[1] != L':' || (path[2] != L'\\' && path[2] != L'/')) return 0;
+    const wchar_t letter = path[0] >= L'a' && path[0] <= L'z' ? path[0] - L'a' + L'A' : path[0];
+    return letter >= L'A' && letter <= L'Z' ? 1u << (letter - L'A') : 0;
+}
+
+std::vector<std::wstring> DiscoveryFolders(RulePresets::SearchRoot root, const std::wstring& windows) {
+    using enum RulePresets::SearchRoot;
+    switch (root) {
+    case ProgramFiles: return {KnownFolder(FOLDERID_ProgramFiles), KnownFolder(FOLDERID_ProgramFilesX86)};
+    case CommonProgramFiles: return {KnownFolder(FOLDERID_ProgramFilesCommon), KnownFolder(FOLDERID_ProgramFilesCommonX86)};
+    case LocalAppData: return {KnownFolder(FOLDERID_LocalAppData)};
+    case RoamingAppData: return {KnownFolder(FOLDERID_RoamingAppData)};
+    case ProgramData: return {KnownFolder(FOLDERID_ProgramData)};
+    case Windows: return {windows};
+    case UserProfile: return {KnownFolder(FOLDERID_Profile)};
+    case Public: return {KnownFolder(FOLDERID_Public)};
+    case Desktop: return {KnownFolder(FOLDERID_Desktop)};
+    case Documents: return {KnownFolder(FOLDERID_Documents)};
+    case Downloads: return {KnownFolder(FOLDERID_Downloads)};
+    // Буква заменяется на каждый выбранный диск; путь относительно его корня.
+    case DriveRoot: return {L"A:\\"};
+    }
+    return {};
+}
+
+std::vector<std::wstring> SearchPatterns(const RulePresets::SearchLocation& location,
+                                        const std::vector<std::wstring>& folders,
+                                        uint32_t systemDrive, uint32_t localDrives,
+                                        uint32_t fixedDrives) {
+    uint32_t drives = location.drives;
+    if (drives & RulePresets::SearchFixedDrives) drives |= fixedDrives;
+    drives &= localDrives;
+    const uint32_t mirrorDrives = drives;
+    if (location.drives & RulePresets::SearchSystemDrive) drives |= systemDrive & localDrives;
+    std::vector<std::wstring> result;
+    // Буквы и fixed разрешают искать каталоги установки на других дисках.
+    // system и пользовательские папки сохраняют поиск по настоящему расположению.
+    using enum RulePresets::SearchRoot;
+    const bool mirror = location.root == ProgramFiles || location.root == CommonProgramFiles || location.root == ProgramData;
+    for (unsigned drive = 0; drive < 26; ++drive) {
+        const uint32_t bit = 1u << drive;
+        if (!(drives & bit)) continue;
+        for (const auto& folder : folders) {
+            const uint32_t source = DriveBit(folder);
+            if (!source || (location.root != DriveRoot && !(source & bit) && !(mirror && (mirrorDrives & bit)))) continue;
+            std::wstring pattern = folder;
+            std::replace(pattern.begin(), pattern.end(), L'/', L'\\');
+            pattern[0] = static_cast<wchar_t>(L'A' + drive);
+            if (pattern.back() != L'\\') pattern += L'\\';
+            pattern += location.pattern;
+            if (std::none_of(result.begin(), result.end(), [&](const auto& existing) {
+                return EqualNoCase(existing, pattern);
+            })) result.push_back(std::move(pattern));
+        }
+    }
     return result;
 }
 
@@ -204,6 +268,7 @@ std::wstring ReadServiceDll(HKEY root, const std::wstring& serviceKey) {
 }
 
 Result Scan(const std::atomic_bool& cancel, const Progress& progress) {
+    if (cancel.load(std::memory_order_relaxed)) return Result{{}, {}, true};
     std::vector<std::wstring> paths;
     std::unordered_set<std::wstring> pathKeys;
     const auto add = [&](const std::wstring& raw) {
@@ -217,17 +282,24 @@ Result Scan(const std::atomic_bool& cancel, const Progress& progress) {
     wchar_t windowsBuffer[MAX_PATH]{};
     const UINT windowsSize = GetWindowsDirectoryW(windowsBuffer, MAX_PATH);
     const std::wstring windows = windowsSize && windowsSize < MAX_PATH ? windowsBuffer : L"";
-    // Типовые каталоги проверяются только на диске Windows и без перехода
-    // через точки повторной обработки, способные вести на другой носитель.
-    const auto onWindowsDrive = [&](const std::wstring& path) {
-        return windows.size() >= 2 && path.size() >= 2 && windows[1] == L':' && path[1] == L':' &&
-            CompareStringOrdinal(windows.data(), 1, path.data(), 1, TRUE) == CSTR_EQUAL;
-    };
+    // Список локальных носителей снимается один раз. Сеть и оптические диски
+    // не просматриваются; съёмные носители доступны только по явной букве в INI.
+    uint32_t localDrives = GetLogicalDrives(), fixedDrives = 0;
+    for (unsigned drive = 0; drive < 26; ++drive) {
+        if (cancel.load(std::memory_order_relaxed)) break;
+        const uint32_t bit = 1u << drive;
+        if (!(localDrives & bit)) continue;
+        const wchar_t root[] = {static_cast<wchar_t>(L'A' + drive), L':', L'\\', L'\0'};
+        const UINT type = GetDriveTypeW(root);
+        if (type == DRIVE_FIXED) fixedDrives |= bit;
+        else if (type != DRIVE_REMOVABLE) localDrives &= ~bit;
+    }
+    const uint32_t systemDrive = DriveBit(windows);
     std::unordered_map<std::wstring, bool> checkedDirectories;
     std::function<bool(const std::wstring&)> safeDirectory = [&](const std::wstring& input) {
         std::wstring dir = input;
         if (dir.size() == 2 && dir[1] == L':') dir.push_back(L'\\');
-        if (!onWindowsDrive(dir)) return false;
+        if (!(DriveBit(dir) & localDrives)) return false;
         const std::wstring key = FoldCaseCopy(dir);
         const auto cached = checkedDirectories.find(key);
         if (cached != checkedDirectories.end()) return cached->second;
@@ -262,31 +334,16 @@ Result Scan(const std::atomic_bool& cancel, const Progress& progress) {
         }
     }
 
-    const std::wstring programFiles = KnownFolder(FOLDERID_ProgramFiles);
-    const std::wstring programFilesX86 = KnownFolder(FOLDERID_ProgramFilesX86);
-    const std::wstring local = KnownFolder(FOLDERID_LocalAppData);
-    const std::wstring roaming = KnownFolder(FOLDERID_RoamingAppData);
-    const std::wstring programData = KnownFolder(FOLDERID_ProgramData);
+    std::map<RulePresets::SearchRoot, std::vector<std::wstring>> folders;
+    std::unordered_set<std::wstring> searchedPatterns;
     for (const auto& location : RulePresets::SearchLocations()) {
         if (cancel.load(std::memory_order_relaxed)) break;
-        switch (location.root) {
-        case RulePresets::SearchRoot::ProgramFiles:
-            for (const std::wstring* root : {&programFiles, &programFilesX86})
-                if (onWindowsDrive(*root))
-                    ExpandPattern(*root + L"\\" + location.pattern, cancel, safeDirectory, add);
-            break;
-        case RulePresets::SearchRoot::LocalAppData:
-            if (onWindowsDrive(local)) ExpandPattern(local + L"\\" + location.pattern, cancel, safeDirectory, add);
-            break;
-        case RulePresets::SearchRoot::RoamingAppData:
-            if (onWindowsDrive(roaming)) ExpandPattern(roaming + L"\\" + location.pattern, cancel, safeDirectory, add);
-            break;
-        case RulePresets::SearchRoot::ProgramData:
-            if (onWindowsDrive(programData)) ExpandPattern(programData + L"\\" + location.pattern, cancel, safeDirectory, add);
-            break;
-        case RulePresets::SearchRoot::Windows:
-            if (!windows.empty()) ExpandPattern(windows + L"\\" + location.pattern, cancel, safeDirectory, add);
-            break;
+        auto [roots, inserted] = folders.try_emplace(location.root);
+        if (inserted) roots->second = DiscoveryFolders(location.root, windows);
+        for (const auto& pattern : SearchPatterns(location, roots->second, systemDrive, localDrives, fixedDrives)) {
+            if (cancel.load(std::memory_order_relaxed)) break;
+            if (searchedPatterns.insert(FoldCaseCopy(pattern)).second)
+                ExpandPattern(pattern, cancel, safeDirectory, add);
         }
     }
 
@@ -367,3 +424,14 @@ Result VerifyCandidates(const std::vector<std::wstring>& paths,
 }
 
 } // namespace RuleGenerator
+
+#ifdef FIREWALLX_TEST_VERDICTS
+namespace RuleGeneratorProbe {
+std::vector<std::wstring> SearchPatterns(const RulePresets::SearchLocation& location,
+                                        const std::vector<std::wstring>& folders,
+                                        uint32_t systemDrive, uint32_t localDrives,
+                                        uint32_t fixedDrives) {
+    return RuleGenerator::SearchPatterns(location, folders, systemDrive, localDrives, fixedDrives);
+}
+}
+#endif

@@ -39,10 +39,16 @@ size_t ApplySelected(RuleStore& store, const AskRequest& request, std::vector<Ru
 
 // Полные шаблоны для обнаруженных файлов и проверенных установленных служб.
 // Условия конкретного соединения и резервное правило для всего svchost не используются.
-enum class SearchRoot { ProgramFiles, LocalAppData, RoamingAppData, ProgramData, Windows };
+enum class SearchRoot {
+    ProgramFiles, CommonProgramFiles, LocalAppData, RoamingAppData, ProgramData, Windows,
+    UserProfile, Public, Desktop, Documents, Downloads, DriveRoot
+};
+// Биты 0..25 задают диски A:..Z:, дополнительные биты разрешаются при сканировании.
+enum SearchDrive : uint32_t { SearchSystemDrive = 1u << 26, SearchFixedDrives = 1u << 27 };
 struct SearchLocation {
     SearchRoot root;
     std::wstring pattern;
+    uint32_t drives = SearchSystemDrive;
 };
 std::vector<SearchLocation> SearchLocations();
 std::vector<std::wstring> Executables();

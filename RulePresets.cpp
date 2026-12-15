@@ -328,31 +328,60 @@ bool ParseFile(Ini ini, Data::Catalog& data, NetworkCache& networks, WORD select
     std::vector<SearchLocation> locations;
     auto discovery = ini.extract(L"discovery");
     if (!discovery.empty()) {
-        for (const auto& [key, patterns] : discovery.mapped()) {
+        uint32_t drives = SearchSystemDrive;
+        Fields& search = discovery.mapped();
+        if (search.contains(L"drives")) {
+            drives = 0;
+            const std::wstring value = Lower(Take(search, L"drives"));
+            std::wstring_view rest(value);
+            while (!rest.empty()) {
+                const size_t end = rest.find(L';');
+                const auto drive = Trim(rest.substr(0, end));
+                if (drive == L"system") drives |= SearchSystemDrive;
+                else if (drive == L"fixed") drives |= SearchFixedDrives;
+                else if (drive.size() == 2 && drive[0] >= L'a' && drive[0] <= L'z' && drive[1] == L':')
+                    drives |= 1u << (drive[0] - L'a');
+                else return false;
+                if (end == std::wstring_view::npos) break;
+                rest.remove_prefix(end + 1);
+                if (rest.empty()) return false;
+            }
+            if (!drives) return false;
+        }
+        for (const auto& [key, patterns] : search) {
             SearchRoot root;
             if (key == L"programfiles") root = SearchRoot::ProgramFiles;
+            else if (key == L"commonprogramfiles") root = SearchRoot::CommonProgramFiles;
             else if (key == L"localappdata") root = SearchRoot::LocalAppData;
             else if (key == L"roamingappdata") root = SearchRoot::RoamingAppData;
             else if (key == L"programdata") root = SearchRoot::ProgramData;
             else if (key == L"windows") root = SearchRoot::Windows;
+            else if (key == L"userprofile") root = SearchRoot::UserProfile;
+            else if (key == L"public") root = SearchRoot::Public;
+            else if (key == L"desktop") root = SearchRoot::Desktop;
+            else if (key == L"documents") root = SearchRoot::Documents;
+            else if (key == L"downloads") root = SearchRoot::Downloads;
+            else if (key == L"driveroot") root = SearchRoot::DriveRoot;
             else return false;
             std::wstring_view rest(patterns);
             while (!rest.empty()) {
                 const size_t end = rest.find(L';');
-                const std::wstring pattern(Trim(rest.substr(0, end)));
-                if (pattern.empty() || pattern.front() == L'\\' || pattern.front() == L'/' ||
-                    pattern.find(L':') != std::wstring::npos) return false;
-                // Поиск ограничен выбранным корнем; переход к родителю запрещён.
+                std::wstring pattern(Trim(rest.substr(0, end)));
+                std::replace(pattern.begin(), pattern.end(), L'/', L'\\');
+                if (pattern.empty() || pattern.front() == L'\\' ||
+                    pattern.find_first_of(L":<>\"|") != std::wstring::npos ||
+                    std::any_of(pattern.begin(), pattern.end(), [](wchar_t c) { return c < L' '; })) return false;
+                // Поиск ограничен выбранным корнем; имена с нормализацией в . или .. запрещены.
                 std::wstring_view part(pattern);
                 while (!part.empty()) {
-                    const size_t slash = part.find_first_of(L"\\/");
+                    const size_t slash = part.find(L'\\');
                     const auto component = part.substr(0, slash);
-                    if (component.empty() || component == L".." || component == L".") return false;
+                    if (component.empty() || component.back() == L'.' || component.back() == L' ') return false;
                     if (slash == std::wstring_view::npos) break;
                     part.remove_prefix(slash + 1);
                     if (part.empty()) return false;
                 }
-                locations.push_back({root, pattern});
+                locations.push_back({root, std::move(pattern), drives});
                 if (end == std::wstring_view::npos) break;
                 rest.remove_prefix(end + 1);
                 if (rest.empty()) return false;
@@ -440,9 +469,11 @@ bool ParseFile(Ini ini, Data::Catalog& data, NetworkCache& networks, WORD select
     // Пути поиска одинаковы у вариантов шаблона; достаточно одного общего списка.
     if (preset.generate) {
         for (auto& location : locations) {
-            if (std::none_of(data.locations.begin(), data.locations.end(), [&](const auto& existing) {
-                return existing.root == location.root && EqualNoCase(existing.pattern, location.pattern);
-            })) data.locations.push_back(std::move(location));
+            const auto existing = std::find_if(data.locations.begin(), data.locations.end(), [&](const auto& item) {
+                return item.root == location.root && EqualNoCase(item.pattern, location.pattern);
+            });
+            if (existing == data.locations.end()) data.locations.push_back(std::move(location));
+            else existing->drives |= location.drives;
         }
     }
     std::wstring_view names(excluded);
