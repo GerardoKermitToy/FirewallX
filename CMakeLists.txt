@@ -470,6 +470,8 @@ if(FIREWALLX_BUILD_TESTS)
     add_test(NAME external_templates COMMAND auto_rules_tests --templates-only)
     set_tests_properties(external_templates PROPERTIES TIMEOUT 60 LABELS "no-driver" RESOURCE_LOCK firewallx_ui)
     set_tests_properties(auto_rules PROPERTIES TIMEOUT 60 RESOURCE_LOCK firewallx_ui)
+    add_test(NAME service_auto_rules COMMAND auto_rules_tests --service-auto-only)
+    set_tests_properties(service_auto_rules PROPERTIES TIMEOUT 90 LABELS "no-driver" RESOURCE_LOCK firewallx_ui)
     add_test(NAME service_control_pending COMMAND auto_rules_tests --service-control-only)
     set_tests_properties(service_control_pending PROPERTIES TIMEOUT 30 LABELS "no-driver" RESOURCE_LOCK firewallx_ui)
 

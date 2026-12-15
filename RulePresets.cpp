@@ -1293,7 +1293,7 @@ std::vector<Choice> Suggest(const AskRequest& request) {
     return choices;
 }
 
-size_t Apply(RuleStore& store, const AskRequest& request, const std::vector<Rule>& rules) {
+size_t Apply(RuleStore& store, const AskRequest& request, const std::vector<Rule>& rules, bool requireSave) {
     const bool postAppPidZero = request.key.source == TrafficSource::Host &&
         request.appPath.empty() && request.pid == 0 && !request.ownerAmbiguous;
     if (request.appPath.empty() && !postAppPidZero) return 0;
@@ -1304,7 +1304,7 @@ size_t Apply(RuleStore& store, const AskRequest& request, const std::vector<Rule
         } else if (rule.scope != RuleScope::App || !EqualNoCase(rule.appPath, request.appPath)) continue;
         candidates.push_back(rule);
     }
-    return store.AddMissingRules(std::move(candidates), SameRule, true);
+    return store.AddMissingRules(std::move(candidates), SameRule, true, requireSave);
 }
 
 bool ExcludedFromGeneration(std::wstring_view path) {
@@ -1450,7 +1450,7 @@ size_t ApplyGenerated(RuleStore& store, std::vector<Rule> rules) {
     return store.AddMissingRules(std::move(rules), SameRule);
 }
 
-size_t ApplySelected(RuleStore& store, const AskRequest& request, std::vector<Rule> rules) {
+size_t ApplySelected(RuleStore& store, const AskRequest& request, std::vector<Rule> rules, bool requireSave) {
     // Пользователь выбрал показанный набор условий. Пока окно было открыто,
     // источник наследования мог измениться: применяем набор к актуальной группе,
     // не меняя выбранные сетевые и сервисные ограничения.
@@ -1459,7 +1459,7 @@ size_t ApplySelected(RuleStore& store, const AskRequest& request, std::vector<Ru
         rule.appPath = request.appPath;
         rule.appName = request.appName;
     }
-    return Apply(store, request, rules);
+    return Apply(store, request, rules, requireSave);
 }
 
 #ifdef FIREWALLX_TEST_VERDICTS

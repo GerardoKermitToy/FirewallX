@@ -32,11 +32,12 @@ bool StrictlyCovers(const std::vector<Rule>& wider, const std::vector<Rule>& nar
 // и выключенные условия не участвуют в поиске дубликатов. Включённый шаблон
 // включает найденное выключенное правило; Enabled=0 сохраняется у новых правил.
 size_t Apply(RuleStore& store, const AskRequest& request,
-             const std::vector<Rule>& rules);
+             const std::vector<Rule>& rules, bool requireSave = false);
 
 // Применяет выбранные в Ask условия к актуальному источнику правил, даже если
 // за время показа окна изменился эффективный предок приложения.
-size_t ApplySelected(RuleStore& store, const AskRequest& request, std::vector<Rule> rules);
+size_t ApplySelected(RuleStore& store, const AskRequest& request, std::vector<Rule> rules,
+                     bool requireSave = false);
 
 // Полные шаблоны для обнаруженных файлов и проверенных установленных служб.
 // Условия конкретного соединения и резервное правило для всего svchost не используются.

@@ -1,5 +1,7 @@
 #include "Rules.h"
 #include "RuleDb.h"
+#include "AppInfo.h"
+#include <sddl.h>
 #include "ServiceInfo.h"
 #include "StringRes.h"
 #include "SystemInfo.h"
@@ -1600,12 +1602,56 @@ void RuleStore::SaveLocked(bool rebuildIndex) {
 
 // Загрузка: набор правил восстанавливается, а не изменяется, поэтому
 // notify_rule_changed здесь намеренно не вызывается.
-bool RuleStore::AttachDatabase(const std::wstring& path, std::wstring& error) {
+void RuleStore::ReleaseDatabaseWriter(void* handle) {
+    if (!handle) return;
+    ReleaseMutex(handle);
+    CloseHandle(handle);
+}
+
+bool RuleStore::AttachDatabase(const std::wstring& path, std::wstring& error, DWORD timeoutMs) {
+    // Блокировка берётся ДО чтения снимка и живёт всё время его редактирования.
+    // Иначе GUI мог бы загрузить старую копию и затереть уже сохранённое службой.
+    decltype(dbWriter_) writer(nullptr, &ReleaseDatabaseWriter);
+    if (path != L":memory:") {
+        const DWORD size = GetFullPathNameW(path.c_str(), 0, nullptr, nullptr);
+        std::wstring fullPath(size, L'\0');
+        if (!size || !GetFullPathNameW(path.c_str(), size, fullPath.data(), nullptr)) {
+            error = FormatWinError(GetLastError());
+            return false;
+        }
+        fullPath.resize(size - 1);
+        std::replace(fullPath.begin(), fullPath.end(), L'/', L'\\');
+        const std::wstring name = std::wstring(AppInfo::kRulesWriterMutexPrefix) +
+            std::to_wstring(HashTextNoCase(fullPath));
+        PSECURITY_DESCRIPTOR descriptor = nullptr;
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                L"D:P(A;;GA;;;SY)(A;;GA;;;BA)", SDDL_REVISION_1, &descriptor, nullptr)) {
+            error = FormatWinError(GetLastError());
+            return false;
+        }
+        SECURITY_ATTRIBUTES security{sizeof(security), descriptor, FALSE};
+        const HANDLE handle = CreateMutexExW(&security, name.c_str(), 0,
+            SYNCHRONIZE | MUTEX_MODIFY_STATE);
+        const DWORD creationError = GetLastError();
+        LocalFree(descriptor);
+        const DWORD status = handle ? WaitForSingleObject(handle, timeoutMs) : WAIT_FAILED;
+        if (status != WAIT_OBJECT_0 && status != WAIT_ABANDONED) {
+            const DWORD code = !handle ? creationError :
+                status == WAIT_TIMEOUT ? ERROR_BUSY : GetLastError();
+            if (handle) CloseHandle(handle);
+            error = FormatWinError(code);
+            return false;
+        }
+        writer.reset(handle);
+    }
     std::lock_guard<std::mutex> lk(mtx_);
+    db_.reset();
+    dbWriter_ = std::move(writer);
     db_.reset(new RuleDb());
     dbPath_ = path;
     if (!db_->Open(path, error)) {
         db_.reset();
+        dbWriter_.reset();
         dbErr_ = error;
         return false;
     }
@@ -1614,24 +1660,28 @@ bool RuleStore::AttachDatabase(const std::wstring& path, std::wstring& error) {
     if (!db_->Load(loaded, maxId, error)) {
         // Непрочитанный набор нельзя перезаписывать последующими правками.
         db_.reset();
+        dbWriter_.reset();
         dbErr_ = error;
         return false;
     }
     std::vector<AppInheritanceSetting> inheritance;
     if (!db_->LoadInheritance(inheritance, error)) {
         db_.reset();
+        dbWriter_.reset();
         dbErr_ = error;
         return false;
     }
     std::vector<AppInterfaceSetting> appInterfaces;
     if (!db_->LoadAppInterfaces(appInterfaces, error)) {
         db_.reset();
+        dbWriter_.reset();
         dbErr_ = error;
         return false;
     }
     std::vector<AppSocksSetting> socks;
     if (!db_->LoadAppSocks(socks, error)) {
         db_.reset();
+        dbWriter_.reset();
         dbErr_ = error;
         return false;
     }
@@ -1653,6 +1703,7 @@ bool RuleStore::AttachDatabase(const std::wstring& path, std::wstring& error) {
 bool RuleStore::LoadOnce(const std::wstring& path, std::wstring& error) {
     std::lock_guard<std::mutex> lk(mtx_);
     db_.reset();                          // прежнее подключение, если было
+    dbWriter_.reset();
     dbPath_ = path;
 
     // Служба не должна продолжать разрешать трафик по прежнему снимку, если
@@ -1700,6 +1751,7 @@ bool RuleStore::LoadOnce(const std::wstring& path, std::wstring& error) {
 void RuleStore::DetachDatabase() {
     std::lock_guard<std::mutex> lk(mtx_);
     db_.reset();
+    dbWriter_.reset();
 }
 
 bool RuleStore::readOnly() const {
@@ -1766,7 +1818,7 @@ uint64_t RuleStore::Add(Rule& r) {
 }
 
 size_t RuleStore::AddMissingRules(std::vector<Rule> candidates,
-                                  bool (*same)(const Rule&, const Rule&), bool enableExisting) {
+                                  bool (*same)(const Rule&, const Rule&), bool enableExisting, bool requireSave) {
     if (!same || candidates.empty()) return 0;
     // Priority упорядочивает новый пакет, не переставляя сохранённые правила.
     std::stable_sort(candidates.begin(), candidates.end(), [](const Rule& a, const Rule& b) {
@@ -1775,6 +1827,10 @@ size_t RuleStore::AddMissingRules(std::vector<Rule> candidates,
     Changes changes;
     {
         std::lock_guard<std::mutex> lk(mtx_);
+        if (requireSave && !db_) return 0;
+        std::vector<Rule> previous;
+        const uint64_t previousId = nextId_;
+        if (requireSave) previous = rules_;
         struct Group {
             std::vector<size_t> indices;
             int priority = -1;
@@ -1821,6 +1877,14 @@ size_t RuleStore::AddMissingRules(std::vector<Rule> candidates,
         if (changed.empty()) return 0;
         NormalizeLocked();
         SaveLocked();
+        if (requireSave && !dbErr_.empty()) {
+            // Matcher не видит несохранённый Allow: откат под тем же мьютексом.
+            rules_ = std::move(previous);
+            nextId_ = previousId;
+            RebuildIndexLocked();
+            UpdateAppInterfacesUsedLocked();
+            return 0;
+        }
         // Сортировка могла переместить правила, поэтому ищем их по новым ID.
         for (const Rule& rule : rules_) {
             const auto found = changed.find(rule.id);

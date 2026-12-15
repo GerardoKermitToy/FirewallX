@@ -420,6 +420,98 @@ struct ServiceMaintenanceProbe {
     }
 };
 
+void TestServiceAutoRejectSnapshot() {
+    for (bool matches : {false, true}) {
+        ServiceSnapshotTestScope fixture;
+        const AskRequest request = Request(L"C:\\Apps\\automatic-service-result.exe");
+        fixture.Publish(request.pid, {L"ServiceA"});
+        RuleStore rules;
+        auto ingest = IngestTestAccess::Create();
+        Check(Settings::SetBool(Settings::Key::kAutoCreatePresetRules, true),
+              "cannot enable isolated automatic rule fallback");
+        ingest->Attach(&rules, nullptr, IngestMode::Service);
+        ingest->BeginDriverSession(fixture.session.Begin());
+        IngestTestAccess::ReceivePacket(*ingest, fixture.session, request, 1091, {});
+        std::vector<AskRequest> pending;
+        ingest->TakePending(pending);
+        Check(pending.size() == 1 && sentVerdicts.empty(),
+              "automatic service fallback fixture did not publish its request");
+        const AskRequestId id = pending.front().id;
+        AddSharedServiceRules(rules, request, RuleScope::App, RuleAction::Allow, false);
+        serviceSnapshotCurrent = false;
+        ingest->RejectServiceRequest(id);
+        Check(ingest->waiting() == 1 && sentVerdicts.empty(),
+              "automatic fallback blocked a saved service rule before fresh SCM data");
+        fixture.Publish(request.pid, {matches ? L"ServiceA" : L"ServiceB"});
+        ingest->FlushVerdicts();
+        if (!matches) {
+            ingest->TakePending(pending);
+            fixture.Publish(request.pid, {L"ServiceB"});
+            ingest->TakePending(pending);
+            Check(pending.size() == 1 && pending.front().id == id,
+                  "unmatched automatic fallback was orphaned after the SCM refresh");
+            ingest->RejectServiceRequest(id);
+        }
+        Check(!ingest->waiting() && sentVerdicts.size() == 1 &&
+                  sentVerdicts.front().second ==
+                      ExpectedPersistentVerdict(matches ? RuleAction::Allow : RuleAction::Block),
+              "automatic fallback ignored the saved service rule or fresh default block");
+        ingest->EndDriverSession(fixture.session.End());
+        ingest->Detach();
+    }
+    Check(Settings::SetBool(Settings::Key::kAutoCreatePresetRules, false),
+          "cannot restore isolated automatic fallback setting");
+}
+
+void TestServiceAutoSnapshotWake() {
+    ServiceSnapshotTestScope fixture;
+    Ingest& ingest = Ingest::Instance();
+    IngestTestAccess::ResetSessionState(ingest);
+    const AskRequest request = Request(L"C:\\Apps\\automatic-service-wake.exe");
+    fixture.Publish(request.pid, {L"ServiceA"});
+    RuleStore rules;
+    Rule unrelated;
+    unrelated.scope = RuleScope::App;
+    unrelated.appPath = L"C:\\Apps\\other-service.exe";
+    unrelated.conds = CondService;
+    unrelated.services = {{L"ServiceA", L""}};
+    rules.Add(unrelated);
+    Check(Settings::SetBool(Settings::Key::kAutoCreatePresetRules, true),
+          "cannot enable isolated service automatic rules");
+    ingest.Attach(&rules, nullptr, IngestMode::Service);
+    ingest.BeginDriverSession(fixture.session.Begin());
+    IngestTestAccess::ReceivePacket(ingest, fixture.session, request, 1090, {});
+    std::vector<AskRequest> pending;
+    ingest.TakePending(pending);
+    Check(pending.empty() && serviceRefreshRequested == 1 && sentVerdicts.empty(),
+          "service automatic queue bypassed its fresh SCM snapshot");
+    static unsigned waits = 0;
+    waits = 0;
+    IngestWorkProbe::serviceLoopWait = [](DWORD count, const HANDLE* events, DWORD, bool&, bool&) {
+        Check(count == 3 && waits++ == 0, "stale SCM service automatic rules kept waking the loop");
+        // Пока ожидается конкретное обновление, Flush не должен сам себя будить.
+        ResetEvent(events[2]);
+        Ingest::Instance().FlushVerdicts();
+        Check(WaitForSingleObject(events[2], 0) == WAIT_TIMEOUT,
+              "stale SCM service automatic rules started busy polling");
+        serviceSnapshotCurrent = true;
+        serviceRefreshCompleted = serviceRefreshRequested;
+        Ingest::Instance().FlushVerdicts();
+        Check(WaitForSingleObject(events[2], 0) == WAIT_OBJECT_0,
+              "fresh SCM snapshot did not wake the service automatic queue");
+        return DWORD{WAIT_OBJECT_0};
+    };
+    IngestWorkProbe::ServiceMaintenance(true);
+    IngestWorkProbe::serviceLoopWait = nullptr;
+    ingest.TakePending(pending);
+    Check(pending.size() == 1 && ingest.waiting() == 1 && sentVerdicts.empty(),
+          "fresh SCM automatic request was lost or answered before template processing");
+    ingest.EndDriverSession(fixture.session.End());
+    ingest.Detach();
+    Check(Settings::SetBool(Settings::Key::kAutoCreatePresetRules, false),
+          "cannot restore isolated automatic rule setting");
+}
+
 void TestServiceMaintenance() {
     const bool blacklistEnabled = DomainBlacklist::Enabled();
     struct Restore {

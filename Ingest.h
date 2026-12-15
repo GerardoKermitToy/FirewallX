@@ -2,6 +2,7 @@
 #include "AskQueue.h"
 #include "DebugCounters.h"
 #include "FirewallPolicy.h"
+#include "FileSignature.h"
 #include "quic_sni.hpp"
 #include "Rules.h"
 #include "BlockQueue.h"
@@ -10,6 +11,9 @@
 
 #include <atomic>
 #include <cstdint>
+#include <deque>
+#include <functional>
+#include <unordered_set>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -20,6 +24,7 @@
 #include "FirewallXNdisFilter.hpp"
 
 struct ProcessPathInfo;
+class AutoRuleQueue;
 
 // Ответ системе по одному обязательству, созданному on_connection_*.
 // Move-only объект не позволяет ответить дважды, а поколение внутри него не
@@ -105,8 +110,8 @@ bool portmaster_enable_route_policies();
 
 // Режим обработки события, для которого не нашлось правила.
 //   Desktop — решение задаёт выбранная политика; Learning ждёт пользователя;
-//   Service — те же политики, но Learning без правила задаёт Drop,
-//             кроме технических ICMP-исключений.
+//   Service — те же политики; Learning сначала пробует включённые автоправила,
+//             иначе блокирует без запроса, кроме технических ICMP-исключений.
 enum class IngestMode : uint8_t { Desktop = 0, Service = 1 };
 
 // ---------------------------------------------------------------------------
@@ -179,8 +184,10 @@ enum class IngestMode : uint8_t { Desktop = 0, Service = 1 };
 // Правила и политика прочитаны из базы при запуске и при отключении desktop-клиента;
 // CondService вычисляется локально по PID и снимку SCM служебного процесса —
 // через raw pipe сведения о службах не передаются. Политики работают как в desktop,
-// но Learning без правила разрешает только технические ICMP-исключения;
-// остальным немедленно задаётся pmkext::Verdict::Drop без запроса пользователя.
+// но Learning без правила не спрашивает пользователя. При включённом автосоздании
+// Host-запрос ждёт шаблон и проверку подписи; неудачная проверка даёт блокировку.
+// При выключенной опции неизвестная активность блокируется сразу, кроме
+// технических ICMP-исключений.
 // ---------------------------------------------------------------------------
 class Ingest {
 public:
@@ -215,6 +222,12 @@ public:
     // В proxy-режиме SCM нужен только оставшимся локальным pending-запросам.
     // Возврат к локальной обработке включает монитор через ReloadServiceRules.
     void SetServiceProxying(bool active);
+    bool ServiceAutoRulesEnabled() const;
+    void ProcessServiceAutoRules(AutoRuleQueue& queue, bool local);
+    // Сохранение выполняется только локальным маршрутом и до публикации Allow.
+    bool ApplyServiceAutoRules(const AskRequest& request, std::vector<Rule> rules);
+    // Неудачная автоматическая проверка закрывает всю группу обычной блокировкой.
+    void RejectServiceRequest(AskRequestId id);
     // ConnectionEnd не содержит external_connection_id, но содержит устойчивый
     // tuple. По нему удаляются незавершённые состояния SNI этого соединения.
     void ForgetTlsAssembly(const FlowKey& key);
@@ -243,7 +256,7 @@ public:
     // и сохранение дополнительной копии исходного payload в pending-группе.
     static constexpr bool kShowPayloadInRuleEditor = true;
 
-    // --- UI-поток (в служебном режиме не используется) ---
+    // --- Поток очереди: GUI либо автономная служба ---
     void   TakePending(std::vector<AskRequest>& out);
     void   Republish();
     size_t FlushVerdicts();
@@ -286,6 +299,9 @@ private:
     const TrafficSource source_;
     bool SendVerdict(DriverVerdictRequest request, pmkext::Verdict verdict);
     void TakePendingLocal(std::vector<AskRequest>& out);
+    // Адресный отказ использует те же проверки правил, SCM и поколения,
+    // но при свежем промахе Learning блокирует только указанную группу.
+    size_t FlushVerdicts(AskRequestId reject);
     template <class Fixed>
     void HandleNdisFixed(const Fixed& e, const uint8_t* payload, size_t len);
 
@@ -577,6 +593,7 @@ private:
     std::atomic<FirewallPolicy> policy_{ FirewallPolicy::Learning };
     // Host меняет под mtx_; NDIS читает без чужого замка для пробуждения общего цикла.
     std::atomic<bool> serviceProxying_{ false };
+    std::atomic<bool> serviceAutoRules_{ false };
 
     PendingMap                                      pending_;
     std::unordered_multimap<uint64_t, uint64_t>     pendingIndex_;
@@ -609,4 +626,50 @@ private:
     uint64_t answered_ = 0;
     uint64_t waiting_ = 0;
     uint32_t sweep_ = 0;
+};
+// Общая для GUI и службы последовательная очередь. Подпись проверяет один
+// worker; применение правил и отказ выполняются в потоке владельца очереди.
+struct AutoSignatureCheck {
+    std::wstring path;
+    std::wstring rulePath;
+    std::optional<FileSignature::TrustedFile> file;
+    std::optional<FileSignature::TrustedFile> ruleFile;
+    ULONGLONG finishedAt = 0;
+    static DWORD WINAPI Run(void* context);
+    bool trusted() const;
+};
+
+class AutoRuleQueue {
+public:
+    using Apply = std::function<void(const AskRequest&, std::vector<Rule>)>;
+    using Fallback = std::function<void(const AskRequest&)>;
+    AutoRuleQueue() = default;
+    AutoRuleQueue(const AutoRuleQueue&) = delete;
+    AutoRuleQueue& operator=(const AutoRuleQueue&) = delete;
+    ~AutoRuleQueue();
+    void Prune();
+    bool Enqueue(const AskRequest& request, bool enabled);
+    void Process(RuleStore& rules, bool paused, const Apply& apply, const Fallback& fallback);
+    void Cancel(const Fallback& fallback);
+    DWORD WaitTimeout() const;
+    HANDLE Worker() const { return autoSignatureThread_; }
+    size_t size() const { return autoRequestIds_.size(); }
+    bool empty() const { return autoRequestIds_.empty(); }
+private:
+#ifdef FIREWALLX_TEST_VERDICTS
+public:
+#endif
+    void ExpireAutoRequests(const Fallback& fallback);
+    bool HasManualRequestForRulePath(std::wstring_view path, const RuleStore& rules) const;
+    struct AutoRequest {
+        AskRequest request;
+        ULONGLONG deadline = 0;
+    };
+    std::deque<AutoRequest> autoRequests_;
+    std::unordered_set<AskRequestId, AskRequestIdHash> autoRequestIds_;
+    std::unordered_set<AskRequestId, AskRequestIdHash> autoManualRequestIds_;
+    std::shared_ptr<AutoSignatureCheck> autoSignature_;
+    HANDLE autoSignatureThread_ = nullptr;
+    bool autoSignatureAbandoned_ = false;
+    bool processingAutoRules_ = false;
 };

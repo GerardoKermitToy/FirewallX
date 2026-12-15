@@ -1,6 +1,7 @@
 #include "Ingest.h"
 #include "DomainBlacklist.h"
 #include "RulePresets.h"
+#include "Settings.h"
 #include "NdisTransport.h"
 #include "FlowStore.h"
 #include "OwnerLookup.h"
@@ -759,20 +760,30 @@ void RunServiceLoop(pmkext::KextClient* driver, ServiceProxyContext& proxy) {
     ULONGLONG nextTick = ServiceLoopClock() + kStatsIntervalMs;
     ULONGLONG nextClean = ServiceLoopClock() + kCleanIntervalMs;
     bool maintenancePending = true;
-    HANDLE waits[4] = { g_driverWake, proxy.localRequest, g_proxyWake, proxy.blacklistUpdated };
+    AutoRuleQueue autoRules;
     while (!g_driverStop.load(std::memory_order_relaxed)) {
+        AcquireSRWLockShared(&proxy.processLock);
+        Ingest::Instance().ProcessServiceAutoRules(autoRules,
+            proxy.processLocally && !proxy.clientConnected);
+        ReleaseSRWLockShared(&proxy.processLock);
+        HANDLE waits[5] = { g_driverWake, proxy.localRequest, g_proxyWake };
         // В proxy секундный такт нужен только старым кешам; смена маршрута
         // и появление новой незавершённой сборки будят цикл отдельным событием.
         AcquireSRWLockShared(&proxy.processLock);
         const bool local = proxy.processLocally;
         // Смена маршрута будит g_proxyWake: при подключённом окне служба
         // вообще не включает общий auto-reset event в набор ожидания.
-        const DWORD waitCount = proxy.blacklistUpdated && !proxy.clientConnected ? 4 : 3;
+        DWORD waitCount = 3;
+        const DWORD blacklistIndex = proxy.blacklistUpdated && !proxy.clientConnected ? waitCount++ : 0;
+        if (blacklistIndex) waits[blacklistIndex] = proxy.blacklistUpdated;
+        const DWORD workerIndex = autoRules.Worker() ? waitCount++ : 0;
+        if (workerIndex) waits[workerIndex] = autoRules.Worker();
         ReleaseSRWLockShared(&proxy.processLock);
         const ULONGLONG now = ServiceLoopClock();
         const ULONGLONG deadline = local || maintenancePending
             ? (std::min)(nextTick, nextClean) : nextClean;
-        const DWORD timeout = now >= deadline ? 0 : static_cast<DWORD>(deadline - now);
+        const DWORD timeout = (std::min)(autoRules.WaitTimeout(),
+            now >= deadline ? DWORD{0} : static_cast<DWORD>(deadline - now));
 #ifdef FIREWALLX_TEST_VERDICTS
         const DWORD waitStatus = IngestWorkProbe::serviceLoopWait
             ? IngestWorkProbe::serviceLoopWait(
@@ -787,7 +798,8 @@ void RunServiceLoop(pmkext::KextClient* driver, ServiceProxyContext& proxy) {
             SetEvent(proxy.localReady);
             continue;
         }
-        if (waitStatus == WAIT_OBJECT_0 + 3) [[unlikely]] {
+        if (workerIndex && waitStatus == WAIT_OBJECT_0 + workerIndex) continue;
+        if (blacklistIndex && waitStatus == WAIT_OBJECT_0 + blacklistIndex) [[unlikely]] {
             bool reloaded = false;
             AcquireSRWLockShared(&proxy.processLock);
             if (proxy.clientConnected) {
@@ -2249,6 +2261,7 @@ bool Ingest::ReloadServicePolicy() {
             return false;
     }
     const FirewallPolicy policy = FirewallPolicySetting::Load();
+    const bool autoRules = Settings::GetBool(Settings::Key::kAutoCreatePresetRules, false);
 #ifdef FIREWALLX_TEST_VERDICTS
     if (IngestWorkProbe::afterServicePolicyLoad) IngestWorkProbe::afterServicePolicyLoad();
 #endif
@@ -2258,6 +2271,7 @@ bool Ingest::ReloadServicePolicy() {
         if (!rules_ || mode_.load(std::memory_order_relaxed) != IngestMode::Service)
             return false;
         policyChanged = policy_.exchange(policy, std::memory_order_relaxed) != policy;
+        serviceAutoRules_.store(source_ == TrafficSource::Host && autoRules, std::memory_order_relaxed);
         if (policyChanged) {
             verdicts_ = decltype(verdicts_){};
             verdictExpiry_.clear();
@@ -2287,6 +2301,7 @@ bool Ingest::ReloadServiceRules(const std::wstring& path) {
     DomainBlacklist::Reload(blacklistText, blacklistInvalidLine);
     IpBlacklist::Reload();
     const FirewallPolicy policy = FirewallPolicySetting::Load();
+    const bool autoRules = Settings::GetBool(Settings::Key::kAutoCreatePresetRules, false);
     if (source_ == TrafficSource::Ndis) net::SharedNetworkInterfaces().Refresh();
 #ifdef FIREWALLX_TEST_VERDICTS
     if (IngestWorkProbe::afterServicePolicyLoad) IngestWorkProbe::afterServicePolicyLoad();
@@ -2315,6 +2330,7 @@ bool Ingest::ReloadServiceRules(const std::wstring& path) {
         reloadedRules = rules_;
         std::wstring error;
         loaded = rules_->LoadOnce(path, error);
+        serviceAutoRules_.store(source_ == TrafficSource::Host && autoRules, std::memory_order_relaxed);
         policyChanged = policy_.exchange(policy, std::memory_order_relaxed) != policy;
 
         // В том числе после ошибки: LoadOnce уже заменил прежний набор пустым
@@ -2376,6 +2392,8 @@ void Ingest::Attach(RuleStore* rules, HWND ui, IngestMode mode,
         }
         ForSource(TrafficSource::Ndis).Attach(rules, ui, mode, policy);
     }
+    const bool autoRules = mode == IngestMode::Service && source_ == TrafficSource::Host &&
+        Settings::GetBool(Settings::Key::kAutoCreatePresetRules, false);
     const UINT msg = RegisterWindowMessageW(L"FirewallX.Ingest.Pending");
     const UINT sourceMsg = RegisterWindowMessageW(L"FirewallX.Ingest.SourceChanged");
 
@@ -2389,6 +2407,7 @@ void Ingest::Attach(RuleStore* rules, HWND ui, IngestMode mode,
     ui_.store(ui, std::memory_order_relaxed);
     mode_.store(mode, std::memory_order_relaxed);
     serviceProxying_.store(false, std::memory_order_relaxed);
+    serviceAutoRules_.store(autoRules, std::memory_order_relaxed);
     policy_.store(FirewallPolicies::IsValid(policy) ? policy : FirewallPolicy::Learning,
                   std::memory_order_relaxed);
     if (msg) msg_.store(msg, std::memory_order_relaxed);
@@ -2544,6 +2563,75 @@ void Ingest::SetServiceProxying(bool active) {
     serviceProxying_.store(active, std::memory_order_relaxed);
     UpdateServiceMonitoringLocked();
     if (g_proxyWake) SetEvent(g_proxyWake);
+}
+
+bool Ingest::ServiceAutoRulesEnabled() const {
+    return source_ == TrafficSource::Host && mode() == IngestMode::Service &&
+        policy() == FirewallPolicy::Learning &&
+        serviceAutoRules_.load(std::memory_order_relaxed) &&
+        !serviceProxying_.load(std::memory_order_relaxed);
+}
+
+void Ingest::ProcessServiceAutoRules(AutoRuleQueue& queue, bool local) {
+    const auto reject = [this](const AskRequest& request) { RejectServiceRequest(request.id); };
+    RuleStore* rules = nullptr;
+    bool pending = false;
+    {
+        std::lock_guard lock(mtx_);
+        rules = rules_;
+        pending = !pending_.empty();
+    }
+    if (!rules || mode() != IngestMode::Service) { queue.Cancel(reject); return; }
+    const bool allowed = ServiceAutoRulesEnabled();
+    if (!allowed && queue.empty() && !queue.Worker()) {
+        if (pending) FlushVerdicts();
+        return;
+    }
+    const bool enabled = local && allowed;
+    std::vector<AskRequest> fresh;
+    TakePending(fresh);
+    queue.Prune();
+    if (!enabled) queue.Cancel(reject);
+    const bool automatic = enabled && !fresh.empty() &&
+        Settings::GetBool(Settings::Key::kAutoCreatePresetRules, false);
+    for (const AskRequest& request : fresh)
+        if (!enabled || !queue.Enqueue(request, automatic)) reject(request);
+    queue.Process(*rules, !enabled,
+        [this](const AskRequest& request, std::vector<Rule> candidates) {
+            if (ApplyServiceAutoRules(request, std::move(candidates))) FlushVerdicts();
+        }, reject);
+}
+
+bool Ingest::ApplyServiceAutoRules(const AskRequest& request, std::vector<Rule> candidates) {
+    std::lock_guard reloadLock(g_serviceReloadMutex);
+    std::unique_lock policyLock(policyMtx_);
+    if (!ServiceAutoRulesEnabled() ||
+        !Settings::GetBool(Settings::Key::kAutoCreatePresetRules, false) ||
+        FirewallPolicySetting::Load() != FirewallPolicy::Learning) return false;
+    AskRequest pending;
+    if (!GetPending(request.id, pending) || pending.ownerAmbiguous) return false;
+    RuleStore* rules = nullptr;
+    {
+        std::lock_guard lock(mtx_);
+        rules = rules_;
+    }
+    if (!rules) return false;
+    const std::wstring path = rules->dbPath();
+    std::wstring error;
+    // GUI берёт тот же мьютекс до загрузки своего снимка. При занятом владельце
+    // не ждём окно, не меняем память и не перезаписываем его изменения.
+    if (path.empty() || !rules->AttachDatabase(path, error, 0)) return false;
+    const AskRequest current = RequestForRuleCreation(pending, *rules);
+    if (EqualNoCase(current.appPath, request.appPath))
+        RulePresets::ApplySelected(*rules, current, std::move(candidates), true);
+    rules->DetachDatabase();
+    ServiceInfo::SetMonitoring(rules->serviceConds());
+    return true;
+}
+
+void Ingest::RejectServiceRequest(AskRequestId id) {
+    if (id.source != source_) { ForSource(id.source).RejectServiceRequest(id); return; }
+    if (id) FlushVerdicts(id);
 }
 
 void Ingest::UpdateServiceMonitoringLocked() {
@@ -3380,8 +3468,8 @@ void Ingest::Ingress(Incoming in, uint64_t packetBytes) {
             if constexpr (kLogDesktopRuleVerdicts) {
                 if (collectRuleLog) matchedRuleName = &ruleName;
             }
-            // В службе Learning сохраняет прежний алгоритм: правила,
-            // технические ICMP-исключения и Drop вместо интерактивного запроса.
+            // Без автосоздания служба блокирует промах Learning сразу. С ним
+            // запрос остаётся pending до шаблона/подписи, но не попадает в GUI.
             const bool learning = matchPolicy == FirewallPolicy::Learning;
             if (learning && !matchRules && !in.flow.interfaceName) {
                 const auto name = net::SharedNetworkInterfaces().GetInterfaceName(matchQuery.interfaceIndex);
@@ -3393,7 +3481,7 @@ void Ingest::Ingress(Incoming in, uint64_t packetBytes) {
             if (IngestWorkProbe::beforePolicyMatch) IngestWorkProbe::beforePolicyMatch();
 #endif
             const auto decision = FirewallPolicies::Evaluate(
-                mode() == IngestMode::Service && learning
+                mode() == IngestMode::Service && learning && !ServiceAutoRulesEnabled()
                     ? FirewallPolicy::Block : matchPolicy,
                 matchRules, matchQuery, matchedRuleName, learning, &in.flow.interfaceName);
 #ifdef FIREWALLX_TEST_VERDICTS
@@ -3830,10 +3918,13 @@ bool Ingest::AnswerOnce(AskRequestId id, RuleAction action) {
 
 // Припаркованное обязательство закрывается правилом либо выбранной политикой.
 // Само завершение процесса не является решением и не удаляет группу.
-size_t Ingest::FlushVerdicts() {
-    const size_t ndisSent = source_ == TrafficSource::Host
+size_t Ingest::FlushVerdicts() { return FlushVerdicts({}); }
+
+size_t Ingest::FlushVerdicts(AskRequestId reject) {
+    const size_t ndisSent = source_ == TrafficSource::Host && !reject
         ? ForSource(TrafficSource::Ndis).FlushVerdicts() : 0;
     std::shared_lock policyLock(policyMtx_);
+    if (reject && mode() != IngestMode::Service) return ndisSent;
     const FirewallPolicy activePolicy = policy();
     std::vector<Answer> fire;
 
@@ -3854,9 +3945,13 @@ size_t Ingest::FlushVerdicts() {
 
         // Копируем все pending-группы, включая группы уже завершившихся
         // процессов: новое правило должно закрыть их на общих основаниях.
-        pendingCopy.reserve(pending_.size());
-        for (const auto& kv : pending_) {
-            pendingCopy.emplace_back(kv.first, kv.second.flow);
+        if (reject) {
+            if (reject.driverSession != activeSession) return ndisSent;
+            const auto it = pending_.find(reject.groupId);
+            if (it != pending_.end()) pendingCopy.emplace_back(it->first, it->second.flow);
+        } else {
+            pendingCopy.reserve(pending_.size());
+            for (const auto& kv : pending_) pendingCopy.emplace_back(kv.first, kv.second.flow);
         }
     }
 
@@ -3893,7 +3988,8 @@ size_t Ingest::FlushVerdicts() {
         } else {
             const bool learning = activePolicy == FirewallPolicy::Learning;
             decision = FirewallPolicies::Evaluate(
-                mode() == IngestMode::Service && learning ? FirewallPolicy::Block : activePolicy,
+                mode() == IngestMode::Service && learning && !ServiceAutoRulesEnabled()
+                    ? FirewallPolicy::Block : activePolicy,
                 activeRules, pair.second.ToQuery(), matchedName, learning);
         }
 #ifdef FIREWALLX_TEST_VERDICTS
@@ -3907,6 +4003,11 @@ size_t Ingest::FlushVerdicts() {
              !IsSystemPid(pair.second.pid) && pair.second.appPath().empty()))) {
             decision.decided = true;
             decision.action = RuleAction::Drop;
+        }
+        if (reject && !decision.decided &&
+            (!decision.serviceVersion || ServiceInfo::IsCurrent(*decision.serviceVersion))) {
+            decision.decided = true;
+            decision.action = RuleAction::Block;
         }
         if (decision.decided) {
             PendingVerdict result;
@@ -3950,7 +4051,34 @@ size_t Ingest::FlushVerdicts() {
         UpdateServiceMonitoringLocked();
     }
 
-    return ndisSent + Fire(fire);
+    const size_t sent = ndisSent + Fire(fire);
+    if (reject) {
+        bool republish = false;
+        {
+            std::lock_guard lock(mtx_);
+            const auto it = pending_.find(reject.groupId);
+            if (driverSession_ == reject.driverSession && it != pending_.end()) {
+                // SCM либо правила успели измениться. Не оставляем принятый
+                // запрос без очереди: свежий снимок снова передаст его владельцу.
+                it->second.accepted = false;
+                republish = true;
+            }
+        }
+        if (republish) Notify();
+    } else if (ServiceAutoRulesEnabled()) {
+        bool ready = false;
+        {
+            std::lock_guard lock(mtx_);
+            const bool serviceRules = rules_ && rules_->serviceConds();
+            ready = std::any_of(pending_.begin(), pending_.end(), [serviceRules](const auto& entry) {
+                const PendingGroup& group = entry.second;
+                return !group.accepted && (!serviceRules || !group.flow.pid ||
+                    (group.serviceRefresh && ServiceInfo::RefreshComplete(group.serviceRefresh)));
+            });
+        }
+        if (ready) Notify();
+    }
+    return sent;
 }
 
 void Ingest::ExpireVerdicts(ULONGLONG now) {
@@ -3959,6 +4087,8 @@ void Ingest::ExpireVerdicts(ULONGLONG now) {
 }
 
 void Ingest::Notify() {
+    if (mode() == IngestMode::Service && source_ == TrafficSource::Host && g_proxyWake)
+        SetEvent(g_proxyWake);
     HWND ui = ui_.load(std::memory_order_relaxed);
     const UINT msg = msg_.load(std::memory_order_relaxed);
     if (ui && msg && IsWindow(ui)) PostMessageW(ui, msg, 0, 0);
@@ -4070,3 +4200,230 @@ void on_connection_v6(const pmkext::ConnectionFixedV6* event_, const uint8_t* pa
     if (!event_) [[unlikely]] return;
     Ingest::Instance().HandleV6(*event_, payload, payload_len);
 }
+DWORD WINAPI AutoSignatureCheck::Run(void* context) {
+    std::unique_ptr<std::shared_ptr<AutoSignatureCheck>> owner(
+        static_cast<std::shared_ptr<AutoSignatureCheck>*>(context));
+    const auto check = std::move(*owner);
+    owner.reset();
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    check->file.emplace(check->path);
+    // При наследовании нельзя создавать правила для неподписанного предка.
+    if (*check->file && !EqualNoCase(check->path, check->rulePath))
+        check->ruleFile.emplace(check->rulePath);
+    check->finishedAt = GetTickCount64();
+    return 0;
+}
+
+bool AutoSignatureCheck::trusted() const {
+    return file && static_cast<bool>(*file) && (!ruleFile || static_cast<bool>(*ruleFile));
+}
+
+AutoRuleQueue::~AutoRuleQueue() {
+    // Worker удерживает свою ссылку и может завершиться после владельца.
+    if (autoSignatureThread_) CloseHandle(autoSignatureThread_);
+}
+
+void AutoRuleQueue::Prune() {
+    std::erase_if(autoManualRequestIds_, [](AskRequestId id) {
+        return !Ingest::Instance().IsPending(id);
+    });
+}
+
+bool AutoRuleQueue::Enqueue(const AskRequest& request, bool enabled) {
+    if (autoRequestIds_.contains(request.id)) return true;
+    if (autoManualRequestIds_.contains(request.id) ||
+        request.key.source != TrafficSource::Host || request.ownerAmbiguous || !enabled ||
+        (request.appPath.empty() && !RulePresets::CanAutoWithoutSignature(request))) return false;
+    autoRequestIds_.insert(request.id);
+    autoRequests_.push_back({request, GetTickCount64() + 5000});
+    return true;
+}
+
+void AutoRuleQueue::Cancel(const Fallback& fallback) {
+    if (autoSignature_) autoSignatureAbandoned_ = true;
+    while (!autoRequests_.empty()) {
+        AskRequest current;
+        const AskRequestId id = autoRequests_.front().request.id;
+        autoRequests_.pop_front();
+        if (Ingest::Instance().GetPending(id, current)) fallback(current);
+    }
+    autoRequestIds_.clear();
+    autoManualRequestIds_.clear();
+}
+
+DWORD AutoRuleQueue::WaitTimeout() const {
+    auto it = autoRequests_.begin();
+    if (it != autoRequests_.end() && autoSignature_ && !autoSignatureAbandoned_ &&
+        WaitForSingleObject(autoSignatureThread_, 0) == WAIT_OBJECT_0 &&
+        autoSignature_->finishedAt <= it->deadline) ++it;
+    if (it == autoRequests_.end()) return INFINITE;
+    const ULONGLONG now = GetTickCount64();
+    return static_cast<DWORD>(it->deadline > now ? it->deadline - now : 1);
+}
+
+void AutoRuleQueue::ExpireAutoRequests(const Fallback& fallback) {
+    const ULONGLONG now = GetTickCount64();
+    const bool finishedInTime = autoSignature_ && !autoSignatureAbandoned_ &&
+        !autoRequests_.empty() &&
+        WaitForSingleObject(autoSignatureThread_, 0) == WAIT_OBJECT_0 &&
+        autoSignature_->finishedAt <= autoRequests_.front().deadline;
+    for (auto it = autoRequests_.begin(); it != autoRequests_.end();) {
+        const bool active = it == autoRequests_.begin() && autoSignature_ && !autoSignatureAbandoned_;
+        if (now < it->deadline || (active && finishedInTime)) {
+            ++it;
+            continue;
+        }
+        if (active) autoSignatureAbandoned_ = true;
+        const AskRequestId id = it->request.id;
+        autoRequestIds_.erase(id);
+        AskRequest current;
+        if (Ingest::Instance().GetPending(id, current)) {
+            // Повторная публикация не должна заново запускать ту же проверку.
+            autoManualRequestIds_.insert(id);
+            fallback(current);
+        }
+        it = autoRequests_.erase(it);
+    }
+}
+
+bool AutoRuleQueue::HasManualRequestForRulePath(std::wstring_view path, const RuleStore& rules_) const {
+    for (const AskRequestId id : autoManualRequestIds_) {
+        AskRequest pending;
+        if (Ingest::Instance().GetPending(id, pending) &&
+            EqualNoCase(RequestForRuleCreation(pending, rules_).appPath, path)) return true;
+    }
+    return false;
+}
+
+// Дорогое чтение файла и WinVerifyTrust не выполняются в потоке драйвера
+// или интерфейса. Даже просроченная проверка остаётся единственной в фоне.
+void AutoRuleQueue::Process(RuleStore& rules_, bool paused, const Apply& apply, const Fallback& fallback) {
+    if (processingAutoRules_) return;
+    processingAutoRules_ = true;
+    struct ResetFlag {
+        bool& value;
+        ~ResetFlag() { value = false; }
+    } reset{ processingAutoRules_ };
+
+    for (;;) {
+        ExpireAutoRequests(fallback);
+        if (autoSignatureAbandoned_) {
+            if (WaitForSingleObject(autoSignatureThread_, 0) == WAIT_OBJECT_0) {
+                CloseHandle(autoSignatureThread_);
+                autoSignatureThread_ = nullptr;
+                autoSignature_.reset();
+                autoSignatureAbandoned_ = false;
+            } else {
+                return;
+            }
+        }
+        if (autoRequests_.empty() || paused) return;
+        if (autoSignature_) {
+            if (WaitForSingleObject(autoSignatureThread_, 0) != WAIT_OBJECT_0) return;
+            CloseHandle(autoSignatureThread_);
+            autoSignatureThread_ = nullptr;
+            auto checkedSignature = std::move(autoSignature_);
+            const bool trusted = checkedSignature->trusted();
+            const AskRequest checked = std::move(autoRequests_.front().request);
+            autoRequests_.pop_front();
+            autoRequestIds_.erase(checked.id);
+            Ingest::Instance().FlushVerdicts();
+            AskRequest current;
+            if (!Ingest::Instance().GetPending(checked.id, current)) continue;
+            if (trusted && !current.ownerAmbiguous &&
+                EqualNoCase(current.appPath, checked.appPath) &&
+                Settings::GetBool(Settings::Key::kAutoCreatePresetRules, false)) {
+                const AskRequest ruleRequest = RequestForRuleCreation(current, rules_);
+                if (HasManualRequestForRulePath(ruleRequest.appPath, rules_)) {
+                    // Автоправило не должно закрыть уже переданный пользователю запрос.
+                    autoManualRequestIds_.insert(current.id);
+                } else if (EqualNoCase(ruleRequest.appPath, checkedSignature->rulePath)) {
+                    auto choices = RulePresets::Suggest(ruleRequest);
+                    if (!choices.empty()) apply(ruleRequest, std::move(choices.front().rules));
+                }
+            }
+            // Если шаблон не закрыл запрос, он показывается как обычно.
+            if (Ingest::Instance().IsPending(current.id)) fallback(current);
+            continue;
+        }
+
+        AskRequest current;
+        if (!Ingest::Instance().GetPending(autoRequests_.front().request.id, current)) {
+            autoRequestIds_.erase(autoRequests_.front().request.id);
+            autoRequests_.pop_front();
+            continue;
+        }
+        if (current.appPath.empty() &&
+            Settings::GetBool(Settings::Key::kAutoCreatePresetRules, false)) {
+            // Разрешение автосоздания без файла и подписи задаётся шаблоном.
+            auto choices = RulePresets::Suggest(current);
+            const auto choice = std::find_if(choices.begin(), choices.end(), [](const auto& item) {
+                return item.autoWithoutSignature;
+            });
+            const bool manualMatch = choice != choices.end() &&
+                std::any_of(autoManualRequestIds_.begin(), autoManualRequestIds_.end(),
+                    [&](AskRequestId id) {
+                        AskRequest pending;
+                        if (!Ingest::Instance().GetPending(id, pending)) return false;
+                        return std::any_of(choice->rules.begin(), choice->rules.end(),
+                            [&](const Rule& rule) { return RuleStore::MatchesRule(rule, pending.ToQuery()); });
+                    });
+            if (GetTickCount64() >= autoRequests_.front().deadline) continue;
+            autoRequestIds_.erase(current.id);
+            autoRequests_.pop_front();
+            if (manualMatch) {
+                // Уже переданный пользователю запрос нельзя закрыть автоправилом.
+                autoManualRequestIds_.insert(current.id);
+            } else if (choice != choices.end()) {
+                apply(current, std::move(choice->rules));
+            }
+            if (Ingest::Instance().IsPending(current.id)) fallback(current);
+            continue;
+        }
+        const AskRequest ruleRequest = RequestForRuleCreation(current, rules_);
+        std::vector<RulePresets::Choice> choices;
+        if (Settings::GetBool(Settings::Key::kAutoCreatePresetRules, false) &&
+            !current.ownerAmbiguous && !current.appPath.empty() && !ruleRequest.appPath.empty())
+            choices = RulePresets::Suggest(ruleRequest);
+        if (choices.empty()) {
+            autoRequestIds_.erase(current.id);
+            autoRequests_.pop_front();
+            fallback(current);
+            continue;
+        }
+        if (HasManualRequestForRulePath(ruleRequest.appPath, rules_)) {
+            autoRequestIds_.erase(current.id);
+            autoRequests_.pop_front();
+            autoManualRequestIds_.insert(current.id);
+            fallback(current);
+            continue;
+        }
+        autoRequests_.front().request = current;
+        if (GetTickCount64() >= autoRequests_.front().deadline) continue;
+        const auto unsignedChoice = std::find_if(choices.begin(), choices.end(), [](const auto& item) {
+            return item.autoWithoutSignature;
+        });
+        if (unsignedChoice != choices.end()) {
+            // Послабление относится только к этому INI, а не ко всем шаблонам EXE.
+            autoRequestIds_.erase(current.id);
+            autoRequests_.pop_front();
+            apply(ruleRequest, std::move(unsignedChoice->rules));
+            if (Ingest::Instance().IsPending(current.id)) fallback(current);
+            continue;
+        }
+        autoSignature_ = std::make_shared<AutoSignatureCheck>();
+        autoSignature_->path = current.appPath;
+        autoSignature_->rulePath = ruleRequest.appPath;
+        auto* workerRef = new std::shared_ptr<AutoSignatureCheck>(autoSignature_);
+        autoSignatureThread_ = CreateThread(nullptr, 0, &AutoSignatureCheck::Run,
+                                            workerRef, 0, nullptr);
+        if (autoSignatureThread_) return;
+        // При нехватке ресурсов оставляем запрос на ручное решение.
+        delete workerRef;
+        autoSignature_.reset();
+        autoRequestIds_.erase(current.id);
+        autoRequests_.pop_front();
+        fallback(current);
+    }
+}
+

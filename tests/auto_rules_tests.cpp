@@ -11,6 +11,7 @@
 #include <thread>
 #include <tuple>
 #include <winioctl.h>
+#include <winsqlite/winsqlite3.h>
 
 namespace {
 DriverVerdictSession testSession;
@@ -295,19 +296,19 @@ struct AppStorageTestAccess {
     }
 
     static void StartBlocked(App& app, const std::wstring& path, HANDLE gate) {
-        app.autoSignature_ = std::make_shared<AutoSignatureCheck>();
-        app.autoSignature_->path = path;
-        app.autoSignature_->rulePath = path;
-        auto* context = new BlockedCheck{gate, app.autoSignature_};
-        app.autoSignatureThread_ = CreateThread(nullptr, 0, &RunBlocked, context, 0, nullptr);
-        if (!app.autoSignatureThread_) delete context;
-        CheckAuto(app.autoSignatureThread_ != nullptr, "cannot start blocked signature check");
+        app.autoRules_.autoSignature_ = std::make_shared<AutoSignatureCheck>();
+        app.autoRules_.autoSignature_->path = path;
+        app.autoRules_.autoSignature_->rulePath = path;
+        auto* context = new BlockedCheck{gate, app.autoRules_.autoSignature_};
+        app.autoRules_.autoSignatureThread_ = CreateThread(nullptr, 0, &RunBlocked, context, 0, nullptr);
+        if (!app.autoRules_.autoSignatureThread_) delete context;
+        CheckAuto(app.autoRules_.autoSignatureThread_ != nullptr, "cannot start blocked signature check");
     }
 
     static void Complete(App& app) {
-        while (!app.autoRequests_.empty()) {
-            if (app.autoSignatureThread_)
-                CheckAuto(WaitForSingleObject(app.autoSignatureThread_, 30000) == WAIT_OBJECT_0,
+        while (!app.autoRules_.autoRequests_.empty()) {
+            if (app.autoRules_.autoSignatureThread_)
+                CheckAuto(WaitForSingleObject(app.autoRules_.autoSignatureThread_, 30000) == WAIT_OBJECT_0,
                           "signature check timed out");
             app.ProcessAutoRules();
         }
@@ -337,7 +338,7 @@ struct AppStorageTestAccess {
                   rules.front().proto == ProtoFromNumber(2) && rules.front().dir == Dir::Out &&
                   rules.front().conds == (CondProto | CondDirection | CondRemoteAddr | CondPidZero) &&
                   rules.front().remoteAddrs.size() == 1 && rules.front().remoteAddrs.front().prefix == 4 &&
-                  f.app.queue_.size() == 4 && !f.app.autoSignature_ && f.app.autoRequests_.empty(),
+                  f.app.queue_.size() == 4 && !f.app.autoRules_.autoSignature_ && f.app.autoRules_.autoRequests_.empty(),
                   "IGMP automatic rule was not restricted or started signature verification");
     }
 
@@ -373,7 +374,7 @@ struct AppStorageTestAccess {
                   rules.back().conds == (CondProto | CondDirection | CondLocalAddr | CondPidZero) &&
                   rules.back().localAddrs.size() == 1 && rules.back().localAddrs.front().prefix == 4 &&
                   rules.back().remoteAddrs.empty() && f.app.queue_.size() == 3 &&
-                  !f.app.autoSignature_ && f.app.autoRequests_.empty(),
+                  !f.app.autoRules_.autoSignature_ && f.app.autoRules_.autoRequests_.empty(),
                   "incoming IGMP automatic rule changed the outgoing rule or lost restrictions");
     }
 
@@ -413,7 +414,7 @@ struct AppStorageTestAccess {
         const auto id = IngestTestAccess::ParkIgmp(Ingest::Instance(), 89, L"192.168.0.1", 0,
             ProtoFromNumber(2), Dir::In, false, L"224.0.0.1");
         f.app.DrainIngest();
-        CheckAuto(f.app.autoRequests_.size() == 1 && Ingest::Instance().IsPending(id),
+        CheckAuto(f.app.autoRules_.autoRequests_.size() == 1 && Ingest::Instance().IsPending(id),
                   "incoming IGMP request was not queued while UI was busy");
         CheckAuto(Settings::SetBool(Settings::Key::kAutoCreatePresetRules, false), "setting write failed");
         f.app.askBusy_ = false;
@@ -430,8 +431,8 @@ struct AppStorageTestAccess {
         const auto first = IngestTestAccess::ParkIgmp(Ingest::Instance(), 90, L"192.168.0.1", 0,
             ProtoFromNumber(2), Dir::In, false, L"224.0.0.1");
         f.app.DrainIngest();
-        CheckAuto(f.app.autoRequests_.size() == 1, "incoming IGMP request was not queued");
-        f.app.autoRequests_.front().deadline = GetTickCount64() - 1;
+        CheckAuto(f.app.autoRules_.autoRequests_.size() == 1, "incoming IGMP request was not queued");
+        f.app.autoRules_.autoRequests_.front().deadline = GetTickCount64() - 1;
         f.app.ProcessAutoRules();
         CheckAuto(f.app.queue_.contains(first), "expired incoming IGMP request was not returned to user");
         f.app.askBusy_ = false;
@@ -456,7 +457,7 @@ struct AppStorageTestAccess {
         // Неоднозначный владелец без подходящего правила получает Drop, а не Ask.
         CheckAuto(!Ingest::Instance().IsPending(id) && !Ingest::Instance().IsPending(incoming) &&
                   !Ingest::Instance().waiting() && f.app.queue_.empty() &&
-                  f.app.autoRequests_.empty() && !f.app.autoSignature_,
+                  f.app.autoRules_.autoRequests_.empty() && !f.app.autoRules_.autoSignature_,
                   "ambiguous IGMP request remained pending or entered automatic rule processing");
         CheckAuto(verdicts.size() == 2 &&
                   std::count(verdicts.begin(), verdicts.end(),
@@ -489,7 +490,7 @@ struct AppStorageTestAccess {
                       "IGMP callback did not wait for automatic rule processing");
             f.app.DrainIngest();
             CheckAuto(!Ingest::Instance().waiting() && f.app.queue_.empty() &&
-                      f.app.autoRequests_.empty() && !f.app.autoSignature_ &&
+                      f.app.autoRules_.autoRequests_.empty() && !f.app.autoRules_.autoSignature_ &&
                       verdicts.size() == 1 && verdicts.front() ==
                           std::pair{event.external_connection_id, pmkext::Verdict::PermanentAccept},
                       "IGMP callback was not resolved exactly once by an automatic rule");
@@ -535,7 +536,7 @@ struct AppStorageTestAccess {
         f.app.askBusy_ = true;
         const auto id = IngestTestAccess::ParkIgmp(Ingest::Instance(), 41, L"224.0.0.22");
         f.app.DrainIngest();
-        CheckAuto(f.app.autoRequests_.size() == 1 && Ingest::Instance().IsPending(id),
+        CheckAuto(f.app.autoRules_.autoRequests_.size() == 1 && Ingest::Instance().IsPending(id),
                   "IGMP request was not queued while the UI was busy");
         CheckAuto(Settings::SetBool(Settings::Key::kAutoCreatePresetRules, false), "setting write failed");
         f.app.askBusy_ = false;
@@ -551,12 +552,12 @@ struct AppStorageTestAccess {
         f.app.askBusy_ = true;
         const auto id = IngestTestAccess::ParkIgmp(Ingest::Instance(), 42, L"224.0.0.22");
         f.app.DrainIngest();
-        CheckAuto(f.app.autoRequests_.size() == 1, "IGMP request was not queued");
+        CheckAuto(f.app.autoRules_.autoRequests_.size() == 1, "IGMP request was not queued");
         Ingest::Instance().EndDriverSession(testSession.End());
         Ingest::Instance().BeginDriverSession(testSession.Begin());
         f.app.askBusy_ = false;
         f.app.ProcessAutoRules();
-        CheckAuto(!Ingest::Instance().IsPending(id) && f.app.autoRequests_.empty() &&
+        CheckAuto(!Ingest::Instance().IsPending(id) && f.app.autoRules_.autoRequests_.empty() &&
                   f.app.queue_.empty() && f.app.rules_.Count() == 0 && verdicts.empty(),
                   "stale IGMP request created an automatic rule");
     }
@@ -567,8 +568,8 @@ struct AppStorageTestAccess {
         f.app.askBusy_ = true;
         const auto first = IngestTestAccess::ParkIgmp(Ingest::Instance(), 43, L"224.0.0.22");
         f.app.DrainIngest();
-        CheckAuto(f.app.autoRequests_.size() == 1, "IGMP request was not queued");
-        f.app.autoRequests_.front().deadline = GetTickCount64() - 1;
+        CheckAuto(f.app.autoRules_.autoRequests_.size() == 1, "IGMP request was not queued");
+        f.app.autoRules_.autoRequests_.front().deadline = GetTickCount64() - 1;
         f.app.ProcessAutoRules();
         CheckAuto(f.app.queue_.contains(first), "expired IGMP request was not returned for manual handling");
         f.app.askBusy_ = false;
@@ -586,8 +587,8 @@ struct AppStorageTestAccess {
         f.app.askBusy_ = true;
         const auto manual = IngestTestAccess::ParkIgmp(Ingest::Instance(), 45, L"192.0.2.10");
         f.app.DrainIngest();
-        CheckAuto(f.app.autoRequests_.size() == 1, "pathless request was not queued");
-        f.app.autoRequests_.front().deadline = GetTickCount64() - 1;
+        CheckAuto(f.app.autoRules_.autoRequests_.size() == 1, "pathless request was not queued");
+        f.app.autoRules_.autoRequests_.front().deadline = GetTickCount64() - 1;
         f.app.ProcessAutoRules();
         CheckAuto(f.app.queue_.contains(manual), "expired request was not returned for manual handling");
         f.app.askBusy_ = false;
@@ -612,7 +613,7 @@ struct AppStorageTestAccess {
                   f.app.rules_.PostApps().empty() && verdicts.empty(),
                   "IGMP request bypassed an active signature check");
         SetEvent(gate);
-        CheckAuto(WaitForSingleObject(f.app.autoSignatureThread_, 30000) == WAIT_OBJECT_0,
+        CheckAuto(WaitForSingleObject(f.app.autoRules_.autoSignatureThread_, 30000) == WAIT_OBJECT_0,
                   "blocked signature check did not finish");
         Complete(f.app);
         CheckAuto(!Ingest::Instance().IsPending(first) && !Ingest::Instance().IsPending(igmp) &&
@@ -646,7 +647,7 @@ struct AppStorageTestAccess {
         CheckAuto(Settings::SetBool(Settings::Key::kAutoCreatePresetRules, true), "setting write failed");
         const auto id = IngestTestAccess::Park(Ingest::Instance(), path, 47, 40047, pid);
         f.app.DrainIngest();
-        CheckAuto(static_cast<bool>(f.app.autoSignature_), "user push signature check did not start");
+        CheckAuto(static_cast<bool>(f.app.autoRules_.autoSignature_), "user push signature check did not start");
         Complete(f.app);
         const auto rules = f.app.rules_.ForApp(path);
         CheckAuto(!Ingest::Instance().IsPending(id) && f.app.queue_.empty() &&
@@ -662,8 +663,8 @@ struct AppStorageTestAccess {
         CheckAuto(Settings::SetBool(Settings::Key::kAutoCreatePresetRules, false), "setting write failed");
         const auto id = IngestTestAccess::Park(Ingest::Instance(), signedPath, 1, 40001);
         f.app.DrainIngest();
-        CheckAuto(f.app.queue_.size() == 1 && f.app.autoRequests_.empty() &&
-                  !f.app.autoSignature_ && Ingest::Instance().IsPending(id) &&
+        CheckAuto(f.app.queue_.size() == 1 && f.app.autoRules_.autoRequests_.empty() &&
+                  !f.app.autoRules_.autoSignature_ && Ingest::Instance().IsPending(id) &&
                   f.app.rules_.Count() == 0 && verdicts.empty(), "disabled setting created a rule");
     }
 
@@ -676,7 +677,7 @@ struct AppStorageTestAccess {
         CheckAuto(Settings::SetBool(Settings::Key::kAutoCreatePresetRules, true), "setting write failed");
         Ingest::Instance().Republish();
         f.app.DrainIngest();
-        CheckAuto(f.app.queue_.empty() && f.app.autoSignature_,
+        CheckAuto(f.app.queue_.empty() && f.app.autoRules_.autoSignature_,
                   "existing request was not moved to automatic verification");
         Complete(f.app);
         CheckAuto(!Ingest::Instance().IsPending(id) && f.app.queue_.empty() &&
@@ -690,7 +691,7 @@ struct AppStorageTestAccess {
         const auto first = IngestTestAccess::Park(Ingest::Instance(), signedPath, 2, 40002);
         const auto second = IngestTestAccess::Park(Ingest::Instance(), signedPath, 3, 40003);
         f.app.DrainIngest();
-        CheckAuto(f.app.autoSignature_ && f.app.queue_.empty(), "signature check did not start");
+        CheckAuto(f.app.autoRules_.autoSignature_ && f.app.queue_.empty(), "signature check did not start");
         Complete(f.app);
         CheckAuto(!Ingest::Instance().IsPending(first) && !Ingest::Instance().IsPending(second) &&
                   verdicts.size() == 2 && f.app.queue_.empty(), "signed requests were not resolved together");
@@ -705,7 +706,7 @@ struct AppStorageTestAccess {
         const auto request = IngestTestAccess::Park(Ingest::Instance(), path, id, localPort, 0,
                                                     remotePort, proto, localAddress, remoteAddress);
         f.app.DrainIngest();
-        CheckAuto(static_cast<bool>(f.app.autoSignature_), "captured preset signature check did not start");
+        CheckAuto(static_cast<bool>(f.app.autoRules_.autoSignature_), "captured preset signature check did not start");
         Complete(f.app);
         const auto rules = f.app.rules_.ForApp(path);
         CheckAuto(!Ingest::Instance().IsPending(request) && f.app.queue_.empty() &&
@@ -725,7 +726,7 @@ struct AppStorageTestAccess {
                                                     proto, localAddress, remoteAddress);
         f.app.DrainIngest();
         CheckAuto(Ingest::Instance().IsPending(request) && f.app.queue_.size() == 1 &&
-                  !f.app.autoSignature_ && f.app.rules_.Count() == 0 && verdicts.empty(),
+                  !f.app.autoRules_.autoSignature_ && f.app.rules_.Count() == 0 && verdicts.empty(),
                   "service-only preset automatically allowed a process without the required service");
     }
 
@@ -734,7 +735,7 @@ struct AppStorageTestAccess {
         CheckAuto(Settings::SetBool(Settings::Key::kAutoCreatePresetRules, true), "setting write failed");
         const auto id = IngestTestAccess::Park(Ingest::Instance(), path, 8, 40008);
         f.app.DrainIngest();
-        CheckAuto(static_cast<bool>(f.app.autoSignature_), "package signature check did not start");
+        CheckAuto(static_cast<bool>(f.app.autoRules_.autoSignature_), "package signature check did not start");
         Complete(f.app);
         CheckAuto(!Ingest::Instance().IsPending(id) && f.app.queue_.empty() &&
                   f.app.rules_.Count() == 3 && verdicts.size() == 1,
@@ -746,7 +747,7 @@ struct AppStorageTestAccess {
         CheckAuto(Settings::SetBool(Settings::Key::kAutoCreatePresetRules, true), "setting write failed");
         const auto id = IngestTestAccess::Park(Ingest::Instance(), path, 4, 40004);
         f.app.DrainIngest();
-        CheckAuto(static_cast<bool>(f.app.autoSignature_) == hasTemplate, "unexpected signature check");
+        CheckAuto(static_cast<bool>(f.app.autoRules_.autoSignature_) == hasTemplate, "unexpected signature check");
         Complete(f.app);
         CheckAuto(Ingest::Instance().IsPending(id) && f.app.queue_.size() == 1 &&
                   f.app.rules_.Count() == 0 && verdicts.empty(), "fallback lost or answered a request");
@@ -778,7 +779,7 @@ struct AppStorageTestAccess {
             f.app.DrainIngest();
             const auto rules = f.app.rules_.ForApp(path);
             CheckAuto(!Ingest::Instance().IsPending(id) && f.app.queue_.empty() &&
-                      !f.app.autoSignature_ && f.app.autoRequests_.empty() && rules.size() == 1 &&
+                      !f.app.autoRules_.autoSignature_ && f.app.autoRules_.autoRequests_.empty() && rules.size() == 1 &&
                       rules.front().action == RuleAction::Allow && verdicts.size() == 1,
                       "optional template required a signature or applied a strict template");
         }
@@ -787,7 +788,7 @@ struct AppStorageTestAccess {
             const auto id = IngestTestAccess::Park(Ingest::Instance(), path, 94, 40094, 0, 80);
             f.app.DrainIngest();
             CheckAuto(Ingest::Instance().IsPending(id) && f.app.queue_.size() == 1 &&
-                      !f.app.autoSignature_ && f.app.rules_.Count() == 0 && verdicts.empty(),
+                      !f.app.autoRules_.autoSignature_ && f.app.rules_.Count() == 0 && verdicts.empty(),
                       "optional-signature template ignored connection conditions");
         }
         {
@@ -796,12 +797,12 @@ struct AppStorageTestAccess {
             const auto first = IngestTestAccess::Park(Ingest::Instance(), path, 95, 40095);
             f.app.DrainIngest();
             // После тайм-аута запрос остаётся на ручном решении даже при включении автоматики.
-            f.app.autoManualRequestIds_.insert(first);
+            f.app.autoRules_.autoManualRequestIds_.insert(first);
             CheckAuto(Settings::SetBool(Settings::Key::kAutoCreatePresetRules, true), "setting write failed");
             const auto second = IngestTestAccess::Park(Ingest::Instance(), path, 96, 40096);
             f.app.DrainIngest();
             CheckAuto(Ingest::Instance().IsPending(first) && Ingest::Instance().IsPending(second) &&
-                      f.app.queue_.size() == 2 && !f.app.autoSignature_ && f.app.rules_.Count() == 0 && verdicts.empty(),
+                      f.app.queue_.size() == 2 && !f.app.autoRules_.autoSignature_ && f.app.rules_.Count() == 0 && verdicts.empty(),
                       "optional-signature rule closed an existing manual request");
         }
         optional.settings[L"autowithoutsignature"] = L"0";
@@ -817,7 +818,7 @@ struct AppStorageTestAccess {
         CheckAuto(Settings::SetBool(Settings::Key::kAutoCreatePresetRules, true), "setting write failed");
         const auto id = IngestTestAccess::Park(Ingest::Instance(), signedPath, 5, 40005);
         f.app.DrainIngest();
-        CheckAuto(static_cast<bool>(f.app.autoSignature_), "signature check did not start");
+        CheckAuto(static_cast<bool>(f.app.autoRules_.autoSignature_), "signature check did not start");
         CheckAuto(Settings::SetBool(Settings::Key::kAutoCreatePresetRules, false), "setting write failed");
         Complete(f.app);
         CheckAuto(Ingest::Instance().IsPending(id) && f.app.queue_.size() == 1 &&
@@ -835,37 +836,37 @@ struct AppStorageTestAccess {
         const ULONGLONG before = GetTickCount64();
         f.app.DrainIngest();
         const ULONGLONG after = GetTickCount64();
-        CheckAuto(f.app.autoRequests_.size() == 2 && f.app.queue_.empty(), "blocked checks were not queued");
-        for (const auto& request : f.app.autoRequests_)
+        CheckAuto(f.app.autoRules_.autoRequests_.size() == 2 && f.app.queue_.empty(), "blocked checks were not queued");
+        for (const auto& request : f.app.autoRules_.autoRequests_)
             CheckAuto(request.deadline >= before + 5000 && request.deadline <= after + 5000,
                       "automatic request did not receive a five-second deadline");
         f.app.ProcessAutoRules();
         CheckAuto(f.app.queue_.empty(), "request returned before its deadline");
 
         f.app.askBusy_ = true;
-        f.app.autoRequests_.front().deadline = GetTickCount64() - 1;
+        f.app.autoRules_.autoRequests_.front().deadline = GetTickCount64() - 1;
         f.app.ProcessAutoRules();
         CheckAuto(f.app.queue_.contains(first) && !f.app.queue_.contains(second) &&
-                  f.app.autoRequests_.size() == 1 && f.app.autoSignatureAbandoned_ &&
+                  f.app.autoRules_.autoRequests_.size() == 1 && f.app.autoRules_.autoSignatureAbandoned_ &&
                   Ingest::Instance().IsPending(first) && verdicts.empty(),
                   "expired request was not returned while the UI was busy");
         Ingest::Instance().Republish();
         f.app.DrainIngest();
         CheckAuto(f.app.queue_.size() == 1 && f.app.queue_.contains(first) &&
-                  f.app.autoRequests_.size() == 1 && !f.app.autoRequestIds_.contains(first),
+                  f.app.autoRules_.autoRequests_.size() == 1 && !f.app.autoRules_.autoRequestIds_.contains(first),
                   "republishing restarted or duplicated an expired request");
 
-        f.app.autoRequests_.front().deadline = GetTickCount64() - 1;
+        f.app.autoRules_.autoRequests_.front().deadline = GetTickCount64() - 1;
         f.app.ProcessAutoRules();
-        CheckAuto(f.app.autoRequests_.empty() && f.app.queue_.contains(first) &&
+        CheckAuto(f.app.autoRules_.autoRequests_.empty() && f.app.queue_.contains(first) &&
                   f.app.queue_.contains(second) && Ingest::Instance().IsPending(second) &&
                   f.app.rules_.Count() == 0 && verdicts.empty(),
                   "blocked worker prevented a later request from timing out");
         SetEvent(gate);
-        CheckAuto(WaitForSingleObject(f.app.autoSignatureThread_, 30000) == WAIT_OBJECT_0,
+        CheckAuto(WaitForSingleObject(f.app.autoRules_.autoSignatureThread_, 30000) == WAIT_OBJECT_0,
                   "blocked signature check did not finish");
         f.app.ProcessAutoRules();
-        CheckAuto(!f.app.autoSignature_ && f.app.queue_.size() == 2 &&
+        CheckAuto(!f.app.autoRules_.autoSignature_ && f.app.queue_.size() == 2 &&
                   Ingest::Instance().IsPending(first) && Ingest::Instance().IsPending(second) &&
                   f.app.rules_.Count() == 0 && verdicts.empty(),
                   "late trusted result changed an expired request");
@@ -892,27 +893,27 @@ struct AppStorageTestAccess {
         const auto first = IngestTestAccess::Park(Ingest::Instance(), signedPath, 16, 40016);
         const auto second = IngestTestAccess::Park(Ingest::Instance(), signedPath, 17, 40017);
         f.app.DrainIngest();
-        f.app.autoRequests_.front().deadline = GetTickCount64() - 1;
+        f.app.autoRules_.autoRequests_.front().deadline = GetTickCount64() - 1;
         f.app.ProcessAutoRules();
-        CheckAuto(f.app.queue_.contains(first) && f.app.autoRequests_.size() == 1,
+        CheckAuto(f.app.queue_.contains(first) && f.app.autoRules_.autoRequests_.size() == 1,
                   "first request did not expire independently");
         SetEvent(gate);
-        CheckAuto(WaitForSingleObject(f.app.autoSignatureThread_, 30000) == WAIT_OBJECT_0,
+        CheckAuto(WaitForSingleObject(f.app.autoRules_.autoSignatureThread_, 30000) == WAIT_OBJECT_0,
                   "blocked signature check did not finish");
         f.app.ProcessAutoRules();
         CheckAuto(f.app.queue_.contains(first) && f.app.queue_.contains(second) &&
-                  f.app.autoRequests_.empty() && !f.app.autoSignature_ &&
+                  f.app.autoRules_.autoRequests_.empty() && !f.app.autoRules_.autoSignature_ &&
                   Ingest::Instance().IsPending(first) && Ingest::Instance().IsPending(second) &&
                   f.app.rules_.Count() == 0 && verdicts.empty(),
                   "automatic rule could close an expired request for the same application");
         Ingest::Instance().Republish();
         f.app.DrainIngest();
-        CheckAuto(f.app.queue_.size() == 2 && f.app.autoRequests_.empty(),
+        CheckAuto(f.app.queue_.size() == 2 && f.app.autoRules_.autoRequests_.empty(),
                   "related manual request was retried automatically");
 
         const auto other = IngestTestAccess::Park(Ingest::Instance(), otherSignedPath, 18, 40018);
         f.app.DrainIngest();
-        CheckAuto(static_cast<bool>(f.app.autoSignature_),
+        CheckAuto(static_cast<bool>(f.app.autoRules_.autoSignature_),
                   "manual request prevented verification of another application");
         Complete(f.app);
         CheckAuto(!Ingest::Instance().IsPending(other) && Ingest::Instance().IsPending(first) &&
@@ -926,15 +927,15 @@ struct AppStorageTestAccess {
         CheckAuto(Settings::SetBool(Settings::Key::kAutoCreatePresetRules, true), "setting write failed");
         const auto id = IngestTestAccess::Park(Ingest::Instance(), signedPath, 13, 40013);
         f.app.DrainIngest();
-        CheckAuto(f.app.autoSignature_ &&
-                  WaitForSingleObject(f.app.autoSignatureThread_, 30000) == WAIT_OBJECT_0,
+        CheckAuto(f.app.autoRules_.autoSignature_ &&
+                  WaitForSingleObject(f.app.autoRules_.autoSignatureThread_, 30000) == WAIT_OBJECT_0,
                   "signature check did not finish");
         const ULONGLONG now = GetTickCount64();
-        f.app.autoSignature_->finishedAt = now - 2;
-        f.app.autoRequests_.front().deadline = now - 1;
+        f.app.autoRules_.autoSignature_->finishedAt = now - 2;
+        f.app.autoRules_.autoRequests_.front().deadline = now - 1;
         f.app.askBusy_ = true;
         f.app.ProcessAutoRules();
-        CheckAuto(f.app.queue_.empty() && f.app.autoRequests_.size() == 1 &&
+        CheckAuto(f.app.queue_.empty() && f.app.autoRules_.autoRequests_.size() == 1 &&
                   Ingest::Instance().IsPending(id) && verdicts.empty(),
                   "a timely verification expired while the UI was busy");
         f.app.askBusy_ = false;
@@ -948,14 +949,14 @@ struct AppStorageTestAccess {
         CheckAuto(Settings::SetBool(Settings::Key::kAutoCreatePresetRules, true), "setting write failed");
         const auto id = IngestTestAccess::Park(Ingest::Instance(), signedPath, 14, 40014);
         f.app.DrainIngest();
-        CheckAuto(f.app.autoSignature_ &&
-                  WaitForSingleObject(f.app.autoSignatureThread_, 30000) == WAIT_OBJECT_0,
+        CheckAuto(f.app.autoRules_.autoSignature_ &&
+                  WaitForSingleObject(f.app.autoRules_.autoSignatureThread_, 30000) == WAIT_OBJECT_0,
                   "signature check did not finish");
         const ULONGLONG now = GetTickCount64();
-        f.app.autoSignature_->finishedAt = now;
-        f.app.autoRequests_.front().deadline = now - 1;
+        f.app.autoRules_.autoSignature_->finishedAt = now;
+        f.app.autoRules_.autoRequests_.front().deadline = now - 1;
         f.app.ProcessAutoRules();
-        CheckAuto(f.app.queue_.contains(id) && !f.app.autoSignature_ &&
+        CheckAuto(f.app.queue_.contains(id) && !f.app.autoRules_.autoSignature_ &&
                   Ingest::Instance().IsPending(id) && f.app.rules_.Count() == 0 && verdicts.empty(),
                   "late verification created an automatic rule");
     }
@@ -983,7 +984,7 @@ struct AppStorageTestAccess {
         CheckAuto(SetTimer(window, kWatchdogTimerId, 8000, nullptr) != 0,
                   "cannot start watchdog timer");
         // Раннее сообщение не должно возвращать запрос раньше срока.
-        f.app.autoRequests_.front().deadline = GetTickCount64() + 10000;
+        f.app.autoRules_.autoRequests_.front().deadline = GetTickCount64() + 10000;
         f.app.ScheduleAutoRulesTimer();
         CheckAuto(PostMessageW(window, WM_TIMER, kAutoRulesTimerId, 0) != FALSE,
                   "cannot post early timer message");
@@ -993,12 +994,12 @@ struct AppStorageTestAccess {
         KillTimer(window, kAutoRulesTimerId);
         f.app.ProcessAutoRules();
         CheckAuto(f.app.queue_.empty() && Ingest::Instance().IsPending(id) &&
-                  f.app.autoRequests_.size() == 1 && f.app.rules_.Count() == 0 && verdicts.empty(),
+                  f.app.autoRules_.autoRequests_.size() == 1 && f.app.rules_.Count() == 0 && verdicts.empty(),
                   "early timer changed the pending request");
 
         // Пятисекундный срок отдельно проверяется в TimedOutRequests.
         const ULONGLONG deadline = GetTickCount64() + 250;
-        f.app.autoRequests_.front().deadline = deadline;
+        f.app.autoRules_.autoRequests_.front().deadline = deadline;
         f.app.ScheduleAutoRulesTimer();
         do {
             CheckAuto(GetMessageW(&message, window, WM_TIMER, WM_TIMER) > 0,
@@ -1008,7 +1009,7 @@ struct AppStorageTestAccess {
             KillTimer(window, kAutoRulesTimerId);
             f.app.ProcessAutoRules();
             if (!f.app.queue_.contains(id))
-                CheckAuto(Ingest::Instance().IsPending(id) && f.app.autoRequests_.size() == 1 &&
+                CheckAuto(Ingest::Instance().IsPending(id) && f.app.autoRules_.autoRequests_.size() == 1 &&
                           f.app.rules_.Count() == 0 && verdicts.empty(),
                           "early timer changed the pending request");
         } while (!f.app.queue_.contains(id));
@@ -1018,7 +1019,7 @@ struct AppStorageTestAccess {
         CheckAuto(PeekMessageW(&otherMessage, otherWindow, WM_TIMER, WM_TIMER, PM_REMOVE) &&
                   otherMessage.wParam == kOtherTimerId, "unrelated timer did not fire");
         SetEvent(gate);
-        CheckAuto(WaitForSingleObject(f.app.autoSignatureThread_, 30000) == WAIT_OBJECT_0,
+        CheckAuto(WaitForSingleObject(f.app.autoRules_.autoSignatureThread_, 30000) == WAIT_OBJECT_0,
                   "blocked signature check did not finish");
         f.app.ProcessAutoRules();
         KillTimer(otherWindow, kOtherTimerId);
@@ -1035,9 +1036,9 @@ struct AppStorageTestAccess {
         CheckAuto(gate && destroyed, "cannot create shutdown events");
         auto app = std::make_unique<App>();
         StartBlocked(*app, signedPath, gate);
-        std::weak_ptr<AutoSignatureCheck> check = app->autoSignature_;
+        std::weak_ptr<AutoSignatureCheck> check = app->autoRules_.autoSignature_;
         HANDLE worker = nullptr;
-        CheckAuto(DuplicateHandle(GetCurrentProcess(), app->autoSignatureThread_, GetCurrentProcess(),
+        CheckAuto(DuplicateHandle(GetCurrentProcess(), app->autoRules_.autoSignatureThread_, GetCurrentProcess(),
                                   &worker, 0, FALSE, DUPLICATE_SAME_ACCESS),
                   "cannot retain worker handle");
         std::thread shutdown([owned = std::move(app), destroyed]() mutable {
@@ -1061,7 +1062,7 @@ struct AppStorageTestAccess {
         CheckAuto(Settings::SetBool(Settings::Key::kAutoCreatePresetRules, true), "setting write failed");
         const auto id = IngestTestAccess::Park(Ingest::Instance(), signedPath, 6, 40006);
         f.app.DrainIngest();
-        CheckAuto(static_cast<bool>(f.app.autoSignature_), "signature check did not start");
+        CheckAuto(static_cast<bool>(f.app.autoRules_.autoSignature_), "signature check did not start");
         Ingest::Instance().EndDriverSession(testSession.End());
         Ingest::Instance().BeginDriverSession(testSession.Begin());
         Complete(f.app);
@@ -2613,6 +2614,8 @@ void TestExternalPresetCatalog() {
 
 } // анонимное пространство имён
 
+#include "service_auto_rules_tests.h"
+
 int main(int argc, char** argv) {
     CheckAuto(RulePresets::Load() == ERROR_SUCCESS, "cannot load external presets");
     if (argc == 2 && std::string(argv[1]) == "--template-editor-only") {
@@ -2621,6 +2624,10 @@ int main(int argc, char** argv) {
     }
     if (argc == 2 && std::string(argv[1]) == "--templates-only") {
         TestExternalPresetCatalog();
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--service-auto-only") {
+        TestServiceAutomaticRules();
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--service-control-only") {

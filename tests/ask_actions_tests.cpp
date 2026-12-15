@@ -9284,6 +9284,8 @@ int main(int argc, char** argv) {
             TestServiceSnapshotUnknownOwner();
             TestServiceSnapshotInterfaceIdentity();
             TestServiceRefreshBeforeAsk();
+            TestServiceAutoSnapshotWake();
+            TestServiceAutoRejectSnapshot();
             std::cout << "Service snapshot verdict tests passed\n";
             WSACleanup();
             return 0;

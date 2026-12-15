@@ -360,7 +360,9 @@ public:
 
     // Постоянное подключение: правила читаются и файл остаётся открытым,
     // каждое изменение сразу перезаписывает таблицу. Оконный режим.
-    bool AttachDatabase(const std::wstring& path, std::wstring& error);
+    // Мьютекс записи удерживается до DetachDatabase в том же потоке. Служба
+    // передаёт timeoutMs=0: при работающем редакторе запись не начинается.
+    bool AttachDatabase(const std::wstring& path, std::wstring& error, DWORD timeoutMs = INFINITE);
 
     // Однократное чтение: файл открывается, правила загружаются в память,
     // файл ЗАКРЫВАЕТСЯ. Дальше хранилище работает только на чтение — записи
@@ -376,9 +378,10 @@ public:
     uint64_t Add(Rule& r);
     // Пакетно добавляет отсутствующие правила приложений и PostApp, сохраняя enabled.
     // Равнозначность задаёт вызывающий; enableExisting включает найденный
-    // выключенный дубликат только для включённого кандидата.
+    // выключенный дубликат только для включённого кандидата. requireSave не
+    // публикует изменения при ошибке записи: служба не разрешает несохранённое.
     size_t AddMissingRules(std::vector<Rule> rules, bool (*same)(const Rule&, const Rule&),
-                           bool enableExisting = false);
+                           bool enableExisting = false, bool requireSave = false);
     bool     Update(const Rule& r);
     bool     Remove(uint64_t id);
     // scope обязателен: у групп без пути (Global, PostApp) appPath пуст, и
@@ -714,6 +717,8 @@ private:
     std::atomic<bool>                                     macrosUsed_{false};
     bool                                                  volatileConds_ = false;
 
+    static void ReleaseDatabaseWriter(void* handle);
+    std::unique_ptr<void, decltype(&ReleaseDatabaseWriter)> dbWriter_{ nullptr, &ReleaseDatabaseWriter };
     std::unique_ptr<RuleDb> db_;
     std::wstring            dbPath_;
     mutable std::wstring    dbErr_;

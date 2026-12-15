@@ -92,6 +92,9 @@ inline constexpr wchar_t kDesktopPresenceEvent[] =
 // Внешний обновляющий процесс устанавливает событие после замены обоих списков.
 inline constexpr wchar_t kBlacklistUpdatedEvent[] =
     FIREWALLX_WIDEN("Global\\" FIREWALLX_PRODUCT ".BlacklistUpdated.v1");
+// Владение записью принадлежит GUI либо краткой операции автосоздания службы.
+inline constexpr wchar_t kRulesWriterMutexPrefix[] =
+    FIREWALLX_WIDEN("Global\\" FIREWALLX_PRODUCT ".RulesWriter.v1.");
 inline constexpr wchar_t kSocksShutdownMutex[] =
     FIREWALLX_WIDEN("Global\\" FIREWALLX_PRODUCT ".SocksShutdown.v1");
 

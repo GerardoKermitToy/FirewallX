@@ -86,7 +86,6 @@ constexpr UINT kListId   = 1001;
 constexpr UINT kTimerId  = 1;
 constexpr UINT kAutoRulesTimerId = 2;
 constexpr UINT kInterval = 1000;
-constexpr ULONGLONG kAutoRulesTimeoutMs = 5000;
 constexpr int  kSortNatural = -1;
 constexpr int  kSortProcessTree = -2;
 constexpr int  kStatusParts = 5;
@@ -426,35 +425,6 @@ bool CompareConn(const ConnItem& a, const ConnItem& b, int col, bool asc) {
     return asc ? (r < 0) : (r > 0);
 }
 
-// Дескрипторы файлов остаются открытыми до применения результата в UI-потоке.
-// Фоновый поток владеет своей копией ссылки и может завершиться после App.
-struct AutoSignatureCheck {
-    std::wstring path;
-    std::wstring rulePath;
-    std::optional<FileSignature::TrustedFile> file;
-    std::optional<FileSignature::TrustedFile> ruleFile;
-    ULONGLONG finishedAt = 0;
-
-    static DWORD WINAPI Run(void* context) {
-        std::unique_ptr<std::shared_ptr<AutoSignatureCheck>> owner(
-            static_cast<std::shared_ptr<AutoSignatureCheck>*>(context));
-        const auto check = std::move(*owner);
-        owner.reset();
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-        check->file.emplace(check->path);
-        // При наследовании нельзя создавать правила для неподписанного предка.
-        if (*check->file && !EqualNoCase(check->path, check->rulePath))
-            check->ruleFile.emplace(check->rulePath);
-        check->finishedAt = GetTickCount64();
-        return 0;
-    }
-
-    bool trusted() const {
-        return file && static_cast<bool>(*file) &&
-               (!ruleFile || static_cast<bool>(*ruleFile));
-    }
-};
-
 DWORD ReadInstructionFile(const std::wstring& path, std::wstring& text) {
     const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
                                     nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -512,7 +482,6 @@ public:
     explicit App(SocksProxy::ProcessLifetime* socksLifetime = nullptr) : socksLifetime_(socksLifetime) {}
     ~App() {
         StopBlacklistWatch();
-        if (autoSignatureThread_) CloseHandle(autoSignatureThread_);
         monitor_.Stop();
         ServiceInfo::Shutdown();
         AddrMacros::Shutdown();
@@ -595,9 +564,7 @@ private:
     // рабочим потоком по событиям on_connection_v4/v6.
     void DrainIngest();
     void ProcessAutoRules();
-    void ExpireAutoRequests();
     void ScheduleAutoRulesTimer();
-    bool HasManualRequestForRulePath(std::wstring_view path) const;
     void RulesChanged();
     void PumpAsk();
     void QueuePump();                       // отложенный PumpAsk
@@ -756,18 +723,7 @@ private:
     RuleStore    rules_;
     AskQueue     queue_;
     AskWindow    ask_;
-    // Проверки выполняются последовательно и только для ожидающих запросов.
-    struct AutoRequest {
-        AskRequest request;
-        ULONGLONG deadline = 0;
-    };
-    std::deque<AutoRequest> autoRequests_;
-    std::unordered_set<AskRequestId, AskRequestIdHash> autoRequestIds_;
-    std::unordered_set<AskRequestId, AskRequestIdHash> autoManualRequestIds_;
-    std::shared_ptr<AutoSignatureCheck> autoSignature_;
-    HANDLE       autoSignatureThread_ = nullptr;
-    bool         autoSignatureAbandoned_ = false;
-    bool         processingAutoRules_ = false;
+    AutoRuleQueue autoRules_;
     DebugWindow  debug_;
     TrayIcon     tray_;
     bool         trayClickWasShown_ = false;
@@ -1818,6 +1774,9 @@ LRESULT App::WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         StopBlacklistWatch();
         debug_.Close();
         ServiceInfo::SetNotification(nullptr, 0);
+        // После закрытия окна правок больше нет. Служба может записывать новые
+        // автоправила сразу после отключения pipe, не ожидая разрушения App.
+        rules_.DetachDatabase();
 		portmaster_stop();
         KillTimer(h, kTimerId);
         KillTimer(h, kAutoRulesTimerId);
@@ -2029,7 +1988,7 @@ bool App::ShowPendingBeforeStop() {
     // управления службой пользователь должен разрешить все обязательства.
     if (!WindowShown()) RestoreFromTray();
     DrainIngest();
-    if (queue_.empty() && !ask_.visible() && !askBusy_ && autoRequestIds_.empty()) {
+    if (queue_.empty() && !ask_.visible() && !askBusy_ && autoRules_.empty()) {
         Ingest::Instance().Republish();
         DrainIngest();
     }
@@ -2240,25 +2199,12 @@ void App::DrainIngest() {
     std::vector<AskRequest> fresh;
     Ingest::Instance().TakePending(fresh);
 
-    std::erase_if(autoManualRequestIds_, [](AskRequestId id) {
-        return !Ingest::Instance().IsPending(id);
-    });
-    const bool autoRules = !fresh.empty() &&
+    autoRules_.Prune();
+    const bool automatic = !fresh.empty() &&
         Settings::GetBool(Settings::Key::kAutoCreatePresetRules, false);
     for (const AskRequest& request : fresh) {
-        if (autoRequestIds_.contains(request.id)) continue;
-        if (autoManualRequestIds_.contains(request.id)) {
-            if (!ask_.visible() || ask_.requestId() != request.id) queue_.Push(request);
-            continue;
-        }
-        if (autoRules && request.key.source == TrafficSource::Host && !request.ownerAmbiguous &&
-            (!request.appPath.empty() || RulePresets::CanAutoWithoutSignature(request))) {
-            if (queue_.contains(request.id)) queue_.Discard(request.id);
-            autoRequestIds_.insert(request.id);
-            autoRequests_.push_back({request, GetTickCount64() + kAutoRulesTimeoutMs});
-        } else {
-            queue_.Push(request);
-        }
+        if (autoRules_.Enqueue(request, automatic)) queue_.Discard(request.id);
+        else if (!ask_.visible() || ask_.requestId() != request.id) queue_.Push(request);
     }
     ProcessAutoRules();
 
@@ -2276,196 +2222,20 @@ void App::DrainIngest() {
     QueuePump();
 }
 
-// Срок отсчитывается от помещения запроса в автоматическую очередь, чтобы
-// медленная проверка не задерживала следующие запросы дольше того же срока.
-void App::ExpireAutoRequests() {
-    const ULONGLONG now = GetTickCount64();
-    const bool finishedInTime = autoSignature_ && !autoSignatureAbandoned_ &&
-        !autoRequests_.empty() &&
-        WaitForSingleObject(autoSignatureThread_, 0) == WAIT_OBJECT_0 &&
-        autoSignature_->finishedAt <= autoRequests_.front().deadline;
-    for (auto it = autoRequests_.begin(); it != autoRequests_.end();) {
-        const bool active = it == autoRequests_.begin() && autoSignature_ && !autoSignatureAbandoned_;
-        if (now < it->deadline || (active && finishedInTime)) {
-            ++it;
-            continue;
-        }
-        if (active) autoSignatureAbandoned_ = true;
-        const AskRequestId id = it->request.id;
-        autoRequestIds_.erase(id);
-        AskRequest current;
-        if (Ingest::Instance().GetPending(id, current)) {
-            // Повторная публикация не должна заново запускать ту же проверку.
-            autoManualRequestIds_.insert(id);
-            queue_.Push(current);
-        }
-        it = autoRequests_.erase(it);
-    }
-}
-
-bool App::HasManualRequestForRulePath(std::wstring_view path) const {
-    for (const AskRequestId id : autoManualRequestIds_) {
-        AskRequest pending;
-        if (Ingest::Instance().GetPending(id, pending) &&
-            EqualNoCase(RequestForRuleCreation(pending, rules_).appPath, path)) return true;
-    }
-    return false;
-}
-
 void App::ScheduleAutoRulesTimer() {
     if (!hwnd_) return;
-    auto it = autoRequests_.begin();
-    if (it != autoRequests_.end() && autoSignature_ && !autoSignatureAbandoned_ &&
-        WaitForSingleObject(autoSignatureThread_, 0) == WAIT_OBJECT_0 &&
-        autoSignature_->finishedAt <= it->deadline) ++it;
-    if (it == autoRequests_.end()) {
-        KillTimer(hwnd_, kAutoRulesTimerId);
-        return;
-    }
-    const ULONGLONG now = GetTickCount64();
-    const ULONGLONG remaining = it->deadline > now ? it->deadline - now : 1;
-    SetTimer(hwnd_, kAutoRulesTimerId, static_cast<UINT>(remaining), nullptr);
+    const DWORD timeout = autoRules_.WaitTimeout();
+    if (timeout == INFINITE) KillTimer(hwnd_, kAutoRulesTimerId);
+    else SetTimer(hwnd_, kAutoRulesTimerId, timeout, nullptr);
 }
 
-// Дорогое чтение файла и WinVerifyTrust не выполняются в потоке драйвера
-// или интерфейса. Даже просроченная проверка остаётся единственной в фоне.
 void App::ProcessAutoRules() {
-    if (processingAutoRules_) return;
-    processingAutoRules_ = true;
-    struct ResetFlag {
-        bool& value;
-        App& app;
-        ~ResetFlag() {
-            value = false;
-            app.ScheduleAutoRulesTimer();
-        }
-    } reset{ processingAutoRules_, *this };
-
-    for (;;) {
-        ExpireAutoRequests();
-        if (autoSignatureAbandoned_) {
-            if (WaitForSingleObject(autoSignatureThread_, 0) == WAIT_OBJECT_0) {
-                CloseHandle(autoSignatureThread_);
-                autoSignatureThread_ = nullptr;
-                autoSignature_.reset();
-                autoSignatureAbandoned_ = false;
-            } else {
-                return;
-            }
-        }
-        if (autoRequests_.empty() || askBusy_ || Ui::ModalActive() ||
-            (hwnd_ && !IsWindowEnabled(hwnd_))) return;
-        if (autoSignature_) {
-            if (WaitForSingleObject(autoSignatureThread_, 0) != WAIT_OBJECT_0) return;
-            CloseHandle(autoSignatureThread_);
-            autoSignatureThread_ = nullptr;
-            auto checkedSignature = std::move(autoSignature_);
-            const bool trusted = checkedSignature->trusted();
-            const AskRequest checked = std::move(autoRequests_.front().request);
-            autoRequests_.pop_front();
-            autoRequestIds_.erase(checked.id);
-            Ingest::Instance().FlushVerdicts();
-            AskRequest current;
-            if (!Ingest::Instance().GetPending(checked.id, current)) continue;
-            if (trusted && !current.ownerAmbiguous &&
-                EqualNoCase(current.appPath, checked.appPath) &&
-                Settings::GetBool(Settings::Key::kAutoCreatePresetRules, false)) {
-                const AskRequest ruleRequest = RequestForRuleCreation(current, rules_);
-                if (HasManualRequestForRulePath(ruleRequest.appPath)) {
-                    // Автоправило не должно закрыть уже переданный пользователю запрос.
-                    autoManualRequestIds_.insert(current.id);
-                } else if (EqualNoCase(ruleRequest.appPath, checkedSignature->rulePath)) {
-                    auto choices = RulePresets::Suggest(ruleRequest);
-                    if (!choices.empty() &&
-                        RulePresets::ApplySelected(rules_, ruleRequest, std::move(choices.front().rules)))
-                        RulesChanged();
-                }
-            }
-            // Если шаблон не закрыл запрос, он показывается как обычно.
-            if (Ingest::Instance().IsPending(current.id)) queue_.Push(current);
-            continue;
-        }
-
-        AskRequest current;
-        if (!Ingest::Instance().GetPending(autoRequests_.front().request.id, current)) {
-            autoRequestIds_.erase(autoRequests_.front().request.id);
-            autoRequests_.pop_front();
-            continue;
-        }
-        if (current.appPath.empty() &&
-            Settings::GetBool(Settings::Key::kAutoCreatePresetRules, false)) {
-            // Разрешение автосоздания без файла и подписи задаётся шаблоном.
-            auto choices = RulePresets::Suggest(current);
-            const auto choice = std::find_if(choices.begin(), choices.end(), [](const auto& item) {
-                return item.autoWithoutSignature;
-            });
-            const bool manualMatch = choice != choices.end() &&
-                std::any_of(autoManualRequestIds_.begin(), autoManualRequestIds_.end(),
-                    [&](AskRequestId id) {
-                        AskRequest pending;
-                        if (!Ingest::Instance().GetPending(id, pending)) return false;
-                        return std::any_of(choice->rules.begin(), choice->rules.end(),
-                            [&](const Rule& rule) { return RuleStore::MatchesRule(rule, pending.ToQuery()); });
-                    });
-            if (GetTickCount64() >= autoRequests_.front().deadline) continue;
-            autoRequestIds_.erase(current.id);
-            autoRequests_.pop_front();
-            if (manualMatch) {
-                // Уже переданный пользователю запрос нельзя закрыть автоправилом.
-                autoManualRequestIds_.insert(current.id);
-            } else if (choice != choices.end() &&
-                       RulePresets::ApplySelected(rules_, current, std::move(choice->rules))) {
-                RulesChanged();
-            }
-            if (Ingest::Instance().IsPending(current.id)) queue_.Push(current);
-            continue;
-        }
-        const AskRequest ruleRequest = RequestForRuleCreation(current, rules_);
-        std::vector<RulePresets::Choice> choices;
-        if (Settings::GetBool(Settings::Key::kAutoCreatePresetRules, false) &&
-            !current.ownerAmbiguous && !current.appPath.empty() && !ruleRequest.appPath.empty())
-            choices = RulePresets::Suggest(ruleRequest);
-        if (choices.empty()) {
-            autoRequestIds_.erase(current.id);
-            autoRequests_.pop_front();
-            queue_.Push(current);
-            continue;
-        }
-        if (HasManualRequestForRulePath(ruleRequest.appPath)) {
-            autoRequestIds_.erase(current.id);
-            autoRequests_.pop_front();
-            autoManualRequestIds_.insert(current.id);
-            queue_.Push(current);
-            continue;
-        }
-        autoRequests_.front().request = current;
-        if (GetTickCount64() >= autoRequests_.front().deadline) continue;
-        const auto unsignedChoice = std::find_if(choices.begin(), choices.end(), [](const auto& item) {
-            return item.autoWithoutSignature;
-        });
-        if (unsignedChoice != choices.end()) {
-            // Послабление относится только к этому INI, а не ко всем шаблонам EXE.
-            autoRequestIds_.erase(current.id);
-            autoRequests_.pop_front();
-            if (RulePresets::ApplySelected(rules_, ruleRequest, std::move(unsignedChoice->rules)))
-                RulesChanged();
-            if (Ingest::Instance().IsPending(current.id)) queue_.Push(current);
-            continue;
-        }
-        autoSignature_ = std::make_shared<AutoSignatureCheck>();
-        autoSignature_->path = current.appPath;
-        autoSignature_->rulePath = ruleRequest.appPath;
-        auto* workerRef = new std::shared_ptr<AutoSignatureCheck>(autoSignature_);
-        autoSignatureThread_ = CreateThread(nullptr, 0, &AutoSignatureCheck::Run,
-                                            workerRef, 0, nullptr);
-        if (autoSignatureThread_) return;
-        // При нехватке ресурсов оставляем запрос на ручное решение.
-        delete workerRef;
-        autoSignature_.reset();
-        autoRequestIds_.erase(current.id);
-        autoRequests_.pop_front();
-        queue_.Push(current);
-    }
+    autoRules_.Process(rules_, askBusy_ || Ui::ModalActive() ||
+        (hwnd_ && !IsWindowEnabled(hwnd_)),
+        [this](const AskRequest& request, std::vector<Rule> rules) {
+            if (RulePresets::ApplySelected(rules_, request, std::move(rules))) RulesChanged();
+        }, [this](const AskRequest& request) { queue_.Push(request); });
+    ScheduleAutoRulesTimer();
 }
 
 // Единая точка после любой мутации правил
@@ -3241,7 +3011,7 @@ void App::Tick() {
     // этого делать нельзя: показанный запрос уже извлечён из очереди и
     // вернулся бы в неё вторым экземпляром.
     if (Ingest::Instance().waiting() && queue_.empty() &&
-        !ask_.visible() && !askBusy_ && autoRequestIds_.empty())
+        !ask_.visible() && !askBusy_ && autoRules_.empty())
         Ingest::Instance().Republish();
 
     // Между публикациями всё равно могли измениться очередь запросов, правила

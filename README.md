@@ -82,9 +82,11 @@ If the connection's owner cannot be identified unambiguously, unknown activity
 is blocked without a prompt.
 
 **Automatic rule creation** is disabled by default. When enabled, the program
-applies a matching preset to a file with a trusted digital signature; otherwise,
-it asks for a decision. This works only in learning mode with the graphical
-interface running. A trusted signature does not guarantee that a program is safe.
+applies a matching preset to a file with a trusted digital signature. This works
+only in learning mode, including when the service runs without the graphical
+interface. If automatic creation is unsuccessful, the interface asks for a decision;
+the standalone service blocks the activity instead. Automatically created rules are
+saved to the database. A trusted signature does not guarantee that a program is safe.
 
 ### Rule templates
 
