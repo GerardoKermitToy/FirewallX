@@ -27,11 +27,14 @@ struct TemplateDocument {
 
 WORD TemplateLanguage();
 std::wstring TemplateDirectory();
+std::wstring UserTemplateDirectory();
 std::wstring TemplateText(const TemplateDocument& document, std::wstring_view key, WORD language = 0);
 DWORD ReadTemplate(const std::wstring& path, TemplateDocument& document);
 // Проверяет весь каталог до замены файла. Ошибка не меняет ни файл, ни каталог.
 // Изменённый извне исходный файл не перезаписывается. Новый файл не заменяет существующий.
 DWORD SaveTemplate(const std::wstring& path, TemplateDocument& document, std::wstring* errorFile = nullptr);
+// Проверяет оставшийся каталог до удаления файла. Ошибка не меняет файл и каталог.
+DWORD DeleteTemplate(const std::wstring& path, std::wstring* errorFile = nullptr);
 DWORD TemplateFromRules(const std::wstring& appPath, const std::wstring& title,
                        std::span<const Rule> rules, TemplateDocument& document);
 

@@ -152,6 +152,7 @@
 #define IDS_TEMPLATE_ERROR_FMT                      2484
 #define IDS_TEMPLATE_RULE_FORMAT                    2485
 #define IDS_TEMPLATE_SERVICE_RULE_FORMAT            2486
+#define IDS_TEMPLATE_DELETE_CONFIRM_FMT             2487
 
 /* Название страны: база + (первая буква - 'A') * 26 + вторая буква - 'A'. */
 #define IDS_GEOIP_COUNTRY_BASE                 3000

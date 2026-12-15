@@ -81,10 +81,14 @@ interface running. A trusted signature does not guarantee that a program is safe
 
 ### Rule templates
 
-Keep the `templates` folder next to `FirewallX.exe`. All its `.ini` files are loaded
-before connecting to the service or starting the drivers. Each template contains
-its rule conditions, generation settings, and its own translations for every language.
-Add or edit templates without rebuilding the program, then restart the application
+Two folders next to `FirewallX.exe` hold rule templates: `templates` for the shipped
+templates and `user_templates` for new templates, copies, and templates created
+from application rules. The editor creates `user_templates` when first saving.
+Both folders are loaded before connecting to the service or starting the drivers.
+Open **Rules → Template editor** to edit or delete templates from either folder;
+changes immediately update the current process's catalog without changing saved
+application rules. Each template contains its rule conditions, generation settings,
+and its own translations. After editing files externally, restart the application
 or service. Only the needed strings in the selected language remain in memory.
 Changing the UI language rereads the templates; missing translations use English
 or the first available local translation. Rules already saved are unchanged.

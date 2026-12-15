@@ -12,7 +12,8 @@ struct Choice {
 
 // Полная загрузка INI до запуска транспорта и при смене языка интерфейса.
 // Сохраняются только нужные строки выбранного языка; ошибка не меняет каталог.
-// Пустой путь означает templates рядом с EXE; отсутствующая папка даёт пустой каталог.
+// Пустой путь означает templates и user_templates рядом с EXE.
+// Отсутствующие папки дают пустой каталог.
 // При ошибке errorFile содержит путь INI либо папки, которую не удалось прочитать.
 DWORD Load(const std::wstring& directory = {}, std::wstring* errorFile = nullptr);
 std::wstring LocalizedText(std::wstring_view key);

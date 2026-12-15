@@ -7,7 +7,8 @@
 
 // Снимок внутреннего каталога доступен только тестам, без счётчиков в программе.
 namespace PresetCatalogProbe {
-// Изолирует проверки старта и смены языка от templates рядом с тестовым EXE.
+// Изолирует проверки старта, языка и редактора от обеих папок рядом с тестовым EXE.
+// Пользовательская папка теста находится в defaultDirectory\user_templates.
 inline thread_local const std::wstring* defaultDirectory = nullptr;
 struct Snapshot {
     size_t presets = 0;

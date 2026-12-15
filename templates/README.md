@@ -4,11 +4,18 @@
 
 Each `.ini` file is a self-contained rule template: it includes conditions,
 application discovery and generation settings, and **its own translations**.
-There is no shared translation file. The `templates` directory must be next to
-`FirewallX.exe`; its location does not depend on the working directory. The build
-copies this directory next to the executable.
+There is no shared translation file. Two directories next to `FirewallX.exe` are
+used, independently of the working directory:
 
-All INI files are loaded before connecting to the service or starting a driver.
+- `templates` contains the shipped templates. They can be edited and deleted.
+  The build copies this directory next to the executable.
+- `user_templates` contains new templates, copies, and templates created from
+  application rules. The editor creates this directory when first saving a template.
+
+All INI files from both directories are loaded into one catalog before connecting
+to the service or starting a driver. Identical filenames in different directories
+are independent templates; neither replaces the other. Templates already stored
+in `templates` remain usable without moving them.
 Saving in the built-in editor immediately updates the current process's catalog.
 After editing files externally, restart the application or service. Changing the UI
 language also reloads the templates. Existing saved rules are not changed.
@@ -16,12 +23,20 @@ language also reloads the templates. Existing saved rules are not changed.
 ## Built-in editor
 
 Open **Rules → Template editor**. Find a template by title, INI filename or EXE name,
-create a new template, edit an existing one, or make a copy. A copy is saved to a new
-file without overwriting the original template.
+create a new template, edit an existing one, or make a copy. New templates and
+copies are saved in `user_templates` without overwriting the original. Editing an
+existing template saves it in its original directory. The file column includes
+the folder name; the field below the list shows the selected file's full path.
+
+Select a template and choose **Delete** or press **Delete** in the list. Confirm
+the full filename to remove it from disk and immediately update the catalog.
+Both shipped and user templates can be deleted, including a malformed INI file.
+The remaining catalog is validated before deletion; an error leaves the file and
+active catalog unchanged. Already saved application rules are not removed.
 
 The template window provides:
 
-- the title in the current language, EXE filenames and the filename in `templates`;
+- the title in the current language, EXE filenames and the INI filename;
 - a switch to include the template in automatic generation;
 - **Template rules** — the usual rule editor with conditions, actions, enabled
   state, copying and reordering;

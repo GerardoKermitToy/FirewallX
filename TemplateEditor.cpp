@@ -439,12 +439,16 @@ protected:
             !EqualNoCase(filename.substr(filename.size() - 4), L".ini")) {
             Invalid(); return false;
         }
-        const std::wstring folder = RulePresets::TemplateDirectory();
-        if (!CreateDirectoryW(folder.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
-            Error(hwnd(), GetLastError(), folder); return false;
+        std::wstring path = document.sourcePath;
+        if (path.empty()) {
+            const std::wstring folder = RulePresets::UserTemplateDirectory();
+            if (!CreateDirectoryW(folder.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
+                Error(hwnd(), GetLastError(), folder); return false;
+            }
+            path = folder + L"\\" + filename;
         }
         std::wstring errorFile;
-        const DWORD error = RulePresets::SaveTemplate(folder + L"\\" + filename, document, &errorFile);
+        const DWORD error = RulePresets::SaveTemplate(path, document, &errorFile);
         if (error != ERROR_SUCCESS) {
             if (error == ERROR_BAD_FORMAT) Invalid(errorFile);
             else if (error == ERROR_REVISION_MISMATCH)
@@ -515,7 +519,7 @@ TemplateDocument BlankDocument() {
 
 class Manager : public Ui::Modal {
 protected:
-    enum { Filter = 700, List, New, Edit, Copy, Directory };
+    enum { Filter = 700, List, New, Edit, Copy, Directory, Delete };
     bool ModernStyle() const override { return true; }
     void OnInit() override {
         const auto& m = M();
@@ -530,28 +534,40 @@ protected:
         ListView(x, y, listW, m.Sc(300), List, LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS);
         Columns(Item(List), listW, IDS_TEMPLATE_MANAGER, IDS_TEMPLATE_FILE);
         int by = y;
-        for (const auto& button : {std::pair{New, IDS_BTN_NEW}, {Edit, IDS_BTN_EDIT}, {Copy, IDS_BTN_COPY}}) {
+        for (const auto& button : {std::pair{New, IDS_BTN_NEW}, {Edit, IDS_BTN_EDIT}, {Copy, IDS_BTN_COPY}, {Delete, IDS_BTN_DELETE}}) {
             Button(LoadStringRes(button.second), x + listW + m.gap(), by, m.btnW(), m.btnH(), button.first);
             by += m.btnH() + m.gap();
         }
         y += m.Sc(300) + m.gap();
-        HWND directory = ReadOnly(RulePresets::TemplateDirectory(), x, y, w, m.editH(), Directory);
+        HWND directory = ReadOnly(RulePresets::UserTemplateDirectory(), x, y, w, m.editH(), Directory);
         Ui::KeepLeftToRight(directory);
         FitFooter(y + m.editH() + m.section());
         Fill(true); OkCancel(LoadStringRes(IDS_BTN_CLOSE)); ShowWindow(Item(IDCANCEL), SW_HIDE);
     }
     bool OnCommand(int id, int code) override {
         if (id == Filter && code == EN_CHANGE) { Fill(); return true; }
-        if (id != New && id != Edit && id != Copy) return false;
+        if (id != New && id != Edit && id != Copy && id != Delete) return false;
         DocumentEditor dialog;
         if (id == New) dialog.document = BlankDocument();
         else {
             const int row = ListView_GetNextItem(Item(List), -1, LVNI_SELECTED);
-            if (row < 0 || static_cast<size_t>(row) >= files_.size()) return true;
-            const std::wstring path = RulePresets::TemplateDirectory() + L"\\" + files_[static_cast<size_t>(row)];
+            if (row < 0 || static_cast<size_t>(row) >= rows_.size()) return true;
+            const auto& entry = entries_[rows_[static_cast<size_t>(row)]];
+            const std::wstring path = Path(entry);
+            if (id == Delete) {
+                const auto question = LoadStringResFmt(IDS_TEMPLATE_DELETE_CONFIRM_FMT, path.c_str());
+                if (Ui::ShowMessage(hwnd(), question.c_str(), LoadStringRes(IDS_TEMPLATE_MANAGER).c_str(),
+                        MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES) return true;
+                std::wstring errorFile;
+                const DWORD error = RulePresets::DeleteTemplate(path, &errorFile);
+                if (error != ERROR_SUCCESS) Error(hwnd(), error, errorFile);
+                else Fill(true);
+                SetFocus(Item(List));
+                return true;
+            }
             const DWORD error = RulePresets::ReadTemplate(path, dialog.document);
             if (error != ERROR_SUCCESS) { Error(hwnd(), error, path); return true; }
-            if (id == Edit) dialog.filename = files_[static_cast<size_t>(row)];
+            if (id == Edit) dialog.filename = entry.filename;
             else { dialog.document.sourcePath.clear(); dialog.document.originalBytes.clear(); }
         }
         if (dialog.filename.empty()) dialog.filename = NewFilename();
@@ -561,52 +577,66 @@ protected:
     bool OnNotify(LPNMHDR header, LRESULT& result) override {
         if (header->idFrom != List) return false;
         if (header->code == NM_DBLCLK) { OnCommand(Edit, 0); result = 0; return true; }
+        if (header->code == LVN_KEYDOWN && reinterpret_cast<NMLVKEYDOWN*>(header)->wVKey == VK_DELETE) {
+            OnCommand(Delete, 0); result = 0; return true;
+        }
         if (header->code == LVN_ITEMCHANGED) {
-            const bool selected = ListView_GetNextItem(Item(List), -1, LVNI_SELECTED) >= 0;
-            Enable(Edit, selected); Enable(Copy, selected); result = 0; return true;
+            const int row = ListView_GetNextItem(Item(List), -1, LVNI_SELECTED);
+            const bool selected = row >= 0 && static_cast<size_t>(row) < rows_.size();
+            Enable(Edit, selected); Enable(Copy, selected); Enable(Delete, selected);
+            SetText(Directory, selected ? Path(entries_[rows_[static_cast<size_t>(row)]]) : RulePresets::UserTemplateDirectory());
+            result = 0; return true;
         }
         return false;
     }
 private:
     HWND EditControl_ = nullptr;
-    std::vector<std::wstring> files_;
-    struct Entry { std::wstring filename, title, executables; };
+    std::vector<size_t> rows_;
+    struct Entry { std::wstring filename, title, executables; bool user = false; };
     std::vector<Entry> entries_;
+    static std::wstring Path(const Entry& entry) {
+        return (entry.user ? RulePresets::UserTemplateDirectory() : RulePresets::TemplateDirectory()) + L"\\" + entry.filename;
+    }
     void Fill(bool reload = false) {
         if (!Item(List)) return;
-        files_.clear(); ListView_DeleteAllItems(Item(List));
-        const std::wstring folder = RulePresets::TemplateDirectory();
+        rows_.clear(); ListView_DeleteAllItems(Item(List));
         if (reload) {
-        entries_.clear();
-        WIN32_FIND_DATAW entry{};
-        HANDLE search = FindFirstFileW((folder + L"\\*.ini").c_str(), &entry);
-        std::vector<std::wstring> names;
-        if (search != INVALID_HANDLE_VALUE) {
-            do { if (!(entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) names.emplace_back(entry.cFileName); }
-            while (FindNextFileW(search, &entry));
-            const DWORD error = GetLastError(); FindClose(search);
-            if (error != ERROR_NO_MORE_FILES) Error(hwnd(), error, folder);
-        } else {
-            const DWORD error = GetLastError();
-            if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) Error(hwnd(), error, folder);
-        }
-        std::sort(names.begin(), names.end());
-        for (const auto& name : names) {
-            TemplateDocument document;
-            const DWORD error = RulePresets::ReadTemplate(folder + L"\\" + name, document);
-            std::wstring title = error == ERROR_SUCCESS
-                ? RulePresets::TemplateText(document, Value(document.settings, L"id")) : name;
-            entries_.push_back({name, std::move(title), Value(document.settings, L"executables")});
-        }
+            entries_.clear();
+            for (const bool user : {false, true}) {
+                const std::wstring folder = user ? RulePresets::UserTemplateDirectory() : RulePresets::TemplateDirectory();
+                WIN32_FIND_DATAW entry{};
+                HANDLE search = FindFirstFileW((folder + L"\\*.ini").c_str(), &entry);
+                std::vector<std::wstring> names;
+                if (search != INVALID_HANDLE_VALUE) {
+                    do { if (!(entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) names.emplace_back(entry.cFileName); }
+                    while (FindNextFileW(search, &entry));
+                    const DWORD error = GetLastError(); FindClose(search);
+                    if (error != ERROR_NO_MORE_FILES) Error(hwnd(), error, folder);
+                } else {
+                    const DWORD error = GetLastError();
+                    if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) Error(hwnd(), error, folder);
+                }
+                std::sort(names.begin(), names.end());
+                for (const auto& name : names) {
+                    TemplateDocument document;
+                    const DWORD error = RulePresets::ReadTemplate(folder + L"\\" + name, document);
+                    std::wstring title = error == ERROR_SUCCESS
+                        ? RulePresets::TemplateText(document, Value(document.settings, L"id")) : name;
+                    entries_.push_back({name, std::move(title), Value(document.settings, L"executables"), user});
+                }
+            }
         }
         const std::wstring filter = FoldCaseCopy(Text(Filter));
-        for (const auto& entry : entries_) {
-            if (!filter.empty() && FoldCaseCopy(entry.title + L" " + entry.filename + L" " + entry.executables).find(filter) == std::wstring::npos)
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            const auto& entry = entries_[i];
+            const std::wstring file = (entry.user ? L"user_templates\\" : L"templates\\") + entry.filename;
+            if (!filter.empty() && FoldCaseCopy(entry.title + L" " + file + L" " + entry.executables).find(filter) == std::wstring::npos)
                 continue;
-            Row(Item(List), static_cast<int>(files_.size()), entry.title, entry.filename);
-            files_.push_back(entry.filename);
+            Row(Item(List), static_cast<int>(rows_.size()), entry.title, file);
+            rows_.push_back(i);
         }
-        Enable(Edit, false); Enable(Copy, false);
+        Enable(Edit, false); Enable(Copy, false); Enable(Delete, false);
+        SetText(Directory, RulePresets::UserTemplateDirectory());
     }
 };
 

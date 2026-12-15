@@ -711,42 +711,50 @@ bool RuleCovers(const Rule& wider, const Rule& narrower) {
 
 namespace {
 
-DWORD ReadCatalog(const std::wstring& folder, std::shared_ptr<Data::Catalog>& data,
+std::vector<std::wstring> CatalogFolders(const std::wstring& folder = {}) {
+    auto shipped = TemplateDirectory(), user = UserTemplateDirectory();
+    if (!folder.empty() && !EqualNoCase(folder, shipped) && !EqualNoCase(folder, user)) return {folder};
+    return {std::move(shipped), std::move(user)};
+}
+
+DWORD ReadCatalog(std::span<const std::wstring> folders, std::shared_ptr<Data::Catalog>& data,
                   std::wstring* errorFile, const std::wstring& replacement = {},
                   const Ini* replacementIni = nullptr) {
-    WIN32_FIND_DATAW entry{};
-    HANDLE find = FindFirstFileW((folder + L"\\*.ini").c_str(), &entry);
     std::vector<std::wstring> files;
-    if (find != INVALID_HANDLE_VALUE) {
-        do {
-            if (!(entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) files.emplace_back(entry.cFileName);
-        } while (FindNextFileW(find, &entry));
-        const DWORD error = GetLastError();
-        FindClose(find);
-        if (error != ERROR_NO_MORE_FILES) {
-            if (errorFile) *errorFile = folder;
-            return error;
-        }
-    } else {
-        const DWORD error = GetLastError();
-        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) {
-            if (errorFile) *errorFile = folder;
-            return error;
+    for (const auto& folder : folders) {
+        WIN32_FIND_DATAW entry{};
+        HANDLE find = FindFirstFileW((folder + L"\\*.ini").c_str(), &entry);
+        if (find != INVALID_HANDLE_VALUE) {
+            do {
+                if (!(entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) files.push_back(folder + L"\\" + entry.cFileName);
+            } while (FindNextFileW(find, &entry));
+            const DWORD error = GetLastError();
+            FindClose(find);
+            if (error != ERROR_NO_MORE_FILES) {
+                if (errorFile) *errorFile = folder;
+                return error;
+            }
+        } else {
+            const DWORD error = GetLastError();
+            if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) {
+                if (errorFile) *errorFile = folder;
+                return error;
+            }
         }
     }
-    if (replacementIni && std::none_of(files.begin(), files.end(), [&](const auto& name) {
-            return EqualNoCase(name, replacement);
+    if (replacementIni && std::none_of(files.begin(), files.end(), [&](const auto& path) {
+            return EqualNoCase(path, replacement);
         })) files.push_back(replacement);
     std::sort(files.begin(), files.end());
     data = std::make_shared<Data::Catalog>();
     data->presets.reserve(files.size());
     NetworkCache networks;
     const WORD language = TemplateLanguage();
-    for (const auto& file : files) {
-        const std::wstring path = folder + L"\\" + file;
+    for (const auto& path : files) {
+        if (!replacementIni && EqualNoCase(path, replacement)) continue;
         Ini ini;
         DWORD error = ERROR_SUCCESS;
-        if (replacementIni && EqualNoCase(file, replacement)) ini = *replacementIni;
+        if (replacementIni && EqualNoCase(path, replacement)) ini = *replacementIni;
         else error = ReadIni(path, ini);
         if (error == ERROR_SUCCESS && !ParseFile(std::move(ini), *data, networks, language)) error = ERROR_BAD_FORMAT;
         if (error != ERROR_SUCCESS) {
@@ -779,12 +787,20 @@ std::wstring TemplateDirectory() {
     return ModuleDirFile(L"templates");
 }
 
+std::wstring UserTemplateDirectory() {
+#ifdef FIREWALLX_TEST_VERDICTS
+    if (PresetCatalogProbe::defaultDirectory) return *PresetCatalogProbe::defaultDirectory + L"\\user_templates";
+#endif
+    return ModuleDirFile(L"user_templates");
+}
+
 DWORD Load(const std::wstring& directory, std::wstring* errorFile) {
     // Повторные загрузки сериализованы, но читатели прежнего снимка не блокируются.
     std::lock_guard lock(loadMutex);
     if (errorFile) errorFile->clear();
     std::shared_ptr<Data::Catalog> data;
-    const DWORD error = ReadCatalog(directory.empty() ? TemplateDirectory() : directory, data, errorFile);
+    const auto folders = directory.empty() ? CatalogFolders() : std::vector{directory};
+    const DWORD error = ReadCatalog(folders, data, errorFile);
     if (error == ERROR_SUCCESS) catalog.store(std::move(data));
     return error;
 }
@@ -1033,12 +1049,12 @@ DWORD SaveTemplate(const std::wstring& path, TemplateDocument& document, std::ws
     const size_t slash = path.find_last_of(L"\\/");
     if (slash == std::wstring::npos || !EqualNoCase(path.substr(path.size() > 4 ? path.size() - 4 : 0), L".ini"))
         return ERROR_INVALID_NAME;
-    const std::wstring folder = path.substr(0, slash), name = path.substr(slash + 1);
+    const std::wstring folder = path.substr(0, slash);
     const bool replacing = !document.sourcePath.empty() && EqualNoCase(path, document.sourcePath);
     Ini ini;
     if (!DocumentIni(document, ini)) return ERROR_BAD_FORMAT;
     std::shared_ptr<Data::Catalog> data;
-    DWORD error = ReadCatalog(folder, data, errorFile, name, &ini);
+    DWORD error = ReadCatalog(CatalogFolders(folder), data, errorFile, path, &ini);
     if (error != ERROR_SUCCESS) return error;
     std::string bytes;
     error = EncodeDocument(ini, document.encoding, bytes);
@@ -1086,6 +1102,22 @@ DWORD SaveTemplate(const std::wstring& path, TemplateDocument& document, std::ws
     catalog.store(std::move(data));
     verified.sourcePath = path;
     document = std::move(verified);
+    if (errorFile) errorFile->clear();
+    return ERROR_SUCCESS;
+}
+
+DWORD DeleteTemplate(const std::wstring& path, std::wstring* errorFile) {
+    std::lock_guard lock(loadMutex);
+    if (errorFile) *errorFile = path;
+    const size_t slash = path.find_last_of(L"\\/");
+    if (slash == std::wstring::npos || !EqualNoCase(path.substr(path.size() > 4 ? path.size() - 4 : 0), L".ini"))
+        return ERROR_INVALID_NAME;
+    // Проверяем оставшиеся шаблоны до удаления, не читая удаляемый INI.
+    std::shared_ptr<Data::Catalog> data;
+    const DWORD error = ReadCatalog(CatalogFolders(path.substr(0, slash)), data, errorFile, path);
+    if (error != ERROR_SUCCESS) return error;
+    if (!DeleteFileW(path.c_str())) return GetLastError();
+    catalog.store(std::move(data));
     if (errorFile) errorFile->clear();
     return ERROR_SUCCESS;
 }

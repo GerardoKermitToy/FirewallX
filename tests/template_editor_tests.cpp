@@ -6,6 +6,7 @@
 #include "../StringRes.h"
 #include "../UiKit.h"
 #include "../RuleDialogs.h"
+#include <filesystem>
 #include <functional>
 #include <commctrl.h>
 #include <shlobj.h>
@@ -28,14 +29,8 @@ struct Directory {
         path = file;
     }
     ~Directory() {
-        WIN32_FIND_DATAW data{};
-        HANDLE find = FindFirstFileW((path + L"\\*").c_str(), &data);
-        if (find != INVALID_HANDLE_VALUE) {
-            do { if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) DeleteFileW(File(data.cFileName).c_str()); }
-            while (FindNextFileW(find, &data));
-            FindClose(find);
-        }
-        RemoveDirectoryW(path.c_str());
+        std::error_code error;
+        std::filesystem::remove_all(path, error);
     }
     std::wstring File(const wchar_t* name) const { return path + L"\\" + name; }
 };
@@ -420,13 +415,96 @@ void SignaturePolicy() {
         "unsigned template accepted a missing executable");
 }
 
+void UserTemplateStorage() {
+    Directory dir;
+    const auto* previous = PresetCatalogProbe::defaultDirectory;
+    PresetCatalogProbe::defaultDirectory = &dir.path;
+    const auto user = RulePresets::UserTemplateDirectory();
+    const auto shippedPath = dir.File(L"same.ini"), userPath = user + L"\\same.ini";
+    RequireTemplate(user != RulePresets::TemplateDirectory() &&
+        RulePresets::Load() == ERROR_SUCCESS && PresetCatalogProbe::Inspect().presets == 0,
+        "missing template folders did not produce an empty catalog");
+    Rule rule;
+    rule.appPath = dir.File(L"storage.exe"); rule.appName = L"Storage";
+    rule.conds = CondProto | CondRemotePort; rule.remotePorts = {{443, 443}};
+    RulePresets::TemplateDocument shipped;
+    RequireTemplate(RulePresets::TemplateFromRules(rule.appPath, rule.appName, std::span(&rule, 1), shipped) == ERROR_SUCCESS &&
+        RulePresets::SaveTemplate(shippedPath, shipped) == ERROR_SUCCESS,
+        "cannot save shipped storage fixture");
+    const auto originalShipped = ReadBytes(shippedPath);
+    RequireTemplate(CreateDirectoryW(user.c_str(), nullptr) != FALSE, "cannot create user template directory");
+    auto custom = shipped;
+    custom.sourcePath.clear(); custom.originalBytes.clear();
+    custom.rules.front().rule.remotePorts = {{8443, 8443}};
+    custom.translations[0x0409][L"application"] = L"User storage";
+    RequireTemplate(RulePresets::SaveTemplate(userPath, custom) == ERROR_SUCCESS &&
+        PresetCatalogProbe::Inspect().presets == 2 && RulePresets::Generate(rule.appPath, {}).size() == 2 &&
+        ReadBytes(shippedPath) == originalShipped,
+        "saving a user template replaced the shipped template or catalog");
+    RequireTemplate(RulePresets::Load() == ERROR_SUCCESS && PresetCatalogProbe::Inspect().presets == 2,
+        "default loading did not merge shipped and user templates");
+    RequireTemplate(RulePresets::Load(user) == ERROR_SUCCESS && PresetCatalogProbe::Inspect().presets == 1 &&
+        RulePresets::Load() == ERROR_SUCCESS, "explicit directory loading lost its isolation");
+    shipped.rules.front().rule.remotePorts = {{444, 444}};
+    RequireTemplate(RulePresets::SaveTemplate(shippedPath, shipped) == ERROR_SUCCESS &&
+        PresetCatalogProbe::Inspect().presets == 2 && RulePresets::Generate(rule.appPath, {}).size() == 2,
+        "editing a shipped template dropped user templates");
+    const auto userBytes = ReadBytes(userPath), shippedBytes = ReadBytes(shippedPath);
+    const auto loaded = PresetCatalogProbe::Inspect();
+    const auto bad = dir.File(L"broken.ini");
+    Write(bad, "[Template]\nHost=invalid\n");
+    std::wstring errorFile;
+    RequireTemplate(RulePresets::Load({}, &errorFile) == ERROR_BAD_FORMAT && errorFile == bad &&
+        RulePresets::SaveTemplate(userPath, custom, &errorFile) == ERROR_BAD_FORMAT && errorFile == bad &&
+        RulePresets::DeleteTemplate(userPath, &errorFile) == ERROR_BAD_FORMAT && errorFile == bad &&
+        ReadBytes(userPath) == userBytes && ReadBytes(shippedPath) == shippedBytes &&
+        PresetCatalogProbe::Inspect().lifetime.lock() == loaded.lifetime.lock(),
+        "an invalid shipped template was ignored or a failed operation changed files or catalog");
+    RequireTemplate(RulePresets::DeleteTemplate(bad, &errorFile) == ERROR_SUCCESS && errorFile.empty() &&
+        GetFileAttributesW(bad.c_str()) == INVALID_FILE_ATTRIBUTES && PresetCatalogProbe::Inspect().presets == 2,
+        "a broken template could not be deleted without parsing it");
+    Write(user + L"\\broken.ini", "[Template]\nHost=invalid\n");
+    const auto beforeFailure = PresetCatalogProbe::Inspect();
+    RequireTemplate(RulePresets::SaveTemplate(shippedPath, shipped, &errorFile) == ERROR_BAD_FORMAT &&
+        errorFile == user + L"\\broken.ini" &&
+        RulePresets::Load({}, &errorFile) == ERROR_BAD_FORMAT && errorFile == user + L"\\broken.ini" &&
+        PresetCatalogProbe::Inspect().lifetime.lock() == beforeFailure.lifetime.lock(),
+        "an invalid user template was ignored by the combined catalog");
+    RequireTemplate(RulePresets::DeleteTemplate(user + L"\\broken.ini") == ERROR_SUCCESS,
+        "cannot remove broken user template");
+    const auto beforeDelete = PresetCatalogProbe::Inspect();
+    HANDLE locked = CreateFileW(userPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    RequireTemplate(locked != INVALID_HANDLE_VALUE, "cannot lock user template");
+    RequireTemplate(RulePresets::DeleteTemplate(userPath, &errorFile) == ERROR_SHARING_VIOLATION &&
+        errorFile == userPath && ReadBytes(userPath) == userBytes &&
+        PresetCatalogProbe::Inspect().lifetime.lock() == beforeDelete.lifetime.lock(),
+        "failed deletion changed the user template or active catalog");
+    CloseHandle(locked);
+    RequireTemplate(RulePresets::DeleteTemplate(userPath, &errorFile) == ERROR_SUCCESS && errorFile.empty() &&
+        beforeDelete.lifetime.expired() && PresetCatalogProbe::Inspect().presets == 1 &&
+        ReadBytes(shippedPath) == shippedBytes && RulePresets::Generate(rule.appPath, {}).size() == 1,
+        "deleting a user template also removed its shipped namesake or kept stale rules");
+    const auto beforeMissing = PresetCatalogProbe::Inspect();
+    RequireTemplate(RulePresets::DeleteTemplate(userPath) == ERROR_FILE_NOT_FOUND &&
+        RulePresets::DeleteTemplate(dir.File(L"notes.txt")) == ERROR_INVALID_NAME &&
+        PresetCatalogProbe::Inspect().lifetime.lock() == beforeMissing.lifetime.lock(),
+        "invalid deletion changed the active catalog");
+    RequireTemplate(RulePresets::DeleteTemplate(shippedPath) == ERROR_SUCCESS &&
+        PresetCatalogProbe::Inspect().presets == 0 && RulePresets::Generate(rule.appPath, {}).empty(),
+        "deleting the final shipped template retained its rules");
+    RequireTemplate(RemoveDirectoryW(user.c_str()) && RulePresets::Load() == ERROR_SUCCESS &&
+        PresetCatalogProbe::Inspect().presets == 0, "missing user directory prevented loading");
+    PresetCatalogProbe::defaultDirectory = previous;
+}
+
 struct WindowScript {
     static inline WindowScript* active = nullptr;
     static constexpr UINT message = WM_APP + 720;
     HHOOK hook = nullptr;
-    std::function<void(HWND)> action;
+    std::function<void(HWND)> action, messageBox;
     unsigned calls = 0;
-    explicit WindowScript(std::function<void(HWND)> callback) : action(std::move(callback)) {
+    explicit WindowScript(std::function<void(HWND)> callback, std::function<void(HWND)> onMessage = {})
+        : action(std::move(callback)), messageBox(std::move(onMessage)) {
         active = this;
         hook = SetWindowsHookExW(WH_CBT, Activate, nullptr, GetCurrentThreadId());
         RequireTemplate(hook != nullptr, "cannot install template editor UI probe");
@@ -436,17 +514,23 @@ struct WindowScript {
         if (code == HCBT_ACTIVATE && active) {
             HWND window = reinterpret_cast<HWND>(wp);
             wchar_t name[64]{}; GetClassNameW(window, name, static_cast<int>(std::size(name)));
-            RequireTemplate(wcscmp(name, L"#32770") != 0, "unexpected template editor message box");
-            if (wcscmp(name, L"FirewallXUiModal") == 0) {
-                SetWindowSubclass(window, Process, 720, 0);
+            const bool messageBox = wcscmp(name, L"#32770") == 0;
+            RequireTemplate(!messageBox || active->messageBox, "unexpected template editor message box");
+            if (messageBox || wcscmp(name, L"FirewallXUiModal") == 0) {
+                SetWindowSubclass(window, Process, 720, messageBox);
                 PostMessageW(window, message, 0, 0);
             }
         }
         return CallNextHookEx(nullptr, code, wp, lp);
     }
-    static LRESULT CALLBACK Process(HWND window, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR) {
+    static LRESULT CALLBACK Process(HWND window, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR messageBox) {
         if (msg == WM_NCDESTROY) RemoveWindowSubclass(window, Process, id);
-        if (msg == message && active) { ++active->calls; active->action(window); return 0; }
+        if (msg == message && active) {
+            ++active->calls;
+            if (messageBox) active->messageBox(window);
+            else active->action(window);
+            return 0;
+        }
         return DefSubclassProc(window, msg, wp, lp);
     }
 };
@@ -487,8 +571,10 @@ void Resources() {
     size_t count = 0; const auto languages = UiLangs(count);
     for (size_t i = 0; i < count; ++i) {
         SetUiLang(languages[i].lang);
+        RequireTemplate(LoadStringResFmt(IDS_TEMPLATE_DELETE_CONFIRM_FMT, L"sample.ini").find(L"sample.ini") != std::wstring::npos,
+            "delete confirmation lost its filename placeholder");
         RequireTemplate(LoadStringRes(IDS_TEMPLATE_ROOTS) == roots, "discovery INI keys were translated");
-        for (UINT id = IDS_TEMPLATE_MANAGER; id <= IDS_TEMPLATE_SERVICE_RULE_FORMAT; ++id) {
+        for (UINT id = IDS_TEMPLATE_MANAGER; id <= IDS_TEMPLATE_DELETE_CONFIRM_FMT; ++id) {
             RequireTemplate(FindResourceExW(GetModuleHandleW(nullptr), RT_STRING,
                 MAKEINTRESOURCEW((id >> 4) + 1), languages[i].winLangId) != nullptr,
                 "missing template editor resource language");
@@ -589,7 +675,7 @@ void Windows() {
         RequireTemplate(step == 13, "template UI script was incomplete");
     }
     RulePresets::TemplateDocument saved;
-    RequireTemplate(RulePresets::ReadTemplate(dir.File(L"created.ini"), saved) == ERROR_SUCCESS &&
+    RequireTemplate(RulePresets::ReadTemplate(RulePresets::UserTemplateDirectory() + L"\\created.ini", saved) == ERROR_SUCCESS &&
         saved.rules.size() == 1 && saved.rules.front().rule.name == L"Custom caption" &&
         saved.settings.at(L"autowithoutsignature") == L"1" &&
         saved.discovery.at(L"drives") == L"fixed;D:" && saved.discovery.at(L"programfiles") == L"Vendor\\example.exe;Vendor\\*\\helper.exe",
@@ -697,6 +783,145 @@ void Windows() {
     PresetCatalogProbe::defaultDirectory = previous;
 }
 
+void ManagerStorage() {
+    Directory dir;
+    const auto* previous = PresetCatalogProbe::defaultDirectory;
+    PresetCatalogProbe::defaultDirectory = &dir.path;
+    const auto instance = GetModuleHandleW(nullptr);
+    const auto shippedPath = dir.File(L"same.ini");
+    const auto userPath = RulePresets::UserTemplateDirectory() + L"\\same.ini";
+    Rule rule;
+    rule.appPath = dir.File(L"storage.exe"); rule.appName = L"Storage";
+    RulePresets::TemplateDocument document;
+    RequireTemplate(RulePresets::TemplateFromRules(rule.appPath, rule.appName, std::span(&rule, 1), document) == ERROR_SUCCESS &&
+        RulePresets::SaveTemplate(shippedPath, document) == ERROR_SUCCESS, "cannot create manager storage fixture");
+    const auto shippedBytes = ReadBytes(shippedPath);
+    unsigned step = 0;
+    {
+        WindowScript script([&](HWND window) {
+            Layout(window);
+            switch (step++) {
+            case 0:
+                RequireTemplate(ListView_GetItemCount(GetDlgItem(window, 701)) == 1 &&
+                    !IsWindowEnabled(GetDlgItem(window, 706)), "manager delete button must require a selection");
+                ListView_SetItemState(GetDlgItem(window, 701), 0, LVIS_SELECTED, LVIS_SELECTED);
+                Command(window, 704); break;
+            case 1:
+                SetDlgItemTextW(window, 680, L"User copy"); SetDlgItemTextW(window, 682, L"same.ini");
+                Command(window, IDOK); break;
+            case 2:
+                RequireTemplate(ListView_GetItemCount(GetDlgItem(window, 701)) == 2,
+                    "manager did not show both templates with the same filename");
+                Command(window, IDOK); break;
+            default: RequireTemplate(false, "unexpected manager copy activation");
+            }
+        });
+        TemplateEditor::Run(nullptr, instance);
+        RequireTemplate(step == 3 && ReadBytes(shippedPath) == shippedBytes &&
+            RulePresets::ReadTemplate(userPath, document) == ERROR_SUCCESS &&
+            RulePresets::TemplateText(document, L"application") == L"User copy",
+            "copy did not create a separate user template");
+    }
+    for (const bool user : {false, true}) {
+        const auto otherBytes = ReadBytes(user ? shippedPath : userPath);
+        step = 0;
+        WindowScript script([&](HWND window) {
+            switch (step++) {
+            case 0: {
+                HWND list = GetDlgItem(window, 701);
+                if (user) SetDlgItemTextW(window, 700, L"user_templates\\same.ini");
+                wchar_t file[80]{}, path[MAX_PATH]{};
+                ListView_GetItemText(list, 0, 1, file, static_cast<int>(std::size(file)));
+                RequireTemplate(file == std::wstring(user ? L"user_templates\\same.ini" : L"templates\\same.ini"),
+                    "manager did not distinguish source folders");
+                ListView_SetItemState(list, 0, LVIS_SELECTED, LVIS_SELECTED);
+                GetDlgItemTextW(window, 705, path, MAX_PATH);
+                RequireTemplate(path == (user ? userPath : shippedPath) && IsWindowEnabled(GetDlgItem(window, 706)),
+                    "manager selected the wrong template path");
+                Command(window, 703); break;
+            }
+            case 1:
+                RequireTemplate((GetWindowLongPtrW(GetDlgItem(window, 682), GWL_STYLE) & ES_READONLY) != 0,
+                    "existing template filename is editable");
+                SetDlgItemTextW(window, 680, user ? L"Edited user" : L"Edited shipped");
+                Command(window, IDOK); break;
+            case 2: Command(window, IDOK); break;
+            default: RequireTemplate(false, "unexpected manager edit activation");
+            }
+        });
+        TemplateEditor::Run(nullptr, instance);
+        RequireTemplate(step == 3 && ReadBytes(user ? shippedPath : userPath) == otherBytes &&
+            RulePresets::ReadTemplate(user ? userPath : shippedPath, document) == ERROR_SUCCESS &&
+            RulePresets::TemplateText(document, L"application") == (user ? L"Edited user" : L"Edited shipped"),
+            "editing a template moved it or changed the other folder's file");
+    }
+    step = 0;
+    {
+        WindowScript script([&](HWND window) {
+            switch (step++) {
+            case 0: Command(window, 702); break;
+            case 1:
+                SetDlgItemTextW(window, 680, L"New user template"); SetDlgItemTextW(window, 681, L"storage.exe");
+                SetDlgItemTextW(window, 682, L"new.ini"); Command(window, IDOK); break;
+            case 2: Command(window, IDOK); break;
+            default: RequireTemplate(false, "unexpected new template activation");
+            }
+        });
+        TemplateEditor::Run(nullptr, instance);
+        RequireTemplate(step == 3 &&
+            RulePresets::ReadTemplate(RulePresets::UserTemplateDirectory() + L"\\new.ini", document) == ERROR_SUCCESS &&
+            GetFileAttributesW(dir.File(L"new.ini").c_str()) == INVALID_FILE_ATTRIBUTES,
+            "new template was not saved to user_templates");
+    }
+    for (unsigned operation = 0; operation < 3; ++operation) {
+        const bool user = operation < 2, confirm = operation != 0;
+        const auto path = user ? userPath : shippedPath;
+        const auto original = ReadBytes(path);
+        const auto before = PresetCatalogProbe::Inspect();
+        step = 0;
+        unsigned confirmations = 0;
+        WindowScript script([&](HWND window) {
+            Layout(window);
+            if (step++ != 0) { Command(window, IDOK); return; }
+            HWND list = GetDlgItem(window, 701);
+            const wchar_t* expected = user ? L"user_templates\\same.ini" : L"templates\\same.ini";
+            int selected = -1;
+            for (int row = 0; row < ListView_GetItemCount(list); ++row) {
+                wchar_t file[80]{};
+                ListView_GetItemText(list, row, 1, file, static_cast<int>(std::size(file)));
+                if (wcscmp(file, expected) == 0) selected = row;
+            }
+            RequireTemplate(selected >= 0, "cannot select template for deletion");
+            ListView_SetItemState(list, selected, LVIS_SELECTED, LVIS_SELECTED);
+            if (operation == 2) {
+                NMLVKEYDOWN key{}; key.hdr = {list, 701, LVN_KEYDOWN}; key.wVKey = VK_DELETE;
+                SendMessageW(window, WM_NOTIFY, 701, reinterpret_cast<LPARAM>(&key));
+                Command(window, IDOK);
+            } else Command(window, 706);
+        }, [&](HWND message) {
+            ++confirmations;
+            RequireTemplate(GetDlgItem(message, IDYES) && GetDlgItem(message, IDNO), "deletion has no confirmation");
+            const auto text = LoadStringResFmt(IDS_TEMPLATE_DELETE_CONFIRM_FMT, path.c_str());
+            RequireTemplate(FindWindowExW(message, nullptr, L"Static", text.c_str()) != nullptr &&
+                GetDlgCtrlID(GetFocus()) == IDNO, "deletion confirmation has wrong path or unsafe default");
+            Command(message, confirm ? IDYES : IDNO);
+        });
+        TemplateEditor::Run(nullptr, instance);
+        RequireTemplate(confirmations == 1, "deletion did not request exactly one confirmation");
+        if (confirm) {
+            RequireTemplate(GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES && before.lifetime.expired() &&
+                PresetCatalogProbe::Inspect().presets == before.presets - 1,
+                "confirmed deletion did not remove the selected file and catalog entry");
+        } else {
+            RequireTemplate(ReadBytes(path) == original && PresetCatalogProbe::Inspect().lifetime.lock() == before.lifetime.lock(),
+                "cancelled deletion changed a file or active catalog");
+        }
+    }
+    RequireTemplate(GetFileAttributesW((RulePresets::UserTemplateDirectory() + L"\\new.ini").c_str()) != INVALID_FILE_ATTRIBUTES,
+        "deleting a different template removed the new user template");
+    PresetCatalogProbe::defaultDirectory = previous;
+}
+
 void EditorRegressions() {
     Directory dir;
     const auto* previous = PresetCatalogProbe::defaultDirectory;
@@ -768,13 +993,13 @@ void EditorRegressions() {
         RequireTemplate(step == 9, "owner-switch UI script was incomplete");
     }
     RulePresets::TemplateDocument switched;
-    RequireTemplate(RulePresets::ReadTemplate(dir.File(L"switched.ini"), switched) == ERROR_SUCCESS &&
+    RequireTemplate(RulePresets::ReadTemplate(RulePresets::UserTemplateDirectory() + L"\\switched.ini", switched) == ERROR_SUCCESS &&
         std::all_of(switched.rules.begin(), switched.rules.end(), [](const auto& item) {
             return item.bindServices && (item.rule.conds & CondService);
         }), "switching owner type lost a template service binding");
     RequireTemplate(RulePresets::Generate(rule.appPath, {{L"OtherService", L""}}).empty(),
         "owner switching broadened a service template to other services");
-    RequireTemplate(DeleteFileW(dir.File(L"service.ini").c_str()) && DeleteFileW(dir.File(L"switched.ini").c_str()),
+    RequireTemplate(DeleteFileW(dir.File(L"service.ini").c_str()) && DeleteFileW((RulePresets::UserTemplateDirectory() + L"\\switched.ini").c_str()),
         "cannot remove service editor fixtures");
 
     auto& item = document.rules.front();
@@ -853,8 +1078,10 @@ void TestTemplateEditor() {
     ServiceRuleExport();
     ExecutableNames();
     SignaturePolicy();
+    UserTemplateStorage();
     Resources();
     Windows();
+    ManagerStorage();
     EditorRegressions();
     SetUiLang(previous);
     RequireTemplate(RulePresets::Load() == ERROR_SUCCESS, "cannot restore shipped catalog after editor tests");
