@@ -213,6 +213,8 @@ void FromApplicationRules() {
     document.translations[0x0409][L"application"] = L"English example";
     document.translations[0x0419][L"application"] = L"Пример";
     document.translations[0x7777][L"extra_translation"] = L"Preserved custom language";
+    document.translations[0x0419][document.rules.front().nameKey] = L"Только HTTPS";
+    document.translations[0x7777][document.rules.front().nameKey] = L"Custom-language HTTPS";
     for (unsigned encoding = 0; encoding < 4; ++encoding) {
         auto copy = document; copy.encoding = static_cast<RulePresets::TemplateEncoding>(encoding);
         const auto target = dir.File((L"encoding-" + std::to_wstring(encoding) + L".ini").c_str());
@@ -220,6 +222,9 @@ void FromApplicationRules() {
         RequireTemplate(copy.encoding == static_cast<RulePresets::TemplateEncoding>(encoding), "template encoding changed");
         RequireTemplate(copy.translations == document.translations, "template lost a language or an unused translation");
         for (size_t i = 0; i < rules.size(); ++i) SameRule(rules[i], copy.rules[i].rule);
+        const auto generated = RulePresets::Generate(path, {});
+        RequireTemplate(generated.size() == rules.size() && generated.front().name == first.name,
+            "exported template changed a custom rule name during generation");
         const auto bytes = ReadBytes(target);
         const auto before = PresetCatalogProbe::Inspect();
         auto duplicate = document;
@@ -230,7 +235,10 @@ void FromApplicationRules() {
         const DWORD replaceError = RulePresets::SaveTemplate(target, copy);
         if (replaceError) std::cerr << "replace error=" << replaceError << ", encoding=" << encoding << '\n';
         RequireTemplate(replaceError == ERROR_SUCCESS, "cannot replace editor template");
-        RequireTemplate(copy.rules[0].rule.name == L"Changed caption", "template caption was not saved");
+        RequireTemplate(copy.rules[0].rule.name == L"Changed caption" &&
+            copy.translations.at(0x0419).at(copy.rules[0].nameKey) == L"Только HTTPS" &&
+            copy.translations.at(0x7777).at(copy.rules[0].nameKey) == L"Custom-language HTTPS",
+            "template caption change lost its translations");
         const auto saved = ReadBytes(target);
         RequireTemplate(before.lifetime.expired(), "successful template save retained the old catalog");
         const auto unchanged = PresetCatalogProbe::Inspect();
@@ -262,6 +270,77 @@ void FromApplicationRules() {
         "global rules were accepted as application rules");
     RequireTemplate(RulePresets::TemplateFromRules(path, L"Bad", {}, document) == ERROR_INVALID_PARAMETER,
         "empty rules were accepted");
+}
+
+void ServiceRuleExport() {
+    Directory dir;
+    const auto path = dir.File(L"service.exe");
+    wchar_t self[MAX_PATH]{};
+    RequireTemplate(GetModuleFileNameW(nullptr, self, MAX_PATH) && CopyFileW(self, path.c_str(), TRUE),
+        "cannot create unsigned service export fixture");
+    Rule rule;
+    rule.appPath = path; rule.appName = L"Example";
+    rule.name = L"HTTPS only"; rule.autoName = false;
+    rule.conds = CondProto | CondDirection | CondService;
+    rule.services = {{L"ExampleService", L"Example service"}};
+    RulePresets::TemplateDocument document;
+    RequireTemplate(RulePresets::TemplateFromRules(path, rule.appName, std::span(&rule, 1), document) == ERROR_SUCCESS &&
+        document.settings.at(L"host") == L"app_service" && document.settings.at(L"services") == L"ExampleService",
+        "exported service rule did not select a service owner");
+    document.settings[L"requireservicedll"] = L"1";
+    document.settings[L"autowithoutsignature"] = L"1";
+    RequireTemplate(RulePresets::SaveTemplate(dir.File(L"service.ini"), document) == ERROR_SUCCESS &&
+        RulePresets::MayUseService(L"service.exe", L"ExampleService") &&
+        RulePresets::RequiresServiceDll(L"service.exe", L"ExampleService"),
+        "exported service template did not request service discovery and DLL verification");
+    const ServiceEntry entry{L"ExampleService", L"Example service"};
+    const auto generated = RulePresets::Generate(path, {entry});
+    RequireTemplate(generated.size() == 1 && generated.front().name == rule.name &&
+        (generated.front().conds & CondService) && generated.front().services.size() == 1 &&
+        generated.front().services.front().name == L"ExampleService" && RulePresets::Generate(path, {}).empty(),
+        "exported service template lost its name or service restrictions");
+    std::atomic_bool cancel{false};
+    RequireTemplate(RuleGenerator::VerifyCandidates({path}, {{entry, path, path}}, cancel, {}).rules.empty(),
+        "exported service template bypassed unsigned DLL verification");
+    RequireTemplate(RuleGenerator::VerifyCandidates({path}, {{entry, path, {}}}, cancel, {}).rules.empty(),
+        "exported service template accepted a missing required DLL");
+    rule.services.clear();
+    RequireTemplate(RulePresets::TemplateFromRules(path, rule.appName, std::span(&rule, 1), document) == ERROR_SUCCESS &&
+        document.settings.at(L"host") == L"app_service" && document.settings.at(L"services") == L"*",
+        "any-service rule was exported without service discovery");
+    rule.conds &= ~CondService;
+    rule.services = {{L"ExampleService", L"Example service"}};
+    RequireTemplate(RulePresets::TemplateFromRules(path, rule.appName, std::span(&rule, 1), document) == ERROR_SUCCESS &&
+        document.settings.at(L"host") == L"app" && !document.settings.contains(L"services"),
+        "disabled service condition incorrectly selected a service owner");
+    document.settings[L"requireservicedll"] = L"1";
+    RequireTemplate(RulePresets::SaveTemplate(dir.File(L"invalid-dll.ini"), document) == ERROR_BAD_FORMAT,
+        "ordinary application template accepted an ineffective service DLL requirement");
+}
+
+void ExecutableNames() {
+    Directory dir;
+    Rule rule;
+    rule.appPath = dir.File(L"sample.exe"); rule.appName = L"Example";
+    RulePresets::TemplateDocument document;
+    RequireTemplate(RulePresets::TemplateFromRules(rule.appPath, rule.appName, std::span(&rule, 1), document) == ERROR_SUCCESS,
+        "cannot create EXE name fixture");
+    const auto target = dir.File(L"names.ini");
+    for (const wchar_t* invalid : {L"C:\\Apps\\sample.exe", L"Apps/sample.exe", L"C:sample.exe", L"\\\\server\\sample.exe",
+            L"\"sample.exe\"", L"*.exe", L"sample?.exe", L"sample.exe;", L";sample.exe", L"sample.exe;;other.exe", L";", L".."}) {
+        auto copy = document;
+        copy.settings[L"executables"] = invalid;
+        const auto before = PresetCatalogProbe::Inspect();
+        RequireTemplate(RulePresets::SaveTemplate(target, copy) == ERROR_BAD_FORMAT &&
+            GetFileAttributesW(target.c_str()) == INVALID_FILE_ATTRIBUTES &&
+            PresetCatalogProbe::Inspect().lifetime.lock() == before.lifetime.lock(),
+            "invalid executable filename changed the file or catalog");
+    }
+    document.settings[L"executables"] = L"sample.exe; helper.exe;Пример.exe";
+    RequireTemplate(RulePresets::SaveTemplate(target, document) == ERROR_SUCCESS &&
+        RulePresets::Generate(dir.File(L"SAMPLE.EXE"), {}).size() == 1 &&
+        RulePresets::Generate(dir.File(L"helper.exe"), {}).size() == 1,
+        "valid executable filenames were rejected or did not match");
 }
 
 void SignaturePolicy() {
@@ -618,6 +697,151 @@ void Windows() {
     PresetCatalogProbe::defaultDirectory = previous;
 }
 
+void EditorRegressions() {
+    Directory dir;
+    const auto* previous = PresetCatalogProbe::defaultDirectory;
+    PresetCatalogProbe::defaultDirectory = &dir.path;
+    const auto instance = GetModuleHandleW(nullptr);
+    Rule rule;
+    rule.appPath = dir.File(L"example.exe"); rule.appName = L"Example";
+    RulePresets::TemplateDocument document;
+    RequireTemplate(RulePresets::TemplateFromRules(rule.appPath, rule.appName, std::span(&rule, 1), document) == ERROR_SUCCESS,
+        "cannot create editor regression fixture");
+    document.settings[L"host"] = L"app_service";
+    document.settings[L"services"] = L"ExampleService";
+    document.settings[L"servicetitleformat"] = L"service_title";
+    document.translations[0x0409][L"service_title"] = L"%s (%s)";
+    document.rules.front().bindServices = true;
+    document.rules.front().rule.conds |= CondService;
+    unsigned step = 0;
+    {
+        WindowScript script([&](HWND window) {
+            switch (step++) {
+            case 0: Command(window, 401); break;
+            case 1: {
+                HWND conditions = GetDlgItem(window, 300);
+                RequireTemplate(conditions && SendDlgItemMessageW(window, 312, BM_GETCHECK, 0, 0) == BST_CHECKED &&
+                    ListView_GetCheckState(conditions, 2), "new service template rule did not enable its service condition");
+                SendDlgItemMessageW(window, 312, BM_CLICK, 0, 0);
+                ListView_SetCheckState(conditions, 2, FALSE);
+                SendDlgItemMessageW(window, 312, BM_CLICK, 0, 0);
+                RequireTemplate(ListView_GetCheckState(conditions, 2), "enabling template service binding left its condition disabled");
+                Command(window, IDOK); break;
+            }
+            case 2: Command(window, IDOK); break;
+            default: RequireTemplate(false, "unexpected service rule activation");
+            }
+        });
+        RequireTemplate(AppRulesEditor::EditTemplate(nullptr, instance, document) && step == 3,
+            "new service rule UI script was incomplete");
+    }
+    RequireTemplate(document.rules.size() == 2 && document.rules.back().bindServices &&
+        (document.rules.back().rule.conds & CondService), "new service rule lost its owner binding on acceptance");
+    RequireTemplate(RulePresets::SaveTemplate(dir.File(L"service.ini"), document) == ERROR_SUCCESS,
+        "cannot save service editor fixture");
+    auto unboundOwner = document;
+    unboundOwner.sourcePath.clear();
+    unboundOwner.settings[L"host"] = L"app";
+    unboundOwner.settings.erase(L"services");
+    RequireTemplate(RulePresets::SaveTemplate(dir.File(L"unbound.ini"), unboundOwner) == ERROR_BAD_FORMAT &&
+        GetFileAttributesW(dir.File(L"unbound.ini").c_str()) == INVALID_FILE_ATTRIBUTES,
+        "bound service rule was silently saved with an unrestricted application owner");
+    step = 0;
+    {
+        WindowScript script([&](HWND window) {
+            switch (step++) {
+            case 0:
+                ListView_SetItemState(GetDlgItem(window, 701), 0, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+                Command(window, 704); break;
+            case 1: SetDlgItemTextW(window, 682, L"switched.ini"); Command(window, 687); break;
+            case 2: SendDlgItemMessageW(window, 640, CB_SETCURSEL, 0, 0); Command(window, IDOK); break;
+            case 3: Command(window, 684); break;
+            case 4: Command(window, IDOK); break;
+            case 5: Command(window, 687); break;
+            case 6: SendDlgItemMessageW(window, 640, CB_SETCURSEL, 2, 0); Command(window, IDOK); break;
+            case 7: Command(window, IDOK); break;
+            case 8: Command(window, IDOK); break;
+            default: RequireTemplate(false, "unexpected owner-switch activation");
+            }
+        });
+        TemplateEditor::Run(nullptr, instance);
+        RequireTemplate(step == 9, "owner-switch UI script was incomplete");
+    }
+    RulePresets::TemplateDocument switched;
+    RequireTemplate(RulePresets::ReadTemplate(dir.File(L"switched.ini"), switched) == ERROR_SUCCESS &&
+        std::all_of(switched.rules.begin(), switched.rules.end(), [](const auto& item) {
+            return item.bindServices && (item.rule.conds & CondService);
+        }), "switching owner type lost a template service binding");
+    RequireTemplate(RulePresets::Generate(rule.appPath, {{L"OtherService", L""}}).empty(),
+        "owner switching broadened a service template to other services");
+    RequireTemplate(DeleteFileW(dir.File(L"service.ini").c_str()) && DeleteFileW(dir.File(L"switched.ini").c_str()),
+        "cannot remove service editor fixtures");
+
+    auto& item = document.rules.front();
+    document.rules.resize(1);
+    document.settings = {{L"id", L"editor_nameformat"}, {L"host", L"app"}, {L"executables", L"example.exe"}, {L"generate", L"1"}};
+    document.sourcePath.clear();
+    document.translations.clear();
+    document.translations[0x0409] = {{L"editor_nameformat", L"Title EN"}, {L"editor_nameformat_", L"Reserved EN"},
+        {L"editor_servicetitleformat", L"Reserved title format"}, {L"editor_servicetitleformat_", L"Reserved EN format"},
+        {L"editor_rule_1", L"HTTPS only"}};
+    document.translations[0x0419] = {{L"editor_nameformat", L"Заголовок"}, {L"editor_nameformat__", L"Занято"},
+        {L"editor_servicetitleformat__", L"Занятый формат"}, {L"editor_rule_1", L"Только HTTPS"}};
+    document.translations[0x7777][L"editor_rule_1"] = L"Custom-language HTTPS";
+    item.rule.conds &= ~CondService; item.bindServices = false;
+    item.rule.autoName = false; item.rule.name = item.originalName = L"HTTPS only"; item.nameKey = L"editor_rule_1";
+    RequireTemplate(RulePresets::SaveTemplate(dir.File(L"copy-source.ini"), document) == ERROR_SUCCESS,
+        "cannot save multilingual copy fixture");
+    step = 0;
+    {
+        WindowScript script([&](HWND window) {
+            switch (step++) {
+            case 0:
+                ListView_SetItemState(GetDlgItem(window, 701), 0, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+                Command(window, 703); break;
+            case 1: Command(window, 684); break;
+            case 2: Command(window, 403); Command(window, 401); break;
+            case 3: SetDlgItemTextW(window, 305, L"New manual rule"); Command(window, IDOK); break;
+            case 4: Command(window, IDOK); break;
+            case 5: Command(window, 686); break;
+            case 6: Command(window, IDOK); break;
+            case 7: Command(window, 687); break;
+            case 8:
+                SendDlgItemMessageW(window, 640, CB_SETCURSEL, 2, 0);
+                SetDlgItemTextW(window, 642, L"ExampleService"); Command(window, IDOK); break;
+            case 9: Command(window, IDOK); break;
+            case 10: Command(window, IDOK); break;
+            default: RequireTemplate(false, "unexpected copy/format activation");
+            }
+        });
+        TemplateEditor::Run(nullptr, instance);
+        RequireTemplate(step == 11, "copy/format UI script was incomplete");
+    }
+    RulePresets::TemplateDocument copied;
+    RequireTemplate(RulePresets::ReadTemplate(dir.File(L"copy-source.ini"), copied) == ERROR_SUCCESS && copied.rules.size() == 3,
+        "copied template rule was not saved");
+    const auto& first = copied.rules.front();
+    const auto& copy = copied.rules[1];
+    RequireTemplate(copy.nameKey != first.nameKey && copy.rule.name == first.rule.name + LoadStringRes(IDS_APPED_COPY_SUFFIX) &&
+        RulePresets::TemplateText(copied, copy.nameKey, 0x0419) == L"Только HTTPS" &&
+        copied.translations.at(0x7777).at(copy.nameKey) == L"Custom-language HTTPS" &&
+        RulePresets::TemplateText(copied, first.nameKey, 0x0419) == L"Только HTTPS",
+        "duplicated template rule lost translations or changed the original caption");
+    RequireTemplate(!copied.settings.contains(L"nameformat") && !copied.settings.contains(L"servicenameformat") &&
+        copied.settings.at(L"servicetitleformat") == L"editor_servicetitleformat___" &&
+        copied.translations.at(0x0409).at(L"editor_nameformat") == L"Title EN" &&
+        copied.translations.at(0x0409).at(L"editor_nameformat_") == L"Reserved EN" &&
+        copied.translations.at(0x0419).at(L"editor_nameformat__") == L"Занято" &&
+        copied.translations.at(0x0409).at(L"editor_servicetitleformat") == L"Reserved title format" &&
+        copied.translations.at(0x0409).at(L"editor_servicetitleformat_") == L"Reserved EN format" &&
+        copied.translations.at(0x0419).at(L"editor_servicetitleformat__") == L"Занятый формат",
+        "automatic format key overwrote an existing translation");
+    const auto generated = RulePresets::Generate(rule.appPath, {{L"ExampleService", L""}});
+    RequireTemplate(generated.size() == 3 && generated.front().name == L"HTTPS only" &&
+        generated.back().name == L"New manual rule", "adding a manual rule changed other exported rule names");
+    PresetCatalogProbe::defaultDirectory = previous;
+}
+
 } // анонимное пространство имён
 
 void TestTemplateEditor() {
@@ -626,9 +850,12 @@ void TestTemplateEditor() {
     ShippedRoundTrips();
     ApplicationDiscoveryPaths();
     FromApplicationRules();
+    ServiceRuleExport();
+    ExecutableNames();
     SignaturePolicy();
     Resources();
     Windows();
+    EditorRegressions();
     SetUiLang(previous);
     RequireTemplate(RulePresets::Load() == ERROR_SUCCESS, "cannot restore shipped catalog after editor tests");
     std::cout << "Template editor tests passed\n";

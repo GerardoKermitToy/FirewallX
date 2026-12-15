@@ -296,7 +296,7 @@ protected:
         switch (id) {
         case IDC_TEMPLATE_BINDING:
             serviceBinding = Checked(IDC_TEMPLATE_BINDING);
-            if (serviceBinding) work.services.clear();
+            if (serviceBinding) { work.services.clear(); work.conds |= CondService; }
             RefreshConds(); RefreshExplain();
             return true;
         case IDC_AUTONAME:

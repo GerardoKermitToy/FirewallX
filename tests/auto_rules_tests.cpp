@@ -2401,6 +2401,10 @@ void TestExternalPresetCatalog() {
             replace(sample, L"Example\\external-only.exe", L"..\\external-only.exe"),
             replace(sample, L"Name=caption", L"Name=missing"),
             replace(sample, L"Generate=1", L"Generate=1\nAutoWithoutSignature=2"),
+            replace(sample, L"Executables=external-only.exe", L"Executables=C:\\Apps\\external-only.exe"),
+            replace(sample, L"Executables=external-only.exe", L"Executables=external-only.exe;"),
+            replace(sample, L"Executables=external-only.exe", L"Executables=*.exe"),
+            replace(sample, L"Generate=1", L"Generate=1\nRequireServiceDll=1"),
             sample + L"[Rule.1]\nAction=allow\n"}) {
         write(file, invalid);
         CheckAuto(RulePresets::Load(dir.path) == ERROR_BAD_FORMAT, "malformed template was accepted");

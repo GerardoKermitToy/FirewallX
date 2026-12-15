@@ -31,6 +31,20 @@ std::wstring Value(const RulePresets::TemplateFields& fields, const wchar_t* key
     return found == fields.end() ? std::wstring() : found->second;
 }
 
+std::wstring NewStringKey(const TemplateDocument& document, std::wstring key) {
+    const auto used = [&] {
+        for (const wchar_t* field : {L"id", L"nameformat", L"servicenameformat", L"servicetitleformat"})
+            if (EqualNoCase(Value(document.settings, field), key)) return true;
+        for (const auto& [language, strings] : document.translations)
+            if (strings.contains(key)) return true;
+        return std::any_of(document.rules.begin(), document.rules.end(), [&](const auto& item) {
+            return item.nameKey == key;
+        });
+    };
+    while (used()) key += L'_';
+    return key;
+}
+
 void Error(HWND owner, DWORD error, const std::wstring& path = {}) {
     const auto text = LoadStringResFmt(IDS_TEMPLATE_ERROR_FMT, path.c_str(), error,
         FormatWinError(error).c_str());
@@ -406,13 +420,10 @@ protected:
             if (dialog.Run(hwnd(), inst(), LoadStringRes(IDS_TEMPLATE_ADVANCED), 660, 610)) {
                 document.settings = std::move(dialog.fields);
                 const bool postapp = Value(document.settings, L"host") == L"postapp_pid_zero";
-                const auto host = Value(document.settings, L"host");
-                const bool serviceHost = host == L"service" || host == L"app_service" || host == L"system_service_group";
                 for (auto& item : document.rules) {
                     item.rule.scope = postapp ? RuleScope::PostApp : RuleScope::App;
                     if (postapp) item.rule.conds |= CondPidZero;
                     else item.rule.conds &= ~CondPidZero;
-                    if (!serviceHost) item.bindServices = false;
                 }
                 dirty_ = true;
             }
@@ -472,10 +483,7 @@ private:
             auto& item = document.rules[i];
             if (item.rule.autoName || (!item.nameKey.empty() && item.rule.name == item.originalName)) continue;
             const std::wstring old = item.nameKey;
-            std::wstring key = L"editor_rule_" + std::to_wstring(i + 1);
-            while (std::any_of(document.translations.begin(), document.translations.end(), [&](const auto& strings) {
-                    return strings.second.contains(key);
-                })) key += L'_';
+            std::wstring key = NewStringKey(document, L"editor_rule_" + std::to_wstring(i + 1));
             for (auto& [language, strings] : document.translations) {
                 const auto original = strings.find(old);
                 if (original != strings.end()) strings[key] = original->second;
@@ -483,20 +491,14 @@ private:
             document.translations[RulePresets::TemplateLanguage()][key] = item.rule.name;
             item.nameKey = std::move(key); item.originalName = item.rule.name;
         }
-        // При переходе от автоматических имён добавляем только нужные этому типу форматы.
+        // Ручные подписи без формата используются дословно. Для службы нужен
+        // только обязательный формат заголовка предложения, а не имени правила.
         const std::wstring host = Value(document.settings, L"host");
-        const bool service = host == L"service" || host == L"app_service";
-        const bool manual = std::any_of(document.rules.begin(), document.rules.end(), [](const auto& item) {
-            return !item.rule.autoName;
-        });
-        for (const wchar_t* field : {L"nameformat", L"servicenameformat", L"servicetitleformat"}) {
-            if (std::wstring_view(field) == L"nameformat" ? service || !manual : !service) continue;
-            if (std::wstring_view(field) == L"servicenameformat" && !manual) continue;
-            if (!Value(document.settings, field).empty()) continue;
-            const std::wstring key = std::wstring(L"editor_") + field;
-            document.settings[field] = key;
-            document.translations[RulePresets::TemplateLanguage()][key] = LoadStringRes(
-                std::wstring_view(field) == L"servicenameformat" ? IDS_TEMPLATE_SERVICE_RULE_FORMAT : IDS_TEMPLATE_RULE_FORMAT);
+        if ((host == L"service" || host == L"app_service") &&
+            Value(document.settings, L"servicetitleformat").empty()) {
+            const auto key = NewStringKey(document, L"editor_servicetitleformat");
+            document.settings[L"servicetitleformat"] = key;
+            document.translations[RulePresets::TemplateLanguage()][key] = LoadStringRes(IDS_TEMPLATE_RULE_FORMAT);
         }
     }
 };

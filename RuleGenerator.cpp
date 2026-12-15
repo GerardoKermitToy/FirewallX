@@ -411,7 +411,8 @@ Result VerifyCandidates(const std::vector<std::wstring>& paths,
         std::vector<ServiceEntry> verified;
         for (const auto& service : services)
             if (EqualNoCase(service.image, path) &&
-                (service.dll.empty() || trusted[FoldCaseCopy(service.dll)]))
+                (service.dll.empty() ? !RulePresets::RequiresServiceDll(FileName(path), service.entry.name)
+                                     : trusted[FoldCaseCopy(service.dll)]))
                 verified.push_back(service.entry);
         auto rules = RulePresets::Generate(path, verified, trusted[FoldCaseCopy(path)]);
         result.rules.insert(result.rules.end(), std::make_move_iterator(rules.begin()),

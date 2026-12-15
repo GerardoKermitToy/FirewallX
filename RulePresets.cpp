@@ -316,6 +316,19 @@ bool ParseNetwork(Fields fields, Data::NetworkRule& network, Data::Catalog& data
 
 bool Listed(std::wstring_view list, std::wstring_view value);
 
+bool ExecutableNames(std::wstring_view names) {
+    while (!names.empty()) {
+        const size_t end = names.find(L';');
+        const auto name = Trim(names.substr(0, end));
+        if (name.empty() || name == L"." || name == L".." || name.back() == L'.' ||
+            name.find_first_of(L"\\/:*?\"<>|") != std::wstring_view::npos ||
+            std::any_of(name.begin(), name.end(), [](wchar_t c) { return c < L' '; })) return false;
+        if (end == std::wstring_view::npos) return true;
+        names.remove_prefix(end + 1);
+    }
+    return false;
+}
+
 bool ParseFile(Ini ini, Data::Catalog& data, NetworkCache& networks, WORD selectedLanguage) {
     Data::Preset preset;
     std::map<WORD, Fields> localized;
@@ -416,10 +429,11 @@ bool ParseFile(Ini ini, Data::Catalog& data, NetworkCache& networks, WORD select
         !Boolean(fields, L"generate", preset.generate) ||
         !Boolean(fields, L"autowithoutsignature", preset.autoWithoutSignature) ||
         !Boolean(fields, L"requireservicedll", preset.requireServiceDll)) return false;
-    if (preset.id.empty() || (preset.host != Data::Host::PostAppPidZero && preset.executables.empty())) return false;
+    if (preset.id.empty() || (preset.executables.empty() ? preset.host != Data::Host::PostAppPidZero
+                                                       : !ExecutableNames(preset.executables))) return false;
     const bool serviceHost = preset.host == Data::Host::Service || preset.host == Data::Host::AppService ||
         preset.host == Data::Host::SystemServiceGroup;
-    if (serviceHost != !preset.services.empty() ||
+    if ((preset.requireServiceDll && !serviceHost) || serviceHost != !preset.services.empty() ||
         (!preset.services.empty() && BuildServiceGroup(preset.services, {}).empty())) return false;
     uint32_t count = 0;
     if (!Number(Take(fields, L"rules"), 4096, count) || !count || !fields.empty() || ini.size() != count) return false;
@@ -443,7 +457,8 @@ bool ParseFile(Ini ini, Data::Catalog& data, NetworkCache& networks, WORD select
     for (const auto& rule : preset.rules) {
         if (rule.rule->autoName) continue;
         keys.push_back(rule.name);
-        keys.push_back(service ? preset.serviceNameFormat : preset.nameFormat);
+        const auto format = service ? preset.serviceNameFormat : preset.nameFormat;
+        if (!format.empty()) keys.push_back(format);
     }
     std::sort(keys.begin(), keys.end());
     keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
@@ -557,9 +572,10 @@ Rule BuildRule(const AskRequest& request, const Data::Preset& preset,
     const std::wstring_view title = Text(preset, preset.id);
     const std::wstring_view name = Text(preset, network.name);
     if (!rule.autoName) {
-        rule.name = service
-            ? Format(preset, preset.serviceNameFormat, {title, service->name, name})
-            : Format(preset, preset.nameFormat, {title, name});
+        const auto format = service ? preset.serviceNameFormat : preset.nameFormat;
+        rule.name = format.empty() ? std::wstring(name) : service
+            ? Format(preset, format, {title, service->name, name})
+            : Format(preset, format, {title, name});
     }
     if (network.bindServices) {
         if (service) rule.services.push_back(ServiceItem{ service->name, service->display });
@@ -854,6 +870,9 @@ bool IniValue(std::wstring_view value) {
 
 bool DocumentIni(const TemplateDocument& document, Ini& ini) {
     if (document.rules.empty() || document.rules.size() > 4096) return false;
+    const auto host = document.settings.find(L"host");
+    const bool serviceHost = host != document.settings.end() && (host->second == L"service" ||
+        host->second == L"app_service" || host->second == L"system_service_group");
     ini[L"template"] = document.settings;
     ini[L"template"][L"rules"] = std::to_wstring(document.rules.size());
     if (!document.discovery.empty()) ini[L"discovery"] = document.discovery;
@@ -862,10 +881,9 @@ bool DocumentIni(const TemplateDocument& document, Ini& ini) {
     for (size_t i = 0; i < document.rules.size(); ++i) {
         const TemplateRule& item = document.rules[i];
         const Rule& rule = item.rule;
-        const auto host = document.settings.find(L"host");
         const RuleScope scope = host != document.settings.end() && host->second == L"postapp_pid_zero"
             ? RuleScope::PostApp : RuleScope::App;
-        if (rule.scope != scope || (item.bindServices && !rule.services.empty())) return false;
+        if (rule.scope != scope || (item.bindServices && (!serviceHost || !rule.services.empty()))) return false;
         Fields& fields = ini[L"rule." + std::to_wstring(i + 1)];
         fields[L"autoname"] = rule.autoName ? L"1" : L"0";
         if (!rule.autoName) {
@@ -879,6 +897,11 @@ bool DocumentIni(const TemplateDocument& document, Ini& ini) {
                     });
                 };
                 while (used(key)) key += L'_';
+                for (auto& [section, strings] : ini) {
+                    if (!section.starts_with(L"strings.")) continue;
+                    const auto original = strings.find(item.nameKey);
+                    if (original != strings.end()) strings[key] = original->second;
+                }
                 ini[LanguageSection(TemplateLanguage())][key] = rule.name;
             }
             fields[L"name"] = std::move(key);
@@ -1085,14 +1108,24 @@ DWORD TemplateFromRules(const std::wstring& appPath, const std::wstring& title,
     }
     TemplateDocument result;
     result.settings = {{L"id", L"application"}, {L"host", L"app"},
-        {L"executables", std::wstring(FileName(path))}, {L"nameformat", L"rule_name"},
+        {L"executables", std::wstring(FileName(path))},
         {L"generate", L"1"}, {L"rules", std::to_wstring(rules.size())}};
     auto& strings = result.translations[TemplateLanguage()];
     strings[L"application"] = title;
-    strings[L"rule_name"] = LoadStringRes(IDS_TEMPLATE_RULE_FORMAT);
+    std::wstring services;
+    bool serviceHost = false;
     for (const Rule& rule : rules) {
         if (rule.scope != RuleScope::App || !EqualNoCase(rule.appPath, appPath) ||
             (!rule.autoName && (rule.name.empty() || !IniValue(rule.name)))) return ERROR_INVALID_PARAMETER;
+        if (rule.conds & CondService) {
+            serviceHost = true;
+            if (rule.services.empty()) services = L"*";
+            for (const auto& service : rule.services) {
+                if (Listed(services, L"*") || Listed(services, service.name)) continue;
+                if (!services.empty()) services += L';';
+                services += service.name;
+            }
+        }
         TemplateRule item;
         item.rule = rule;
         item.rule.id = result.rules.size() + 1;
@@ -1102,6 +1135,12 @@ DWORD TemplateFromRules(const std::wstring& appPath, const std::wstring& title,
         item.nameKey = L"rule_" + std::to_wstring(item.rule.id);
         if (!rule.autoName) strings[item.nameKey] = rule.name;
         result.rules.push_back(std::move(item));
+    }
+    if (serviceHost) {
+        result.settings[L"host"] = L"app_service";
+        result.settings[L"services"] = std::move(services);
+        result.settings[L"servicetitleformat"] = L"service_title";
+        strings[L"service_title"] = LoadStringRes(IDS_TEMPLATE_RULE_FORMAT);
     }
     result.discovery = ApplicationDiscovery(path);
     document = std::move(result);

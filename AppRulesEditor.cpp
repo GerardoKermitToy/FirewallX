@@ -43,7 +43,8 @@ public:
     bool reverseTraffic = false;
     bool originalReverseTraffic = false;
     bool templateMode = false, serviceTemplate = false;
-    std::map<uint64_t, bool> templateBindings;
+    struct TemplateRuleState { bool bindServices = false; uint64_t originalId = 0; };
+    std::map<uint64_t, TemplateRuleState> templateRules;
     uint64_t nextTemplateId = 1;
     RuleStore* store = nullptr;
     AppSocksSetting socks;
@@ -364,7 +365,8 @@ protected:
             r.SyncName();
             if (templateMode) {
                 r.id = nextTemplateId++;
-                templateBindings[r.id] = serviceTemplate;
+                templateRules[r.id].bindServices = serviceTemplate;
+                if (serviceTemplate) r.conds |= CondService;
             }
             if (EditRule(r, false)) {
                 SyncInheritance();
@@ -390,9 +392,9 @@ protected:
             const int sel = Selected();
             if (sel < 0) return true;
             Rule r = rules[static_cast<size_t>(sel)];
-            const bool binding = templateMode && templateBindings[r.id];
+            const auto state = templateMode ? templateRules[r.id] : TemplateRuleState{};
             r.id = templateMode ? nextTemplateId++ : 0; // Копия — новое правило.
-            if (templateMode) templateBindings[r.id] = binding;
+            if (templateMode) templateRules[r.id] = state;
             if (r.autoName) r.SyncName();
             else            r.name += LoadStringRes(IDS_APPED_COPY_SUFFIX);
             rules.insert(rules.begin() + sel + 1, std::move(r));
@@ -459,7 +461,7 @@ protected:
                 Rule& r = rules[static_cast<size_t>(sel)];
                 if (RuleDialogs::FollowLink(hwnd(), inst(), r, link->item.szID)) {
                     if (templateMode && wcscmp(link->item.szID, RuleLink::kService) == 0)
-                        templateBindings[r.id] = false;
+                        templateRules[r.id].bindServices = false;
                     if (r.autoName) r.SyncName();
                     Fill();
                     SelectRow(sel);
@@ -551,11 +553,11 @@ private:
     }
 
     bool EditRule(Rule& rule, bool editing) {
-        bool binding = templateMode && templateBindings[rule.id];
+        bool binding = templateMode && templateRules[rule.id].bindServices;
         const bool accepted = RuleEditor::Run(hwnd(), inst(), rule, editing, {},
             inheritanceAvailable ? &inheritance : nullptr, false,
             serviceTemplate ? &binding : nullptr, templateMode);
-        if (accepted && templateMode) templateBindings[rule.id] = binding;
+        if (accepted && templateMode) templateRules[rule.id].bindServices = binding;
         return accepted;
     }
 
@@ -850,14 +852,15 @@ bool AppRulesEditor::EditTemplate(HWND owner, HINSTANCE inst, RulePresets::Templ
         Rule rule = item.rule;
         rule.appName = dialog.appName;
         dialog.nextTemplateId = std::max(dialog.nextTemplateId, rule.id + 1);
-        dialog.templateBindings[rule.id] = item.bindServices;
+        dialog.templateRules[rule.id] = {item.bindServices, rule.id};
         dialog.rules.push_back(std::move(rule));
     }
     if (!dialog.Run(owner, inst, LoadStringRes(IDS_TEMPLATE_RULES), 640, 616)) return false;
     std::vector<RulePresets::TemplateRule> result;
     for (auto& rule : dialog.rules) {
+        const auto state = dialog.templateRules[rule.id];
         const auto original = std::find_if(document.rules.begin(), document.rules.end(), [&](const auto& item) {
-            return item.rule.id == rule.id;
+            return item.rule.id == state.originalId;
         });
         RulePresets::TemplateRule item;
         if (original != document.rules.end()) {
@@ -866,7 +869,7 @@ bool AppRulesEditor::EditTemplate(HWND owner, HINSTANCE inst, RulePresets::Templ
         }
         rule.appPath.clear();
         rule.appName.clear();
-        item.bindServices = dialog.templateBindings[rule.id];
+        item.bindServices = state.bindServices;
         item.rule = std::move(rule);
         result.push_back(std::move(item));
     }

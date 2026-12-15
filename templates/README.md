@@ -45,7 +45,10 @@ rule database. Remove unwanted rules or edit their conditions before saving the
 template. The source application's rules are not changed, including on cancellation.
 
 Actions, custom names and automatic naming, enabled state, ordering, every
-condition value and its enabled flag are preserved. Database IDs, the owner's
+condition value and its enabled flag are preserved. Exported custom names are used
+verbatim, without a template-title prefix. An enabled service condition selects
+`app_service` and the source service names (or `*` for any service), so generation
+can discover and verify the services and their DLLs. Database IDs, the owner's
 full path, inheritance, preferred-interface settings and SOCKS proxy settings are
 not individual rule properties and are not copied. An interface condition inside
 a rule is preserved.
@@ -99,15 +102,15 @@ There are no built-in fallback templates if the directory is missing or empty.
 | `Id` | Template title key in this file's language sections. Variants of the same set may reuse it. |
 | `Order` | Optional suggestion order: lower numbers come first. Automatic creation selects the first matching template allowing an unsigned EXE; if none does, it verifies the signature and uses the first match. Unspecified values follow explicitly ordered templates; equal values are ordered by filename. This is not a rule priority. |
 | `Host` | Owner type listed below. |
-| `Executables` | Case-insensitive EXE names separated by `;`. Not needed for `postapp_pid_zero`. |
+| `Executables` | Case-insensitive EXE filenames separated by `;`, without paths, quotes, wildcards or empty elements. Not needed for `postapp_pid_zero`. |
 | `Services` | SCM service names or `*` patterns separated by `;`. Required for `service`, `app_service`, and `system_service_group`; otherwise omitted. This selects the template owner, not an individual rule's service list. |
 | `Rules` | Number of sections `[Rule.1]` … `[Rule.N]`, from 1 to 4096. |
-| `RequireServiceDll` | Defaults to `0`. Set to `1` to require a service DLL for signature verification during generation, even if SCM reports a separate process. |
+| `RequireServiceDll` | Defaults to `0`. Set to `1` to require a service DLL for signature verification during generation, even if SCM reports a separate process. Valid only for service owner types. |
 | `Generate` | `1` includes the template in generation; `0` offers it only for matching connections. Defaults to `1`. |
 | `AutoWithoutSignature` | Defaults to `0`: a trusted EXE signature is required for automatic creation and generation. `1` permits this template without EXE signature verification; other templates for the same filename still require their own checks. Also enables the existing fileless `postapp_pid_zero` automatic rules. |
 | `ExcludeFromGeneration` | Optional EXE names separated by `;`, excluded from generation but still eligible for interactive suggestions. |
-| `NameFormat` | Ordinary rule-name format key: two `%s` placeholders for the template title and rule caption. Not required if all rules use `AutoName=1`. |
-| `ServiceNameFormat` | Rule-name format key for `service` and `app_service`: three `%s` placeholders for the template title, service name, and rule caption. Not required if all rules use `AutoName=1`. |
+| `NameFormat` | Optional ordinary rule-name format key: two `%s` placeholders for the template title and rule caption. An omitted or empty key uses the caption verbatim. Not used if all rules use `AutoName=1`. |
+| `ServiceNameFormat` | Optional rule-name format key for `service` and `app_service`: three `%s` placeholders for the template title, service name, and rule caption. An omitted or empty key uses the caption verbatim. Not used if all rules use `AutoName=1`. |
 | `ServiceTitleFormat` | Suggestion-title format key for `service` and `app_service`: two `%s` placeholders for the template title and service name. |
 
 `Host` values:
